@@ -173,3 +173,4 @@ minecraft-sources*/
 /target-gnu/wasm32-wasip2
 gametestserver/
 report.xml
+/target-wasip2
