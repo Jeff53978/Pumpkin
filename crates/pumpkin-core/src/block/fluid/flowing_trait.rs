@@ -9,6 +9,25 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use std::sync::Arc;
 
+pub(crate) fn can_be_replaced_with(
+    fluid: &'static Fluid,
+    target: &pumpkin_data::BlockState,
+    direction: BlockDirection,
+) -> bool {
+    match Fluid::from_state_id(target.id) {
+        Some(target_fluid) if target_fluid.matches_type(&Fluid::WATER) => {
+            direction == BlockDirection::Down && !fluid.matches_type(&Fluid::WATER)
+        }
+        Some(target_fluid) if target_fluid.matches_type(&Fluid::LAVA) => {
+            direction == BlockDirection::Down
+                && fluid.matches_type(&Fluid::WATER)
+                && Fluid::fluid_state_of(target.id).1.height >= 4.0 / 9.0
+        }
+        Some(_) => false,
+        None => physics::can_be_replaced(target, Block::from_state_id(target.id), fluid),
+    }
+}
+
 #[allow(async_fn_in_trait)]
 pub trait FlowingFluid: Send + Sync {
     /// Flowing fluid of this family.
@@ -41,9 +60,9 @@ pub trait FlowingFluid: Send + Sync {
         }
     }
 
-    /// Hole search reach: vanilla finds holes up to `getSlopeFindDistance` + 1 blocks away.
+    /// Hole search reach, matching the deepest recursive slope search in vanilla.
     fn get_max_flow_distance(&self, world: &World) -> i32 {
-        i32::from(self.flow(world).slope_find_distance) + 1
+        i32::from(self.flow(world).slope_find_distance)
     }
 
     fn can_convert_to_source(&self, world: &Arc<World>) -> bool;
@@ -157,12 +176,30 @@ pub trait FlowingFluid: Send + Sync {
         let below_pos = block_pos.down();
         let below_state = world.get_block_state(&below_pos);
         let below_block = Block::from_state_id(below_state.id);
-        let is_hole = physics::can_be_replaced(below_state, below_block, fluid);
+        let source_state = world.get_block_state(block_pos);
+        let below_fluid = self.get_effective_props(fluid, below_state.id);
+        let below_is_source = below_fluid
+            .is_some_and(|below| below.level == Level::L8 && below.falling == Falling::False);
+        let can_pass_down = !below_is_source
+            && physics::can_hold_fluid(below_state, below_block, fluid)
+            && physics::can_pass_through_wall(
+                BlockDirection::Down,
+                source_state,
+                block_pos,
+                below_state,
+                &below_pos,
+            );
 
         // Try to flow down first
-        if is_hole {
-            let falling_props = self.get_flowing(Level::L8, true);
-            self.spread_to(world, fluid, &below_pos, falling_props);
+        if can_pass_down
+            && let Some(new_below) = self.get_new_liquid(world, fluid, &below_pos)
+            && can_be_replaced_with(
+                fluid,
+                below_state,
+                BlockDirection::Down,
+            )
+        {
+            self.spread_to(world, fluid, &below_pos, new_below);
 
             // Check if we should also spread to sides
             if props.level == Level::L8 && props.falling == Falling::False {
@@ -174,8 +211,19 @@ pub trait FlowingFluid: Send + Sync {
             return;
         }
 
-        // Check if fluid should flow to the side(s)
-        self.flow_to_sides(world, fluid, block_pos, props);
+        // Vanilla does not spread a source sideways when the block below already
+        // contains this fluid or can hold it, even when that block cannot be replaced.
+        let is_water_hole = physics::can_pass_through_wall(
+            BlockDirection::Down,
+            source_state,
+            block_pos,
+            below_state,
+            &below_pos,
+        ) && (below_fluid.is_some()
+            || physics::can_hold_fluid(below_state, below_block, fluid));
+        if (props.level == Level::L8 && props.falling == Falling::False) || !is_water_hole {
+            self.flow_to_sides(world, fluid, block_pos, props);
+        }
     }
 
     fn count_source_neighbors(
@@ -238,7 +286,18 @@ pub trait FlowingFluid: Send + Sync {
             BlockDirection::East,
         ] {
             let neighbor_pos = block_pos.offset(direction.to_offset());
-            let neighbor_state_id = world.get_block_state_id(&neighbor_pos);
+            let current_state = world.get_block_state(block_pos);
+            let neighbor_state = world.get_block_state(&neighbor_pos);
+            if !physics::can_pass_through_wall(
+                direction,
+                current_state,
+                block_pos,
+                neighbor_state,
+                &neighbor_pos,
+            ) {
+                continue;
+            }
+            let neighbor_state_id = neighbor_state.id;
             let Some(neighbor_props) = self.get_effective_props(fluid, neighbor_state_id) else {
                 continue;
             };
@@ -278,9 +337,19 @@ pub trait FlowingFluid: Send + Sync {
 
         // Then: if there's water above, this block is ALWAYS level 8, falling=true
         let above_pos = block_pos.up();
-        let above_state_id = world.get_block_state_id(&above_pos);
+        let current_state = world.get_block_state(block_pos);
+        let above_state = world.get_block_state(&above_pos);
+        let above_state_id = above_state.id;
 
-        if self.has_fluid_at(fluid, above_state_id) {
+        if self.has_fluid_at(fluid, above_state_id)
+            && physics::can_pass_through_wall(
+                BlockDirection::Up,
+                current_state,
+                block_pos,
+                above_state,
+                &above_pos,
+            )
+        {
             return Some(self.get_flowing(Level::L8, true));
         }
 
@@ -307,6 +376,11 @@ pub trait FlowingFluid: Send + Sync {
     ) {
         let state_id = new_props.to_state_id(fluid);
         let current_state_id = world.get_block_state_id(pos);
+        let current_block_state = current_state_id.to_state();
+        let waterlogged_state = (fluid.matches_type(&Fluid::WATER)
+            && !current_block_state.is_waterlogged())
+        .then(|| current_block_state.set_waterlogged(true))
+        .flatten();
         if let Some(current_props) = self.get_effective_props(fluid, current_state_id) {
             let current_level = i32::from(current_props.level.to_index()) + 1;
             let new_level = i32::from(new_props.level.to_index()) + 1;
@@ -345,7 +419,7 @@ pub trait FlowingFluid: Send + Sync {
         } else {
             // Replace non-fluid blocks
             let block = world.get_block(pos);
-            if block.id != Block::AIR.id {
+            if block.id != Block::AIR.id && waterlogged_state.is_none() {
                 world.break_block(pos, None, BlockFlags::NOTIFY_ALL);
             }
         }
@@ -353,7 +427,11 @@ pub trait FlowingFluid: Send + Sync {
         let mut event = crate::plugin::api::events::block::block_from_to::BlockFromToEvent::new(
             *pos,
             *pos,
-            &pumpkin_data::Block::WATER,
+            if fluid.matches_type(&Fluid::WATER) {
+                &Block::WATER
+            } else {
+                &Block::LAVA
+            },
         );
         if let Some(server) = world.server.upgrade() {
             server.plugin_manager.fire_blocking(&server, &mut event);
@@ -362,7 +440,8 @@ pub trait FlowingFluid: Send + Sync {
             return;
         }
 
-        world.set_block_state(pos, state_id, BlockFlags::NOTIFY_ALL);
+        let placed_state_id = waterlogged_state.map_or(state_id, |state| state.id);
+        world.set_block_state(pos, placed_state_id, BlockFlags::NOTIFY_ALL);
 
         // Check for infinite source formation after placing new fluid
         if self.can_convert_to_source(world) {
@@ -381,7 +460,7 @@ pub trait FlowingFluid: Send + Sync {
         // Only schedule tick if not a source
         let is_source = new_props.level == Level::L8 && new_props.falling == Falling::False;
 
-        if !is_source {
+        if !is_source || waterlogged_state.is_some() {
             let tick_delay = self.get_flow_speed(world);
             world.schedule_fluid_tick(fluid, *pos, tick_delay, TickPriority::Normal);
         }

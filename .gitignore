@@ -98,7 +98,10 @@ target/
 #.idea/
 
 # === PROJECT SPECIFIC ===
-plugins/
+!plugins/
+plugins/*
+!plugins/voxy-vss-plugin/
+plugins/voxy-vss-plugin/target/
 world/*
 logs/
 crash-reports/
@@ -163,3 +166,8 @@ world_nether/
 world_the_end/
 patchbukkit/
 minecraft-sources*/
+/plugins/voxy-vss-plugin/plugins/voxy-vss-plugin
+/plugins/voxy-vss-plugin/target-gnu/release
+/plugins/voxy-vss-plugin/target-gnu
+/target-gnu/release
+/target-gnu/wasm32-wasip2

@@ -5,6 +5,7 @@ use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, RwLock as SyncRwLock, atomic::AtomicBool},
@@ -529,31 +530,28 @@ impl PluginManager {
             "Do you want to allow these permissions and load the plugin?".bold()
         );
 
-        let mut rl_taken = if let Some(logger_option) = crate::LOGGER_IMPL.get()
-            && let Some((wrapper, _, _)) = logger_option
-            && let Some(rl) = wrapper.take_readline()
-        {
-            Some((wrapper, rl))
-        } else {
-            None
-        };
-
-        let result = if let Some((_, ref mut rl)) = rl_taken {
-            rl.readline(&prompt).is_ok_and(|line| {
-                let input = line.trim().to_lowercase();
-                input == "y" || input == "yes"
-            })
-        } else {
+        if !io::stdin().is_terminal() {
             warn!(
-                "Console readline is not available; cannot prompt for plugin \"{}\" permissions",
+                "Console input is not interactive; denying permissions for plugin \"{}\"",
                 metadata.name
             );
-            false
-        };
-
-        if let Some((wrapper, rl)) = rl_taken {
-            wrapper.return_readline(rl);
+            return (false, start_time.elapsed(), false);
         }
+
+        print!("{prompt}");
+        let _ = io::stdout().flush();
+        let mut input = String::new();
+        let result = match io::stdin().read_line(&mut input) {
+            Ok(0) => {
+                warn!("Console input closed while waiting for plugin permissions");
+                false
+            }
+            Ok(_) => matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+            Err(error) => {
+                warn!("Failed to read plugin permission response: {error}");
+                false
+            }
+        };
 
         (result, start_time.elapsed(), true)
     }

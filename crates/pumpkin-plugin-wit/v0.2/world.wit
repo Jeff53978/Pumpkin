@@ -714,6 +714,12 @@ interface %world {
         /// Gets the chunk's X coordinate.
         get-x: func() -> s32;
 
+        /// Gets the inclusive world-section range stored in this chunk.
+        get-section-y-range: func() -> tuple<s32, s32>;
+
+        /// Reads the 4x4x4 biome samples for a section in Y, Z, X order.
+        get-biomes: func(section-y: s32) -> list<biome>;
+
         /// Gets the chunk's Z coordinate.
         get-z: func() -> s32;
 
@@ -741,6 +747,7 @@ interface %world {
         /// Gets the block state ID at the specified position relative to the chunk.
         /// X and Z must be in the range [0, 15].
         get-block-state-id: func(pos: block-pos) -> u16;
+
 
         /// Gets detailed block state information at the specified position relative to the chunk.
         /// X and Z must be in the range [0, 15].

@@ -5016,6 +5016,9 @@ impl Player {
         self.chunk_send_epoch.fetch_add(1, Ordering::Relaxed);
         let teleport_id = i + 1;
         self.living_entity.entity.set_pos(position);
+        if let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
+            crate::world::chunker::update_position(&player);
+        }
         let entity = &self.living_entity.entity;
         entity.set_rotation(yaw, pitch);
         // Moves are ignored until the client confirms (teleport confirmation was added in 1.9).

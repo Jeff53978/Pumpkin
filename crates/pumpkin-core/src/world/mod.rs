@@ -68,6 +68,24 @@ use crate::{
     },
     server::Server,
 };
+
+static LAST_SLOW_TICK_WARNING: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+fn should_log_slow_tick_warning() -> bool {
+    let now = std::time::Instant::now();
+    let last_warning = LAST_SLOW_TICK_WARNING.get_or_init(|| std::sync::Mutex::new(None));
+    let mut last_warning = last_warning
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last_warning.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(5))
+    {
+        *last_warning = Some(now);
+        true
+    } else {
+        false
+    }
+}
 use active_chunks::{ActiveChunkTracker, ActivePlayerArea};
 use arc_swap::ArcSwap;
 use border::Worldborder;
@@ -1676,24 +1694,32 @@ impl World {
 
         let t_players = std::time::Instant::now();
         // Vanilla handles all packets before any player ticks
+        let t_inbound_packets = std::time::Instant::now();
         players.par_iter().for_each(|player| {
             player.process_inbound_packets();
         });
+        let inbound_packets_elapsed = t_inbound_packets.elapsed();
+        let t_player_ticks = std::time::Instant::now();
         players.par_iter().for_each(|player| {
             player.tick(server);
         });
+        let player_ticks_elapsed = t_player_ticks.elapsed();
         self.encoded_chunk_cache.clear();
         // Vanilla `ServerPlayer.pushEntities`: one player after another, not while frozen
+        let t_push_entities = std::time::Instant::now();
         if server.tick_rate_manager.runs_normally() {
             for player in players.iter() {
                 player.push_entities();
             }
         }
+        let push_entities_elapsed = t_push_entities.elapsed();
         // One player after another, before entities move, like vanilla `doTick` after the
         // level tick
+        let t_touch_entities = std::time::Instant::now();
         for player in players.iter() {
             touch_entities(self, player);
         }
+        let touch_entities_elapsed = t_touch_entities.elapsed();
         let player_elapsed = t_players.elapsed();
 
         let entities_to_tick = self.entities.load();
@@ -1870,11 +1896,33 @@ impl World {
         let total_elapsed = start.elapsed();
         if total_elapsed.as_millis() > 50 {
             debug!(
-                "Slow Tick [{}ms]: Chunks: {:?} | Players({}): {:?} | Entities({}): {:?} | Block Entities({}): {:?}",
+                "Slow Tick [{}ms]: Chunks: {:?} | Players({}): {:?} [inbound {:?}, tick {:?}, push {:?}, touch {:?}] | Entities({}): {:?} | Block Entities({}): {:?}",
                 total_elapsed.as_millis(),
                 chunk_elapsed,
                 player_count,
                 player_elapsed,
+                inbound_packets_elapsed,
+                player_ticks_elapsed,
+                push_entities_elapsed,
+                touch_entities_elapsed,
+                entity_count,
+                entity_elapsed,
+                block_entity_count,
+                block_entity_elapsed,
+            );
+        }
+        if total_elapsed >= std::time::Duration::from_millis(100) && should_log_slow_tick_warning() {
+            warn!(
+                "Slow world tick [{}ms] in {}: chunks {:?}, players({}) {:?} [inbound {:?}, tick {:?}, push {:?}, touch {:?}], entities({}) {:?}, block entities({}) {:?}",
+                total_elapsed.as_millis(),
+                self.dimension.minecraft_name,
+                chunk_elapsed,
+                player_count,
+                player_elapsed,
+                inbound_packets_elapsed,
+                player_ticks_elapsed,
+                push_entities_elapsed,
+                touch_entities_elapsed,
                 entity_count,
                 entity_elapsed,
                 block_entity_count,

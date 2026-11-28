@@ -1916,6 +1916,43 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
         Ok(chunk_data.z)
     }
 
+    fn get_section_y_range(
+        &mut self,
+        chunk: Resource<WitChunk>,
+    ) -> wasmtime::Result<(i32, i32)> {
+        let chunk_data = loaded_chunk_data(self, &chunk)?;
+        let min_y = chunk_data.section.min_y;
+        let max_y = min_y + chunk_data.section.count as i32 * 16 - 1;
+        Ok((min_y.div_euclid(16), max_y.div_euclid(16)))
+    }
+
+    fn get_biomes(
+        &mut self,
+        chunk: Resource<WitChunk>,
+        section_y: i32,
+    ) -> wasmtime::Result<Vec<pumpkin::plugin::biomes::Biome>> {
+        let chunk_data = loaded_chunk_data(self, &chunk)?;
+        let mut biomes = Vec::with_capacity(64);
+        for y in 0..4 {
+            for z in 0..4 {
+                for x in 0..4 {
+                    let id = chunk_data
+                        .section
+                        .get_rough_biome_absolute_y(
+                            x * 4,
+                            section_y * 16 + y * 4,
+                            z * 4,
+                        )
+                        .unwrap_or(0);
+                    let biome = pumpkin_data::biome::Biome::from_id(id)
+                        .unwrap_or(&pumpkin_data::biome::Biome::THE_VOID);
+                    biomes.push(Self::get_wit_biome_v0_2(biome)?);
+                }
+            }
+        }
+        Ok(biomes)
+    }
+
     fn get_world(&mut self, chunk: Resource<WitChunk>) -> wasmtime::Result<Resource<World>> {
         let (world, _) = self.get(&chunk)?.clone();
         self.add(world)

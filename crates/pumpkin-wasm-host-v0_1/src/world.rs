@@ -624,11 +624,49 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
             .get(&pos)
             .map(|c| c.value().clone());
         if let Some(chunk) = chunk {
-            let res = self.add((world_provider, std::sync::Arc::downgrade(&chunk)))?;
+            let res = self.add((world_provider, chunk))?;
             Ok(Some(res))
         } else {
             Ok(None)
         }
+    }
+
+    fn set_chunk_force_loaded(
+        &mut self,
+        world: Resource<World>,
+        x: i32,
+        z: i32,
+        forced: bool,
+    ) -> wasmtime::Result<()> {
+        let world_ref = self.get(&world)?.clone();
+        let pos = pumpkin_util::math::vector2::Vector2::new(x, z);
+        let changed = {
+            let mut forced_chunks = world_ref
+                .forced_chunks
+                .lock()
+                .map_err(|_| wasmtime::Error::msg("Forced chunk lock poisoned"))?;
+            if forced {
+                forced_chunks.insert(pos)
+            } else {
+                forced_chunks.remove(&pos)
+            }
+        };
+        if changed {
+            let mut loading = world_ref
+                .level
+                .chunk_loading
+                .lock()
+                .map_err(|_| wasmtime::Error::msg("Chunk loading lock poisoned"))?;
+            if forced {
+                loading.add_force_ticket(pos);
+            } else {
+                loading.remove_force_ticket(pos);
+            }
+            loading.send_change();
+            drop(loading);
+            world_ref.update_active_chunks();
+        }
+        Ok(())
     }
 
     fn get_block_state_id(
@@ -1307,19 +1345,54 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     fn get_x(&mut self, chunk: Resource<WitChunk>) -> wasmtime::Result<i32> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         Ok(chunk_data.x)
     }
 
     fn get_z(&mut self, chunk: Resource<WitChunk>) -> wasmtime::Result<i32> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         Ok(chunk_data.z)
+    }
+
+    fn get_section_y_range(
+        &mut self,
+        chunk: Resource<WitChunk>,
+    ) -> wasmtime::Result<(i32, i32)> {
+        let chunk_res = self.get(&chunk)?;
+        let (_, chunk_data) = &chunk_res;
+        let min_y = chunk_data.section.min_y;
+        let max_y = min_y + chunk_data.section.count as i32 * 16 - 1;
+        Ok((min_y.div_euclid(16), max_y.div_euclid(16)))
+    }
+
+    fn get_biomes(
+        &mut self,
+        chunk: Resource<WitChunk>,
+        section_y: i32,
+    ) -> wasmtime::Result<Vec<pumpkin::plugin::biomes::Biome>> {
+        let chunk_res = self.get(&chunk)?;
+        let (_, chunk_data) = &chunk_res;
+        let mut biomes = Vec::with_capacity(64);
+        for y in 0..4 {
+            for z in 0..4 {
+                for x in 0..4 {
+                    let id = chunk_data
+                        .section
+                        .get_rough_biome_absolute_y(
+                            x * 4,
+                            section_y * 16 + y * 4,
+                            z * 4,
+                        )
+                        .unwrap_or(0);
+                    let biome = pumpkin_data::biome::Biome::from_id(id)
+                        .unwrap_or(&pumpkin_data::biome::Biome::THE_VOID);
+                    biomes.push(Self::get_wit_biome(biome)?);
+                }
+            }
+        }
+        Ok(biomes)
     }
 
     fn get_block_state_id(
@@ -1329,14 +1402,77 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<u16> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         Ok(chunk_data
             .section
             .get_block_absolute_y(pos.x as usize, pos.y, pos.z as usize)
             .unwrap_or(BlockStateId::AIR)
             .as_u16())
+    }
+
+    fn get_block_state_ids(
+        &mut self,
+        chunk: Resource<WitChunk>,
+        section_y: i32,
+    ) -> wasmtime::Result<Vec<u16>> {
+        let chunk_res = self.get(&chunk)?;
+        let (_, chunk_data) = &chunk_res;
+        let chunk_data = std::sync::Arc::clone(chunk_data);
+        let mut states = Vec::with_capacity(4096);
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    states.push(
+                        chunk_data
+                            .section
+                            .get_block_absolute_y(x, section_y * 16 + y, z)
+                            .unwrap_or(BlockStateId::AIR)
+                            .as_u16(),
+                    );
+                }
+            }
+        }
+        Ok(states)
+    }
+
+    fn get_light_data(
+        &mut self,
+        chunk: Resource<WitChunk>,
+        section_y: i32,
+    ) -> wasmtime::Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+        let chunk_res = self.get(&chunk)?;
+        let (_, chunk_data) = &chunk_res;
+        let chunk_data = std::sync::Arc::clone(chunk_data);
+        let section_index = section_y - chunk_data.section.min_y.div_euclid(16);
+        let light_engine = chunk_data
+            .light_engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let packed_light = |lights: &[pumpkin_world::chunk::format::LightContainer]| {
+            let Some(light) = usize::try_from(section_index)
+                .ok()
+                .and_then(|index| lights.get(index))
+            else {
+                return None;
+            };
+            match light {
+                pumpkin_world::chunk::format::LightContainer::Empty(0) => None,
+                pumpkin_world::chunk::format::LightContainer::Empty(level) => Some(vec![
+                    (level << 4) | level;
+                    pumpkin_world::chunk::format::LightContainer::ARRAY_SIZE
+                ]),
+                pumpkin_world::chunk::format::LightContainer::Full(data)
+                    if data.iter().any(|value| *value != 0) =>
+                {
+                    Some(data.to_vec())
+                }
+                pumpkin_world::chunk::format::LightContainer::Full(_) => None,
+            }
+        };
+        Ok((
+            packed_light(&light_engine.block_light),
+            packed_light(&light_engine.sky_light),
+        ))
     }
 
     fn get_block_state(
@@ -1346,9 +1482,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<WitBlockState> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         let id = chunk_data
             .section
             .get_block_absolute_y(pos.x as usize, pos.y, pos.z as usize)
@@ -1365,9 +1499,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<WitBlock> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         let id = chunk_data
             .section
             .get_block_absolute_y(pos.x as usize, pos.y, pos.z as usize)
@@ -1411,9 +1543,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<()> {
         let chunk_res = self.get(&chunk)?;
         let (world, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
 
         let Some(state) = BlockStateId::new(state) else {
             return Err(wasmtime::Error::msg("Invalid BlockStateId"));
@@ -1439,9 +1569,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<pumpkin::plugin::biomes::Biome> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         let id = chunk_data
             .section
             .get_rough_biome_absolute_y(pos.x as usize, pos.y, pos.z as usize)
@@ -1459,9 +1587,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<Option<BlockEntityType>> {
         let chunk_res = self.get(&chunk)?;
         let (world, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         let absolute_pos =
             BlockPos::new(chunk_data.x * 16 + pos.x, pos.y, chunk_data.z * 16 + pos.z);
         let block_entity = world.get_block_entity(&absolute_pos);
@@ -1477,9 +1603,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<i32> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         Ok(chunk_data
             .heightmap
             .lock()
@@ -1499,9 +1623,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<u8> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         let section_index = (pos.y - chunk_data.section.min_y) as usize / 16;
         Ok(chunk_data
             .light_engine
@@ -1521,9 +1643,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<u8> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         let section_index = (pos.y - chunk_data.section.min_y) as usize / 16;
         Ok(chunk_data
             .light_engine
@@ -1545,9 +1665,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<()> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         let tag = super::common::from_wit_nbt_tree(&value).map_err(wasmtime::Error::msg)?;
         chunk_data.set_custom_data(&namespace, &key, tag);
         Ok(())
@@ -1561,9 +1679,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<Option<super::common::WitNbtTree>> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         let tag = chunk_data.get_custom_data(&namespace, &key);
         Ok(tag.map(super::common::to_wit_nbt_tree))
     }
@@ -1576,9 +1692,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<()> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         chunk_data.remove_custom_data(&namespace, &key);
         Ok(())
     }
@@ -1591,9 +1705,7 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<bool> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let Some(chunk_data) = chunk_data.upgrade() else {
-            return Err(wasmtime::Error::msg("Chunk unloaded"));
-        };
+        let chunk_data = std::sync::Arc::clone(chunk_data);
         Ok(chunk_data.has_custom_data(&namespace, &key))
     }
 

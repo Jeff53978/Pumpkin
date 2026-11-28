@@ -330,8 +330,11 @@ impl GenerationCache for Cache {
         }
 
         match &mut self.chunks[(dx * self.size + dz) as usize] {
-            Chunk::Level(_) => {
-                debug!("add_block_entity on non-proto chunk at {pos:?}");
+            Chunk::Level(data) => {
+                if let Ok(mut block_entities) = data.pending_block_entities.lock() {
+                    block_entities.insert(BlockPos::new(pos.x, pos.y, pos.z), nbt);
+                    data.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             Chunk::Proto(data) => {
                 data.add_block_entity(nbt);

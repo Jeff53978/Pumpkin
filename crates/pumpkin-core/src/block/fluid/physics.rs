@@ -1,13 +1,15 @@
-use pumpkin_data::BlockState;
 use pumpkin_data::tag::Taggable;
-use pumpkin_data::{Block, fluid::Fluid, tag};
+use pumpkin_data::{Block, BlockDirection, BlockState, fluid::Fluid, tag};
+use pumpkin_util::math::position::BlockPos;
 
 /// Check if a specific block can be replaced by fluid (based on block properties)
 #[must_use]
 pub fn can_be_replaced(block_state: &BlockState, block: &Block, fluid: &'static Fluid) -> bool {
-    // Waterlogged blocks should not be replaced by water
     if block.is_waterlogged(block_state.id) {
         return false;
+    }
+    if fluid.matches_type(&Fluid::WATER) && block_state.set_waterlogged(true).is_some() {
+        return true;
     }
 
     // Fluid Logic
@@ -17,40 +19,135 @@ pub fn can_be_replaced(block_state: &BlockState, block: &Block, fluid: &'static 
         return true;
     }
 
-    let id = block.id;
+    block.has_tag(&tag::Block::MINECRAFT_WASHED_AWAY_BY_FLUIDS)
+}
 
-    // Blocks that fluid should never replace
-    if block.has_tag(&tag::Block::MINECRAFT_DOORS)
-        || block.has_tag(&tag::Block::MINECRAFT_BEDS)
-        || block.has_tag(&tag::Block::MINECRAFT_LEAVES)
-        || block.has_tag(&tag::Block::MINECRAFT_PRESSURE_PLATES)
-        || block.has_tag(&tag::Block::C_CLUSTERS)
-        || block.has_tag(&tag::Block::MINECRAFT_WALL_CORALS)
-        || block.has_tag(&tag::Block::MINECRAFT_SHULKER_BOXES)
-        || block.has_tag(&tag::Block::MINECRAFT_PORTALS)
-        || id == Block::BELL.id
-        || id == Block::BIG_DRIPLEAF.id
-        || id == Block::BIG_DRIPLEAF_STEM.id
-        || id == Block::SMALL_DRIPLEAF.id
-        || id == Block::CAKE.id
-        || id == Block::CONDUIT.id
-        || id == Block::CAMPFIRE.id
-        || id == Block::DRAGON_EGG.id
-        || id == Block::KELP.id
-        || id == Block::KELP_PLANT.id
-        || id == Block::SEAGRASS.id
-        || id == Block::TALL_SEAGRASS.id
-        || id == Block::LADDER.id
-        || id == Block::POINTED_DRIPSTONE.id
-        || id == Block::SCAFFOLDING.id
-    {
+/// Whether a block can contain fluid, even when that fluid cannot replace it.
+#[must_use]
+pub fn can_hold_fluid(block_state: &BlockState, block: &Block, fluid: &'static Fluid) -> bool {
+    (fluid.matches_type(&Fluid::WATER) && block_state.set_waterlogged(true).is_some())
+        || block.has_tag(&tag::Block::MINECRAFT_WASHED_AWAY_BY_FLUIDS)
+}
+
+/// Matches vanilla's `FlowingFluid.canPassThroughWall` for static block collision shapes.
+pub fn can_pass_through_wall(
+    direction: BlockDirection,
+    source: &BlockState,
+    source_pos: &BlockPos,
+    target: &BlockState,
+    target_pos: &BlockPos,
+) -> bool {
+    if source.is_full_cube() || target.is_full_cube() {
         return false;
     }
 
-    // Only replace air, explicitly replaceable blocks, or carpets
-    block_state.replaceable()
-        || id == Block::AIR.id
-        || block.has_tag(&tag::Block::MINECRAFT_WOOL_CARPETS)
-        // Only use PistonBehavior::Destroy if it didn't pass the checks above
-        || block_state.piston_behavior == pumpkin_data::block_state::PistonBehavior::Destroy
+    let source_shapes: Vec<_> = source
+        .get_block_collision_shapes_at(source_pos)
+        .map(|shape| shape.at_pos(*source_pos))
+        .collect();
+    let target_shapes: Vec<_> = target
+        .get_block_collision_shapes_at(target_pos)
+        .map(|shape| shape.at_pos(*target_pos))
+        .collect();
+    if source_shapes.is_empty() && target_shapes.is_empty() {
+        return true;
+    }
+
+    let (axis, plane, u_axis, v_axis, u_origin, v_origin) = match direction {
+        BlockDirection::Down => (
+            1,
+            f64::from(source_pos.0.y),
+            0,
+            2,
+            target_pos.0.x,
+            target_pos.0.z,
+        ),
+        BlockDirection::Up => (
+            1,
+            f64::from(source_pos.0.y + 1),
+            0,
+            2,
+            target_pos.0.x,
+            target_pos.0.z,
+        ),
+        BlockDirection::North => (
+            2,
+            f64::from(source_pos.0.z),
+            0,
+            1,
+            target_pos.0.x,
+            target_pos.0.y,
+        ),
+        BlockDirection::South => (
+            2,
+            f64::from(source_pos.0.z + 1),
+            0,
+            1,
+            target_pos.0.x,
+            target_pos.0.y,
+        ),
+        BlockDirection::West => (
+            0,
+            f64::from(source_pos.0.x),
+            2,
+            1,
+            target_pos.0.z,
+            target_pos.0.y,
+        ),
+        BlockDirection::East => (
+            0,
+            f64::from(source_pos.0.x + 1),
+            2,
+            1,
+            target_pos.0.z,
+            target_pos.0.y,
+        ),
+    };
+
+    let mut rectangles = Vec::new();
+    for shape in source_shapes.iter().chain(&target_shapes) {
+        let (min_axis, max_axis) = axis_bounds(shape, axis);
+        if min_axis > plane || max_axis < plane {
+            continue;
+        }
+        let (min_u, max_u) = axis_bounds(shape, u_axis);
+        let (min_v, max_v) = axis_bounds(shape, v_axis);
+        let min_u = (min_u - f64::from(u_origin)).clamp(0.0, 1.0);
+        let max_u = (max_u - f64::from(u_origin)).clamp(0.0, 1.0);
+        let min_v = (min_v - f64::from(v_origin)).clamp(0.0, 1.0);
+        let max_v = (max_v - f64::from(v_origin)).clamp(0.0, 1.0);
+        if min_u < max_u && min_v < max_v {
+            rectangles.push((min_u, max_u, min_v, max_v));
+        }
+    }
+
+    let mut u_edges = vec![0.0, 1.0];
+    let mut v_edges = vec![0.0, 1.0];
+    for &(min_u, max_u, min_v, max_v) in &rectangles {
+        u_edges.extend([min_u, max_u]);
+        v_edges.extend([min_v, max_v]);
+    }
+    u_edges.sort_by(f64::total_cmp);
+    v_edges.sort_by(f64::total_cmp);
+    u_edges.dedup();
+    v_edges.dedup();
+
+    let fully_occluded = u_edges.windows(2).all(|u| {
+        v_edges.windows(2).all(|v| {
+            let center_u = (u[0] + u[1]) / 2.0;
+            let center_v = (v[0] + v[1]) / 2.0;
+            rectangles.iter().any(|&(min_u, max_u, min_v, max_v)| {
+                center_u >= min_u && center_u <= max_u && center_v >= min_v && center_v <= max_v
+            })
+        })
+    });
+    !fully_occluded
+}
+
+fn axis_bounds(shape: &pumpkin_util::math::boundingbox::BoundingBox, axis: usize) -> (f64, f64) {
+    match axis {
+        0 => (shape.min.x, shape.max.x),
+        1 => (shape.min.y, shape.max.y),
+        _ => (shape.min.z, shape.max.z),
+    }
 }

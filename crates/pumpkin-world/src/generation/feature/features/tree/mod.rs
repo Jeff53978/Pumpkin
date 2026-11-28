@@ -326,6 +326,39 @@ impl TreeFeature {
         use pumpkin_data::{Block, BlockDirection};
 
         let state_id = GenerationCache::get_block_state(chunk, &pos.0);
+        let block = state_id.to_block_id();
+        if OakLeavesLikeProperties::handles_block_id(block) {
+            let distance = BlockDirection::all()
+                .into_iter()
+                .map(|direction| {
+                    let neighbor = GenerationCache::get_block_state(
+                        chunk,
+                        &pos.offset(direction.to_offset()).0,
+                    );
+                    if neighbor
+                        .to_block_id()
+                        .has_tag(tag::Block::MINECRAFT_PREVENTS_NEARBY_LEAF_DECAY)
+                    {
+                        1
+                    } else if OakLeavesLikeProperties::handles_block_id(neighbor.to_block_id()) {
+                        OakLeavesLikeProperties::from_state_id(neighbor)
+                            .distance
+                            .saturating_add(1)
+                    } else {
+                        7
+                    }
+                })
+                .min()
+                .unwrap_or(7)
+                .min(7);
+            let mut props = OakLeavesLikeProperties::from_state_id(state_id);
+            if props.distance != distance {
+                props.distance = distance;
+                return Some(&block.to_block().states[props.to_index() as usize]);
+            }
+            return None;
+        }
+
         if BlockId::from_state_id(state_id) != BlockId::VINE
             || dir_to_neighbor == BlockDirection::Down
         {

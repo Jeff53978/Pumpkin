@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "lod_distance_chunks": 512,
+  "max_chunks_per_tick": 64,
+  "max_pending_chunks_per_player": 30000,
+  "max_requests_per_packet": 1024,
+  "enable_chunk_generation": true,
+  "generation_concurrency_limit_per_player": 32,
+  "generation_concurrency_limit_global": 128,
+  "bytes_per_second_limit_per_player": 50331648,
+  "bytes_per_second_limit_global": 268435456,
+  "data_version": 4671
+}

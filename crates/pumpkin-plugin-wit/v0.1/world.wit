@@ -650,6 +650,18 @@ interface %world {
         /// X and Z must be in the range [0, 15].
         get-block-state-id: func(pos: block-pos) -> u16;
 
+        /// Reads a complete 16x16x16 section of block state IDs in Y, Z, X order.
+        get-block-state-ids: func(section-y: s32) -> list<u16>;
+
+        /// Gets the inclusive world-section range stored in this chunk.
+        get-section-y-range: func() -> tuple<s32, s32>;
+
+        /// Reads the 4x4x4 biome samples for a section in Y, Z, X order.
+        get-biomes: func(section-y: s32) -> list<biome>;
+
+        /// Returns packed block and sky light arrays for a section, omitting all-zero layers.
+        get-light-data: func(section-y: s32) -> tuple<option<list<u8>>, option<list<u8>>>;
+
         /// Gets detailed block state information at the specified position relative to the chunk.
         /// X and Z must be in the range [0, 15].
         get-block-state: func(pos: block-pos) -> block-state;
@@ -799,6 +811,9 @@ interface %world {
 
         /// Gets the chunk at the specified chunk coordinates.
         get-chunk: func(x: s32, z: s32) -> option<chunk>;
+
+        /// Requests that a chunk stay loaded so plugins can read it after generation completes.
+        set-chunk-force-loaded: func(x: s32, z: s32, forced: bool);
 
         /// Gets the block state ID at the specified position.
         get-block-state-id: func(pos: block-pos) -> u16;

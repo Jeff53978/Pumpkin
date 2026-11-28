@@ -1,4 +1,4 @@
-use pumpkin_data::{Block, BlockState, tag};
+use pumpkin_data::{Block, BlockDirection, BlockState, tag};
 use pumpkin_util::{
     math::position::BlockPos,
     random::{RandomGenerator, RandomImpl},
@@ -99,6 +99,30 @@ impl LakeFeature {
                                 &place_pos.0,
                                 if place_air { air_state } else { fluid_state },
                             );
+                        }
+                    }
+                }
+            }
+        }
+
+        for xx in 0..16 {
+            for zz in 0..16 {
+                for yyx in 0..4 {
+                    if !grid[(xx * 16 + zz) * 8 + yyx] {
+                        continue;
+                    }
+                    let fluid_pos = origin.add(xx as i32, yyx as i32, zz as i32);
+                    let exposed = BlockDirection::all().iter().any(|direction| {
+                        let neighbor = fluid_pos.offset(direction.to_offset());
+                        GenerationCache::get_block_state(chunk, &neighbor.0)
+                            .to_state()
+                            .is_air()
+                    });
+                    if exposed {
+                        let (fluid, state) =
+                            GenerationCache::get_fluid_and_fluid_state(chunk, &fluid_pos.0);
+                        if !state.is_empty {
+                            chunk.schedule_fluid_tick(&fluid_pos.0, fluid);
                         }
                     }
                 }

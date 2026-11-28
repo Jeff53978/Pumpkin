@@ -1065,8 +1065,13 @@ impl DragonFight {
     }
 
     fn remove_all_bossbar(&mut self, world: &Arc<World>) {
-        for player in world.players.load().iter() {
-            if self.bossbar_players.contains(&player.gameprofile.id) {
+        let server = world.server.upgrade();
+        for uid in &self.bossbar_players {
+            if let Some(player) = server
+                .as_ref()
+                .and_then(|server| server.get_player_by_uuid(*uid))
+                .or_else(|| world.get_player_by_uuid(*uid))
+            {
                 player.remove_bossbar(self.bossbar_uuid);
             }
         }
@@ -1112,7 +1117,12 @@ impl DragonFight {
             .collect();
 
         for uid in &to_remove {
-            if let Some(player) = players.iter().find(|player| &player.gameprofile.id == uid) {
+            if let Some(player) = world
+                .server
+                .upgrade()
+                .and_then(|server| server.get_player_by_uuid(*uid))
+                .or_else(|| world.get_player_by_uuid(*uid))
+            {
                 player.remove_bossbar(self.bossbar_uuid);
             }
             self.bossbar_players.retain(|u| u != uid);

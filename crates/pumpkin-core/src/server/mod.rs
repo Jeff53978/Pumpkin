@@ -258,6 +258,12 @@ impl Server {
         }
 
         let seed = level_info.world_gen_settings.seed;
+        if seed as u64 != basic_config.seed.0 {
+            warn!(
+                "Configured seed {} differs from the saved world seed {}; existing worlds use the saved seed for terrain generation",
+                basic_config.seed.0 as i64, seed
+            );
+        }
         let level_info = Arc::new(ArcSwap::new(Arc::new(level_info)));
 
         let listing = std::sync::Mutex::new(CachedStatus::new(

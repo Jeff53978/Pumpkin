@@ -106,13 +106,33 @@ impl NetherNetListener {
         }
 
         let stop_token = server.stop_token.clone();
+        let external_ip = config.external_ip;
+        let listener = listener.into_std()?;
         tokio::spawn(async move {
-            let result = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(stop_token.cancelled_owned())
-            .await;
+            let tls = match nethernet_tls_config(external_ip).await {
+                Ok(config) => config,
+                Err(error) => {
+                    warn!("Failed to initialize Bedrock NetherNet TLS: {error}");
+                    return;
+                }
+            };
+            let handle = axum_server::Handle::new();
+            let shutdown_handle = handle.clone();
+            let shutdown_token = stop_token.clone();
+            tokio::spawn(async move {
+                shutdown_token.cancelled().await;
+                shutdown_handle.shutdown();
+            });
+            let server = match axum_server::from_tcp_rustls(listener, tls) {
+                Ok(server) => server.handle(handle),
+                Err(error) => {
+                    warn!("Failed to initialize NetherNet TLS listener: {error}");
+                    return;
+                }
+            };
+            let result = server
+                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                .await;
             if let Err(error) = result {
                 warn!("NetherNet signaling server stopped: {error}");
             }
@@ -133,6 +153,37 @@ impl NetherNetListener {
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
+}
+
+async fn nethernet_tls_config(
+    external_ip: Option<std::net::IpAddr>,
+) -> std::io::Result<axum_server::tls_rustls::RustlsConfig> {
+    let cert_path = "nethernet-cert.pem";
+    let key_path = "nethernet-key.pem";
+    if !tokio::fs::try_exists(cert_path).await? || !tokio::fs::try_exists(key_path).await? {
+        let mut subject_alt_names = vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+        ];
+        if let Some(ip) = external_ip {
+            subject_alt_names.push(ip.to_string());
+        }
+        if let Ok(route) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && route.connect("8.8.8.8:80").is_ok()
+            && let Ok(address) = route.local_addr()
+        {
+            subject_alt_names.push(address.ip().to_string());
+        }
+        let certified_key =
+            rcgen::generate_simple_self_signed(subject_alt_names).map_err(std::io::Error::other)?;
+        tokio::fs::write(cert_path, certified_key.cert.pem()).await?;
+        tokio::fs::write(key_path, certified_key.signing_key.serialize_pem()).await?;
+        info!("Generated self-signed certificate for Bedrock NetherNet TLS");
+    }
+    axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_path, key_path)
+        .await
+        .map_err(std::io::Error::other)
 }
 
 async fn unknown_request(ConnectInfo(address): ConnectInfo<SocketAddr>, uri: Uri) -> Response {

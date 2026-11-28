@@ -5,6 +5,7 @@ use crossbeam::atomic::AtomicCell;
 use pumpkin_data::{Block, BlockDirection, BlockState};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
+use pumpkin_world::block::BlockStateCodec;
 
 use crate::world::{BlockFlags, World};
 
@@ -88,6 +89,20 @@ impl PistonBlockEntity {
             // via Entity.move(PISTON), but we skip them here to avoid teleport jank.
             if entity.get_player().is_some() {
                 continue;
+            }
+
+            if Block::from_state_id(self.pushed_block_state.id) == &Block::SLIME_BLOCK {
+                let mut velocity = e.velocity.load();
+                match motion_dir {
+                    BlockDirection::East => velocity.x = 1.0,
+                    BlockDirection::West => velocity.x = -1.0,
+                    BlockDirection::Up => velocity.y = 1.0,
+                    BlockDirection::Down => velocity.y = -1.0,
+                    BlockDirection::South => velocity.z = 1.0,
+                    BlockDirection::North => velocity.z = -1.0,
+                }
+                e.velocity.store(velocity);
+                e.velocity_dirty.store(true, Ordering::Relaxed);
             }
 
             let entity_aabb = e.bounding_box.load();
@@ -256,12 +271,15 @@ impl BlockEntity for PistonBlockEntity {
     where
         Self: Sized,
     {
-        // TODO
-        let pushed_block_state = Block::AIR.default_state;
         let facing = nbt.get_byte(FACING).unwrap_or(0);
         let last_progress = nbt.get_float(LAST_PROGRESS).unwrap_or(0.0);
         let extending = nbt.get_bool(EXTENDING).unwrap_or(false);
         let source = nbt.get_bool(SOURCE).unwrap_or(false);
+        let pushed_block_state = nbt
+            .get_compound("blockState")
+            .and_then(BlockStateCodec::state_from_nbt)
+            .map(BlockState::from_id)
+            .unwrap_or(Block::AIR.default_state);
         Self {
             pushed_block_state,
             position,
@@ -274,7 +292,10 @@ impl BlockEntity for PistonBlockEntity {
     }
 
     fn write_nbt(&self, nbt: &mut NbtCompound) {
-        // TODO: pushed_block_state
+        nbt.put_compound(
+            "blockState",
+            BlockStateCodec::state_to_nbt(self.pushed_block_state.id),
+        );
         nbt.put_byte(FACING, self.facing.to_index() as i8);
         nbt.put_float(LAST_PROGRESS, self.last_progress.load());
         nbt.put_bool(EXTENDING, self.extending);
@@ -283,7 +304,10 @@ impl BlockEntity for PistonBlockEntity {
 
     fn chunk_data_nbt(&self) -> Option<NbtCompound> {
         let mut nbt = NbtCompound::new();
-        // TODO: pushed_block_state
+        nbt.put_compound(
+            "blockState",
+            BlockStateCodec::state_to_nbt(self.pushed_block_state.id),
+        );
         nbt.put_byte(FACING, self.facing.to_index() as i8);
         nbt.put_float(LAST_PROGRESS, self.last_progress.load());
         nbt.put_bool(EXTENDING, self.extending);
