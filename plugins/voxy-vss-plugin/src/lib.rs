@@ -316,12 +316,13 @@ impl CommandHandler for PregenCommandHandler {
             ));
             return Ok(0);
         }
+        let mut added = 0;
         for position in positions {
             if session.pre_generate.insert(position) {
                 session.pre_generate_queue.push_back(position);
+                added += 1;
             }
         }
-        let added = session.pre_generate.len() - pending;
         info!(player = %player_name, center_chunk_x = center.0, center_chunk_z = center.1, radius_chunks = radius, queued_chunks = added, "Queued Voxy circular pre-generation");
         sender.send_message(text(&format!(
             "Queued {added} chunks in a {radius}-chunk radius. Chunks and Voxy LOD cache will be generated and streamed in the background."
