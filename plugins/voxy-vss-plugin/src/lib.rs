@@ -3,7 +3,7 @@ use std::{
     fs,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use pumpkin_plugin_api::{
@@ -31,12 +31,6 @@ const MAX_PREGEN_RADIUS_CHUNKS: i32 = 120;
 
 struct VoxyVssPlugin {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
-    global_rate: Arc<Mutex<GlobalRate>>,
-}
-
-struct GlobalRate {
-    bytes_sent_window: u64,
-    window_started: Instant,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -124,18 +118,12 @@ struct Session {
     forced_queue: VecDeque<(i32, i32)>,
     pre_generate_queue: VecDeque<(i32, i32)>,
     pre_generate: HashSet<(i32, i32)>,
-    bytes_sent_window: u64,
-    window_started: Instant,
 }
 
 impl Plugin for VoxyVssPlugin {
     fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            global_rate: Arc::new(Mutex::new(GlobalRate {
-                bytes_sent_window: 0,
-                window_started: Instant::now(),
-            })),
         }
     }
 
@@ -180,7 +168,6 @@ impl Plugin for VoxyVssPlugin {
             TickHandler {
                 sessions: Arc::clone(&self.sessions),
                 config: Arc::clone(&config),
-                global_rate: Arc::clone(&self.global_rate),
                 cache_dir,
             },
             EventPriority::Normal,
@@ -379,8 +366,6 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
                             forced_queue: VecDeque::new(),
                             pre_generate_queue: VecDeque::new(),
                             pre_generate: HashSet::new(),
-                            bytes_sent_window: 0,
-                            window_started: Instant::now(),
                         },
                     );
                 }
@@ -481,7 +466,6 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
 struct TickHandler {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     config: Arc<VssConfig>,
-    global_rate: Arc<Mutex<GlobalRate>>,
     cache_dir: Arc<PathBuf>,
 }
 
@@ -498,7 +482,9 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
             |_| Vec::new(),
             |sessions| sessions.keys().cloned().collect(),
         );
+        let mut global_tick_budget = self.config.bytes_per_second_limit_global / 20;
         for name in players {
+            let mut player_tick_budget = self.config.bytes_per_second_limit_per_player / 20;
             let Some(player) = server.get_player_by_name(&name) else {
                 continue;
             };
@@ -671,54 +657,28 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                     continue;
                 }
                 let column_bytes = u64::try_from(column.len()).unwrap_or(u64::MAX);
-                let within_rate = self.global_rate.lock().ok().is_some_and(|mut global| {
-                    if global.window_started.elapsed().as_secs() >= 1 {
-                        global.window_started = Instant::now();
-                        global.bytes_sent_window = 0;
-                    }
-                    if global.bytes_sent_window.saturating_add(column_bytes)
-                        > self.config.bytes_per_second_limit_global
-                    {
-                        self.requeue(&name, position, pre_generating);
+                if column_bytes > global_tick_budget || column_bytes > player_tick_budget {
+                    self.requeue(&name, position, pre_generating);
+                    break;
+                }
+                let player_allowed = self.sessions.lock().ok().is_some_and(|mut sessions| {
+                    let Some(session) = sessions.get_mut(&name) else {
                         return false;
+                    };
+                    session.forced_queue.retain(|pending| *pending != position);
+                    session
+                        .pre_generate_queue
+                        .retain(|pending| *pending != position);
+                    session.pre_generate.remove(&position);
+                    if session.forced.remove(&position) {
+                        world.set_chunk_force_loaded(cx, cz, false);
                     }
-                    let player_allowed = self.sessions.lock().ok().is_some_and(|mut sessions| {
-                        let Some(session) = sessions.get_mut(&name) else {
-                            return false;
-                        };
-                        if session.window_started.elapsed().as_secs() >= 1 {
-                            session.window_started = Instant::now();
-                            session.bytes_sent_window = 0;
-                        }
-                        if session.bytes_sent_window.saturating_add(column_bytes)
-                            > self.config.bytes_per_second_limit_per_player
-                        {
-                            if pre_generating {
-                                session.pre_generate_queue.push_front(position);
-                            } else {
-                                session.queued.insert(position);
-                                session.queue.push_front(position);
-                            }
-                            return false;
-                        }
-                        session.bytes_sent_window += column_bytes;
-                        session.forced_queue.retain(|pending| *pending != position);
-                        session
-                            .pre_generate_queue
-                            .retain(|pending| *pending != position);
-                        session.pre_generate.remove(&position);
-                        if session.forced.remove(&position) {
-                            world.set_chunk_force_loaded(cx, cz, false);
-                        }
-                        true
-                    });
-                    if player_allowed {
-                        global.bytes_sent_window += column_bytes;
-                    }
-                    player_allowed
+                    true
                 });
-                if within_rate {
+                if player_allowed {
                     java_player.send_custom_payload(VOXEL_COLUMN, &column);
+                    global_tick_budget -= column_bytes;
+                    player_tick_budget -= column_bytes;
                     let batch_complete = pre_generating
                         && self.sessions.lock().is_ok_and(|sessions| {
                             sessions
