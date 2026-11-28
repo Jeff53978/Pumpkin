@@ -1,4 +1,4 @@
-# === APPLE FILE SYSTEM CRAP ===
+﻿# === APPLE FILE SYSTEM CRAP ===
 # General
 .DS_Store
 .AppleDouble
@@ -171,3 +171,5 @@ minecraft-sources*/
 /plugins/voxy-vss-plugin/target-gnu
 /target-gnu/release
 /target-gnu/wasm32-wasip2
+gametestserver/
+report.xml

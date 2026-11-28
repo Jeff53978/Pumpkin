@@ -1,14 +1,11 @@
-use super::server_test_manager::{drain_game_test_queue, has_pending_game_tests};
-
 use crate::{
     plugin::server::{
         server_tick_end::ServerTickEndEvent, server_tick_start::ServerTickStartEvent,
     },
     server::Server,
 };
-use pumpkin_gametest::GameTestRunner;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -50,8 +47,7 @@ impl Ticker {
         // Single monotonic base, the schedule is plain nanosecond arithmetic.
         let base = Instant::now();
         let mut schedule = TickSchedule::new();
-        let mut game_test_runner = GameTestRunner::new();
-        let tick_end_event_running = Arc::new(AtomicBool::new(false));
+        server.game_test_driver.set_ticker_running(true);
 
         let park_thread = std::thread::current();
         let stop = server.stop_token.clone();
@@ -89,19 +85,14 @@ impl Ticker {
             manager.tick();
 
             let tick_number = server.tick_count.load(Ordering::Relaxed);
-            let mut tick_start_event_elapsed = Duration::ZERO;
             if server.plugin_manager.has_handlers::<ServerTickStartEvent>() {
-                let event_start = Instant::now();
                 server
                     .plugin_manager
-                    .fire_blocking(server, &mut ServerTickStartEvent::new(tick_number));
-                tick_start_event_elapsed = event_start.elapsed();
+                    .fire_blocking(server, ServerTickStartEvent::new(tick_number));
             }
 
-            let should_tick_game_tests = (manager.runs_normally() || sprinting)
-                && (has_pending_game_tests() || !game_test_runner.is_empty());
+            let should_tick_game_tests = server.game_test_driver.has_work(server);
 
-            let server_tick_start = Instant::now();
             if sprinting {
                 manager.start_sprint_tick_work();
                 server.tick();
@@ -112,52 +103,20 @@ impl Ticker {
             } else {
                 server.tick();
             }
-            let server_tick_elapsed = server_tick_start.elapsed();
 
-            let mut game_test_elapsed = Duration::ZERO;
             if should_tick_game_tests {
-                let game_test_start = Instant::now();
-                server.runtime.block_on(async {
-                    drain_game_test_queue(server, &mut game_test_runner).await;
-                    game_test_runner.tick().await;
-                });
-                game_test_elapsed = game_test_start.elapsed();
+                server
+                    .runtime
+                    .block_on(server.game_test_driver.tick(server));
             }
 
             let tick_duration_nanos = elapsed_nanos(base) - tick_start_nanos;
 
             let tick_number = server.tick_count.load(Ordering::Relaxed);
-            let mut tick_end_event_elapsed = Duration::ZERO;
             if server.plugin_manager.has_handlers::<ServerTickEndEvent>() {
-                let event_start = Instant::now();
-                if tick_end_event_running
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    let server = Arc::clone(server);
-                    let event_running = Arc::clone(&tick_end_event_running);
-                    let mut event = ServerTickEndEvent::new(tick_number, tick_duration_nanos);
-                    let runtime = server.runtime.clone();
-                    let task_runtime = runtime.clone();
-                    runtime.spawn_blocking(move || {
-                        task_runtime.block_on(server.plugin_manager.fire(&server, &mut event));
-                        event_running.store(false, Ordering::Release);
-                    });
-                }
-                tick_end_event_elapsed = event_start.elapsed();
-            }
-
-            if tick_start_event_elapsed >= Duration::from_secs(1)
-                || server_tick_elapsed >= Duration::from_secs(1)
-                || game_test_elapsed >= Duration::from_secs(1)
-                || tick_end_event_elapsed >= Duration::from_secs(1)
-            {
-                warn!(
-                    "Slow server tick stages: start event {:?}, server {:?}, game tests {:?}, end event {:?}",
-                    tick_start_event_elapsed,
-                    server_tick_elapsed,
-                    game_test_elapsed,
-                    tick_end_event_elapsed,
+                server.plugin_manager.fire_blocking(
+                    server,
+                    ServerTickEndEvent::new(tick_number, tick_duration_nanos),
                 );
             }
 
@@ -174,6 +133,7 @@ impl Ticker {
             }
         }
 
+        server.game_test_driver.set_ticker_running(false);
         debug!("Ticker stopped");
     }
 }
