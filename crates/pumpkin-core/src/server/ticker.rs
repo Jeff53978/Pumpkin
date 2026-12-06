@@ -138,14 +138,22 @@ impl Ticker {
             mvdbg[3] += elapsed_nanos(base) - schedule.next_tick_nanos;
             mvdbg_n += 1;
             if mvdbg_n == 200 {
-                eprintln!(
-                    "MVDBG avg/tick over 200: start_event={:.2}ms game_incl_start={:.2}ms end_event={:.2}ms wake_late={:.2}ms behind_now={:.0}ms",
-                    mvdbg[0] as f64 / 200e6,
-                    mvdbg[1] as f64 / 200e6,
-                    mvdbg[2] as f64 / 200e6,
-                    mvdbg[3] as f64 / 200e6,
-                    (elapsed_nanos(base) - schedule.next_tick_nanos) as f64 / 1e6
-                );
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("mvdbg_tick.txt")
+                {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        file,
+                        "avg/tick over 200: start_event={:.2}ms game_incl_start={:.2}ms end_event={:.2}ms wake_late={:.2}ms behind_now={:.0}ms",
+                        mvdbg[0] as f64 / 200e6,
+                        mvdbg[1] as f64 / 200e6,
+                        mvdbg[2] as f64 / 200e6,
+                        mvdbg[3] as f64 / 200e6,
+                        (elapsed_nanos(base) - schedule.next_tick_nanos) as f64 / 1e6
+                    );
+                }
                 mvdbg = [0; 5];
                 mvdbg_n = 0;
             }
