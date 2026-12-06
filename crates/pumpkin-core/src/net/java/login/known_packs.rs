@@ -7,7 +7,10 @@ impl PendingConnection {
     pub async fn handle_known_packs(&mut self, server: &Server) {
         let version = CURRENT_MC_VERSION;
         let synced = server.datapack_manager.get_all_synced_registries();
-        for reg in &synced {
+        for reg in synced.iter().filter(|reg| {
+            // GameTest registries use a 26.x element format that clients older than 26.3 cannot parse.
+            reg.registry_id != "minecraft:test_instance" && reg.registry_id != "minecraft:test_environment"
+        }) {
             self.send_packet_now(&CRegistryData::new(&reg.registry_id, &reg.registry_entries))
                 .await;
         }
