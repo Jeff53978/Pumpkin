@@ -3064,7 +3064,18 @@ impl DataComponentCodec<Self> for BannerPatternsImpl {
     fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
         seq.write_var_int(&VarInt::from(self.layers.len() as i32))?;
         for layer in &self.layers {
+            // Holder id 0 sends the pattern inline: asset id, then translation key.
             seq.write_var_int(&VarInt(0))?;
+            let asset_id = if layer.pattern.contains(':') {
+                layer.pattern.clone()
+            } else {
+                format!("minecraft:{}", layer.pattern)
+            };
+            let (namespace, path) = asset_id
+                .split_once(':')
+                .unwrap_or(("minecraft", asset_id.as_str()));
+            seq.write_string(&asset_id)?;
+            seq.write_string(&format!("block.{namespace}.banner.{path}"))?;
             seq.write_var_int(&VarInt::from(layer.color.id() as i32))?;
         }
         Ok(())
@@ -3074,13 +3085,18 @@ impl DataComponentCodec<Self> for BannerPatternsImpl {
         let len = read_count(seq, usize::MAX)?;
         let mut layers = Vec::with_capacity(len.min(MAX_INITIAL_COLLECTION_SIZE));
         for _ in 0..len {
-            let _pattern = seq.get_var_int()?.0;
+            let holder = seq.get_var_int()?.0;
+            // A registered pattern is only an id; an inline one carries its asset id and key.
+            let pattern = if holder == 0 {
+                let asset_id = seq.get_str()?.to_string();
+                let _translation_key = seq.get_str()?;
+                asset_id
+            } else {
+                String::new()
+            };
             let color_id = seq.get_var_int()?.0 as u8;
             let color = pumpkin_data::dye_color::DyeColor::by_id(color_id).unwrap_or_default();
-            layers.push(pumpkin_data::data_component_impl::BannerPatternLayer {
-                pattern: String::new(),
-                color,
-            });
+            layers.push(pumpkin_data::data_component_impl::BannerPatternLayer { pattern, color });
         }
         Ok(Self { layers })
     }
@@ -3676,6 +3692,32 @@ mod tests {
         bytes.push(0); // no signature
         bytes.extend_from_slice(&[0, 0, 0, 0]); // no texture, cape, elytra, model
         bytes
+    }
+
+    #[test]
+    fn banner_patterns_are_written_inline_with_asset_id_and_translation_key() {
+        let patterns = BannerPatternsImpl {
+            layers: vec![pumpkin_data::data_component_impl::BannerPatternLayer {
+                pattern: "minecraft:rhombus".to_string(),
+                color: pumpkin_data::dye_color::DyeColor::by_id(9).unwrap(),
+            }],
+        };
+        let mut encoded = Vec::new();
+        patterns.serialize(&mut encoded).unwrap();
+
+        let mut expected = vec![
+            1, // one layer
+            0, // inline pattern, not a registry id
+            17,
+        ];
+        expected.extend_from_slice(b"minecraft:rhombus");
+        expected.push(30);
+        expected.extend_from_slice(b"block.minecraft.banner.rhombus");
+        expected.push(9); // cyan
+        assert_eq!(encoded, expected);
+
+        let decoded = BannerPatternsImpl::deserialize(&mut encoded.as_slice()).unwrap();
+        assert_eq!(decoded, patterns);
     }
 
     #[test]
