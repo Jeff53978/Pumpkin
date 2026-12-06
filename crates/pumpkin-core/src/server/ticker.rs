@@ -113,10 +113,19 @@ impl Ticker {
             let tick_duration_nanos = elapsed_nanos(base) - tick_start_nanos;
 
             let tick_number = server.tick_count.load(Ordering::Relaxed);
+            let mvdbg_end_start = elapsed_nanos(base);
             if server.plugin_manager.has_handlers::<ServerTickEndEvent>() {
                 server.plugin_manager.fire_blocking(
                     server,
                     ServerTickEndEvent::new(tick_number, tick_duration_nanos),
+                );
+            }
+            // MVDBG temporary: show which tick phase stalls.
+            let mvdbg_end_ms = (elapsed_nanos(base) - mvdbg_end_start) / 1_000_000;
+            if tick_duration_nanos > 300_000_000 || mvdbg_end_ms > 100 {
+                eprintln!(
+                    "MVDBG slow tick #{tick_number}: game={}ms plugin_end={mvdbg_end_ms}ms",
+                    tick_duration_nanos / 1_000_000
                 );
             }
 
