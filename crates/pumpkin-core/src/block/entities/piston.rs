@@ -278,8 +278,7 @@ impl BlockEntity for PistonBlockEntity {
         let pushed_block_state = nbt
             .get_compound("blockState")
             .and_then(BlockStateCodec::state_from_nbt)
-            .map(BlockState::from_id)
-            .unwrap_or(Block::AIR.default_state);
+            .map_or(Block::AIR.default_state, BlockState::from_id);
         Self {
             pushed_block_state,
             position,

@@ -96,11 +96,7 @@ pub fn get_spread<T: FlowingFluid + Sync + ?Sized>(
         // Add all directions with equal minimum distance
         if slope_dist <= min_dist {
             // Check if the fluid at this position can be replaced
-            let can_replace = flowing_trait::can_be_replaced_with(
-                fluid,
-                side_state,
-                direction,
-            );
+            let can_replace = flowing_trait::can_be_replaced_with(fluid, side_state, direction);
 
             if can_replace {
                 result[slot] = Some((direction, new_fluid_props));

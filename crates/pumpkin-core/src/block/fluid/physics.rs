@@ -134,8 +134,8 @@ pub fn can_pass_through_wall(
 
     let fully_occluded = u_edges.windows(2).all(|u| {
         v_edges.windows(2).all(|v| {
-            let center_u = (u[0] + u[1]) / 2.0;
-            let center_v = (v[0] + v[1]) / 2.0;
+            let center_u = f64::midpoint(u[0], u[1]);
+            let center_v = f64::midpoint(v[0], v[1]);
             rectangles.iter().any(|&(min_u, max_u, min_v, max_v)| {
                 center_u >= min_u && center_u <= max_u && center_v >= min_v && center_v <= max_v
             })
@@ -144,7 +144,10 @@ pub fn can_pass_through_wall(
     !fully_occluded
 }
 
-fn axis_bounds(shape: &pumpkin_util::math::boundingbox::BoundingBox, axis: usize) -> (f64, f64) {
+const fn axis_bounds(
+    shape: &pumpkin_util::math::boundingbox::BoundingBox,
+    axis: usize,
+) -> (f64, f64) {
     match axis {
         0 => (shape.min.x, shape.max.x),
         1 => (shape.min.y, shape.max.y),

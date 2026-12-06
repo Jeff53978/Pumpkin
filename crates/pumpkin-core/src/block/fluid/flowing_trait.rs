@@ -193,11 +193,7 @@ pub trait FlowingFluid: Send + Sync {
         // Try to flow down first
         if can_pass_down
             && let Some(new_below) = self.get_new_liquid(world, fluid, &below_pos)
-            && can_be_replaced_with(
-                fluid,
-                below_state,
-                BlockDirection::Down,
-            )
+            && can_be_replaced_with(fluid, below_state, BlockDirection::Down)
         {
             self.spread_to(world, fluid, &below_pos, new_below);
 
