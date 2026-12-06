@@ -5,6 +5,7 @@ use crate::{
     codec::item_stack_seralizer::ItemStackSerializer,
     ser::{NetworkReadExt, NetworkWriteExt, ReadingError, WritingError},
 };
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::packet::clientbound::play::SET_EQUIPMENT;
 use pumpkin_macros::java_packet;
 use pumpkin_util::version::JavaMinecraftVersion;
@@ -74,8 +75,19 @@ impl ClientPacket for CSetEquipment {
         }
 
         if *version >= JavaMinecraftVersion::V_1_16 {
-            let size = self.equipment.len();
-            for (i, equipment) in self.equipment.iter().enumerate() {
+            // The 1.16+ format needs at least one entry, so an empty list is sent as air in
+            // every equipment slot (mainhand, offhand, feet, legs, chest, head).
+            let cleared: Vec<(i8, ItemStackSerializer<'static>)>;
+            let equipment_list: &[(i8, ItemStackSerializer<'_>)] = if self.equipment.is_empty() {
+                cleared = (0..=5)
+                    .map(|slot| (slot, ItemStackSerializer::from(ItemStack::EMPTY.clone())))
+                    .collect();
+                &cleared
+            } else {
+                &self.equipment
+            };
+            let size = equipment_list.len();
+            for (i, equipment) in equipment_list.iter().enumerate() {
                 let slot = equipment.0;
                 let last = i == size - 1;
                 let slot_byte = if last { slot } else { slot | -128 };
