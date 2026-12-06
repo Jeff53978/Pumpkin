@@ -2,10 +2,20 @@ use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Block, BlockDirection, BlockState, fluid::Fluid, tag};
 use pumpkin_util::math::position::BlockPos;
 
+/// Blocks whose `getFluidState` is always water in vanilla, so water neither replaces nor washes them away.
+#[must_use]
+pub fn is_always_water_filled(block: &Block) -> bool {
+    block == &Block::KELP
+        || block == &Block::KELP_PLANT
+        || block == &Block::SEAGRASS
+        || block == &Block::TALL_SEAGRASS
+        || block == &Block::BUBBLE_COLUMN
+}
+
 /// Check if a specific block can be replaced by fluid (based on block properties)
 #[must_use]
 pub fn can_be_replaced(block_state: &BlockState, block: &Block, fluid: &'static Fluid) -> bool {
-    if block.is_waterlogged(block_state.id) {
+    if block.is_waterlogged(block_state.id) || is_always_water_filled(block) {
         return false;
     }
     if fluid.matches_type(&Fluid::WATER) && block_state.set_waterlogged(true).is_some() {
