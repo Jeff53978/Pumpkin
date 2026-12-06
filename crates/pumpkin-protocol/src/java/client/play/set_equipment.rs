@@ -96,16 +96,23 @@ impl ClientPacket for CSetEquipment {
                 body.write_i8(slot_byte)?;
                 equipment.1.write_with_version(&mut body, version)?;
             }
-            eprintln!(
-                "MVDBG set_equipment entity={} version={:?} items={:?} body={:02x?}",
-                self.entity_id.0,
-                version,
-                equipment_list
-                    .iter()
-                    .map(|(s, i)| (*s, i.0.item.id, i.0.item_count))
-                    .collect::<Vec<_>>(),
-                body
-            );
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("mvdbg_equipment.txt")
+            {
+                let _ = writeln!(
+                    file,
+                    "entity={} version={:?} items={:?} body={:02x?}",
+                    self.entity_id.0,
+                    version,
+                    equipment_list
+                        .iter()
+                        .map(|(s, i)| (*s, i.0.item.id, i.0.item_count))
+                        .collect::<Vec<_>>(),
+                    body
+                );
+            }
             write.write_all(&body)?;
         } else if let Some(equipment) = self.equipment.first() {
             let slot = slot_to_version(equipment.0, version);
