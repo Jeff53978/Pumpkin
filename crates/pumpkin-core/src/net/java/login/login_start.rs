@@ -43,13 +43,23 @@ impl PendingConnection {
             velocity::velocity_login(self).await;
             None
         } else if proxy.enabled && proxy.bungeecord.enabled {
+            let login_uuid = login_start.uuid;
             match bungeecord::bungeecord_login(
                 &self.address,
                 &self.server_address,
                 login_start.name.into_string(),
                 &proxy.bungeecord.secret,
             ) {
-                Ok((_ip, profile)) => {
+                Ok((_ip, mut profile)) => {
+                    // ViaProxy verifies the account but forwards its uuid only in login start.
+                    if self
+                        .server_address
+                        .split('\0')
+                        .nth(2)
+                        .is_none_or(str::is_empty)
+                    {
+                        profile.id = login_uuid;
+                    }
                     self.gameprofile = Some(profile.clone());
                     self.finish_login(server, &profile).await
                 }
