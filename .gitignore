@@ -175,3 +175,8 @@ gametestserver/
 report.xml
 /target-wasip2
 /target-gnu
+/plugins/voxy-vss-plugin/target-rustup
+/target-mvdbg3
+/target-mvdbg
+/target-mvdbg2
+/target-mvdbg4
