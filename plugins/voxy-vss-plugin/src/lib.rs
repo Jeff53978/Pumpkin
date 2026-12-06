@@ -484,6 +484,9 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
             |sessions| sessions.keys().cloned().collect(),
         );
         let mut global_tick_budget = self.config.bytes_per_second_limit_global / 20;
+        // Column serialization and cache I/O run on the tick thread, so cap the time spent per tick.
+        let tick_started = std::time::Instant::now();
+        let tick_time_budget = std::time::Duration::from_millis(6);
         for name in players {
             let mut player_tick_budget = self.config.bytes_per_second_limit_per_player / 20;
             let Some(player) = server.get_player_by_name(&name) else {
@@ -502,6 +505,9 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                 continue;
             };
             for _ in 0..self.config.max_chunks_per_tick.max(1) {
+                if tick_started.elapsed() >= tick_time_budget {
+                    return event;
+                }
                 let Some((position, pre_generating)) =
                     self.sessions.lock().ok().and_then(|mut sessions| {
                         let session = sessions.get_mut(&name)?;
@@ -521,7 +527,24 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                     break;
                 };
                 let (cx, cz) = position;
-                let Some(chunk) = world.get_chunk(cx, cz) else {
+                let cache_path = lod_cache_path(
+                    &self.cache_dir,
+                    &world.get_dimension(),
+                    protocol,
+                    self.config.data_version,
+                    cx,
+                    cz,
+                );
+                // A cached column needs no chunk, so check it first to avoid loading chunks and their entities.
+                let cached_column = if pre_generating {
+                    None
+                } else {
+                    fs::read(&cache_path).ok()
+                };
+                let chunk = if cached_column.is_some() {
+                    None
+                } else {
+                    let Some(chunk) = world.get_chunk(cx, cz) else {
                     if self.config.enable_chunk_generation {
                         let (already_forced, player_has_slot, has_global_slot) = self
                             .sessions
@@ -566,24 +589,14 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                         }
                     }
                     continue;
-                };
-                let cache_path = lod_cache_path(
-                    &self.cache_dir,
-                    &world.get_dimension(),
-                    protocol,
-                    self.config.data_version,
-                    cx,
-                    cz,
-                );
-                let cached_column = if pre_generating {
-                    None
-                } else {
-                    fs::read(&cache_path).ok()
+                    };
+                    Some(chunk)
                 };
                 let cache_hit = cached_column.is_some();
                 let column = cached_column.or_else(|| {
+                    let chunk = chunk.as_ref()?;
                     let mut dictionary = IdentityDictionary::default();
-                    serialize_column(&world, &chunk, cx, cz, protocol, &mut dictionary)
+                    serialize_column(&world, chunk, cx, cz, protocol, &mut dictionary)
                 });
                 let Some(column) = column else {
                     warn!(
