@@ -14,6 +14,7 @@ use pumpkin_plugin_api::{
         EventData, EventHandler, EventPriority, PlayerCustomPayloadEvent, PlayerLeaveEvent,
         ServerTickEndEvent,
     },
+    permission,
 };
 use tracing::{debug, info, warn};
 
@@ -28,6 +29,9 @@ const DEFAULT_MAX_CHUNKS_PER_TICK: usize = 64;
 const DEFAULT_MAX_PENDING_PER_PLAYER: usize = 30_000;
 const DEFAULT_BYTES_PER_SECOND_PER_PLAYER: u64 = 48 * 1024 * 1024;
 const MAX_PREGEN_RADIUS_CHUNKS: i32 = 120;
+const PLUGIN_NAME: &str = "pumpkin-voxy-vss";
+const LOD_COMMAND: &str = "lod";
+const LOD_COMMAND_PERMISSION: &str = "command.lod";
 
 struct VoxyVssPlugin {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
@@ -129,7 +133,7 @@ impl Plugin for VoxyVssPlugin {
 
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
-            name: "pumpkin-voxy-vss".into(),
+            name: PLUGIN_NAME.into(),
             version: env!("CARGO_PKG_VERSION").into(),
             authors: vec!["Jeff".into()],
             description: "Voxy Server-Side LOD support for Pumpkin".into(),
@@ -199,23 +203,16 @@ fn register_pregen_command(
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     config: Arc<VssConfig>,
 ) {
-    let radius = CommandNode::argument(
-        "radius".into(),
-        &ArgumentType::Integer((Some(1), Some(MAX_PREGEN_RADIUS_CHUNKS))),
-    );
-    let radius = radius.execute(PregenCommandHandler {
-        sessions: Arc::clone(&sessions),
-        config: Arc::clone(&config),
-    });
-    let z = CommandNode::argument("z".into(), &ArgumentType::String(StringType::SingleWord));
-    let z = z.then(radius);
-    let x = CommandNode::argument("x".into(), &ArgumentType::String(StringType::SingleWord));
-    let x = x.then(z);
-    let pregen = CommandNode::literal("pregen".into());
-    let pregen = pregen.then(x);
-    let description = "Generate and cache a circular Voxy LOD area";
-    let legacy = Command::new(&["voxy".into()], description);
-    context.register_command(legacy.then(pregen), "");
+    // An unregistered node denies everyone, so the command needs its own registered permission.
+    let permission = permission::Permission {
+        node: format!("{PLUGIN_NAME}:{LOD_COMMAND_PERMISSION}"),
+        description: "Allows pre-generating Voxy LOD areas".into(),
+        default: permission::PermissionDefault::Op(permission::PermissionLevel::Two),
+        children: vec![],
+    };
+    if let Err(error) = context.register_permission(&permission) {
+        warn!(%error, "Could not register the LOD command permission");
+    }
 
     let radius = CommandNode::argument(
         "radius".into(),
@@ -226,8 +223,14 @@ fn register_pregen_command(
     let z = z.then(radius);
     let x = CommandNode::argument("x".into(), &ArgumentType::String(StringType::SingleWord));
     let x = x.then(z);
-    let direct = Command::new(&["pregen".into()], description);
-    context.register_command(direct.then(x), "");
+    let pregen = CommandNode::literal("pregen".into());
+    let pregen = pregen.then(x);
+    // `/voxy` and `/vss` are taken by the client mod, so the server command uses its own root.
+    let command = Command::new(
+        &[LOD_COMMAND.into()],
+        "Generate and cache a circular Voxy LOD area",
+    );
+    context.register_command(command.then(pregen), LOD_COMMAND_PERMISSION);
 }
 
 struct PregenCommandHandler {
@@ -272,7 +275,7 @@ impl CommandHandler for PregenCommandHandler {
             (parse_arg("x"), parse_arg("z"), parse_arg("radius"))
         else {
             sender.send_error(text(
-                "Usage: /pregen <block-x> <block-z> <radius-in-chunks>",
+                "Usage: /lod pregen <block-x> <block-z> <radius-in-chunks>",
             ));
             return Ok(0);
         };
@@ -545,50 +548,51 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                     None
                 } else {
                     let Some(chunk) = world.get_chunk(cx, cz) else {
-                    if self.config.enable_chunk_generation {
-                        let (already_forced, player_has_slot, has_global_slot) = self
-                            .sessions
-                            .lock()
-                            .ok()
-                            .and_then(|sessions| {
-                                let session = sessions.get(&name)?;
-                                let forced_count: usize =
-                                    sessions.values().map(|session| session.forced.len()).sum();
-                                Some((
-                                    session.forced.contains(&position),
-                                    session.forced.len()
-                                        < self.config.generation_concurrency_limit_per_player,
-                                    forced_count < self.config.generation_concurrency_limit_global,
-                                ))
-                            })
-                            .unwrap_or_default();
-                        if !already_forced && player_has_slot && has_global_slot {
-                            world.set_chunk_force_loaded(cx, cz, true);
-                            if let Ok(mut sessions) = self.sessions.lock()
-                                && let Some(session) = sessions.get_mut(&name)
-                            {
-                                session.forced.insert(position);
-                                session.forced_queue.push_back(position);
-                                debug!(
-                                    player = %name,
-                                    chunk_x = cx,
-                                    chunk_z = cz,
-                                    forced_chunks = session.forced.len(),
-                                    "Requested Voxy VSS chunk generation"
-                                );
+                        if self.config.enable_chunk_generation {
+                            let (already_forced, player_has_slot, has_global_slot) = self
+                                .sessions
+                                .lock()
+                                .ok()
+                                .and_then(|sessions| {
+                                    let session = sessions.get(&name)?;
+                                    let forced_count: usize =
+                                        sessions.values().map(|session| session.forced.len()).sum();
+                                    Some((
+                                        session.forced.contains(&position),
+                                        session.forced.len()
+                                            < self.config.generation_concurrency_limit_per_player,
+                                        forced_count
+                                            < self.config.generation_concurrency_limit_global,
+                                    ))
+                                })
+                                .unwrap_or_default();
+                            if !already_forced && player_has_slot && has_global_slot {
+                                world.set_chunk_force_loaded(cx, cz, true);
+                                if let Ok(mut sessions) = self.sessions.lock()
+                                    && let Some(session) = sessions.get_mut(&name)
+                                {
+                                    session.forced.insert(position);
+                                    session.forced_queue.push_back(position);
+                                    debug!(
+                                        player = %name,
+                                        chunk_x = cx,
+                                        chunk_z = cz,
+                                        forced_chunks = session.forced.len(),
+                                        "Requested Voxy VSS chunk generation"
+                                    );
+                                }
+                            } else if already_forced {
+                                if let Ok(mut sessions) = self.sessions.lock()
+                                    && let Some(session) = sessions.get_mut(&name)
+                                {
+                                    session.forced_queue.push_back(position);
+                                }
+                            } else {
+                                self.requeue_back(&name, position, pre_generating);
+                                break;
                             }
-                        } else if already_forced {
-                            if let Ok(mut sessions) = self.sessions.lock()
-                                && let Some(session) = sessions.get_mut(&name)
-                            {
-                                session.forced_queue.push_back(position);
-                            }
-                        } else {
-                            self.requeue_back(&name, position, pre_generating);
-                            break;
                         }
-                    }
-                    continue;
+                        continue;
                     };
                     Some(chunk)
                 };
