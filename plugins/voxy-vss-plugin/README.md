@@ -17,7 +17,32 @@ On first load it creates `plugins/data/pumpkin-voxy-vss/vss-server-config.json`.
 | `bytes_per_second_limit_per_player` | `8388608` | Per-player pre-compression send cap. |
 | `bytes_per_second_limit_global` | `67108864` | Global pre-compression send cap. |
 | `data_version` | `4671` | Minecraft 1.21.11 registry/data version sent to VSS. |
+| `adaptive_limits` | `true` | Scale the chunk, generation and tick-time limits with MSPT (see below). |
+| `progress_report_interval_seconds` | `10` | How often pre-generation progress is posted to the console and to online operators. |
 
 The request queue is re-centered after player movement/teleport, using the active client's observed VSS radius. Chunk sections are read using one bulk Wasm host call per section rather than one host call per block.
 
-Run `/lod pregen <block-x> <block-z> <radius-in-chunks>` in-game as an operator (permission `pumpkin-voxy-vss:command.lod`, granted to op level 2 by default) while connected with Voxy. It queues a circular chunk area, generates missing world chunks, serializes each Voxy LOD column, and saves it under the plugin data folder. Pre-generation does not stream the whole area to the client, avoiding outbound-buffer overflow; the client receives cached columns when it requests them. The maximum radius is 120 chunks. Pre-generation continues in the background; the command reports the queued chunk count.
+## Pre-generating LODs
+
+No player needs to be online. Commands work from the server console or in-game (permission `pumpkin-voxy-vss:command.lod`, op level 2 by default):
+
+| Command | Purpose |
+| --- | --- |
+| `/lod pregen <block-x> <block-z> <radius-in-chunks>` | Generate missing chunks in a circle (inside out) and cache their Voxy LOD columns. Maximum radius 512. |
+| `/lod status` | Show progress of the running and queued jobs. |
+| `/lod cancel` | Stop all jobs and release their force-loaded chunks. |
+
+In-game the sender's world is used; from the console, the default world. Each column is cached for both Voxy protocols (18 and 20), because the client's version is unknown without a session. Clients get the cached columns when they request them. Jobs run one at a time on the server tick. Every `progress_report_interval_seconds` the console and online operators get a line like `[LOD] 480.2 chunks/s | 4122/11289 (36.5%) | ETA 17s | 1868 generating | MSPT 21.5 | x12.80`.
+
+### Dynamic limits
+
+With `adaptive_limits` on, the configured `max_chunks_per_tick`, `generation_concurrency_limit_global`, `generation_concurrency_limit_per_player` and the plugin's per-tick time budget (6 ms base) are multiplied by a scale factor (x0.25 to x16) that is re-evaluated every second against MSPT, against the 50 ms tick (20 TPS):
+
+- below 30 ms, while work is waiting: x1.5
+- 30 to 40 ms: unchanged
+- above 40 ms: x0.8
+- 50 ms or more: x0.5
+
+The MSPT used here includes the plugin's own tick time, which the server's figure leaves out. The plugin never plans past 45 ms minus the server's own MSPT. Chunk generation itself runs on the server's worker threads, so more chunks generating at once is what uses more cores; serialization runs on the tick thread. This also applies to chunks streamed to Voxy players. The world is saved when a job finishes. Jobs are not persisted across restarts.
+
+When the server runs without an interactive console, pre-approve the plugin's file access in `pumpkin.toml`: `allowed_permissions = ["fs.read.data", "fs.write.data"]` under `[plugins]`.

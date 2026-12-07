@@ -783,8 +783,8 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
                 loading.remove_force_ticket(pos);
             }
             loading.send_change();
-            drop(loading);
-            world_ref.update_active_chunks();
+            // `World::tick` rebuilds the active chunk set at the start of every tick. Doing it
+            // here too made each call clone the whole forced set, so bulk forcing was quadratic.
         }
         Ok(())
     }
@@ -2277,8 +2277,8 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
                 loading.remove_force_ticket(pos);
             }
             loading.send_change();
-            drop(loading);
-            world.update_active_chunks();
+            // `World::tick` rebuilds the active chunk set at the start of every tick. Doing it
+            // here too made each call clone the whole forced set, so bulk forcing was quadratic.
         }
         Ok(())
     }

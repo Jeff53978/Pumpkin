@@ -60,12 +60,81 @@ impl Ord for TaskHeapNode {
     }
 }
 
+/// Force-ticket positions in ticket order, indexed by position.
+///
+/// `calc_priority` runs for every queued task on each resort. With many force tickets
+/// (a pregeneration plugin can hold thousands) scanning the whole list per task made
+/// the scheduler thread the bottleneck.
+#[derive(Default)]
+pub(crate) struct HighPriority {
+    positions: Vec<ChunkPos>,
+    first_index: HashMapType<ChunkPos, usize>,
+}
+
+impl HighPriority {
+    /// Above this many tickets a lookup of the `(2 * FULL_RADIUS + 1)^2` neighborhood is
+    /// cheaper than a linear scan.
+    const INDEXED_ABOVE: usize =
+        ((2 * StagedChunkEnum::FULL_RADIUS + 1) * (2 * StagedChunkEnum::FULL_RADIUS + 1)) as usize;
+
+    pub(crate) fn new(positions: Vec<ChunkPos>) -> Self {
+        let mut first_index = HashMapType::default();
+        if positions.len() > Self::INDEXED_ABOVE {
+            first_index.reserve(positions.len());
+            for (index, pos) in positions.iter().enumerate() {
+                first_index.entry(*pos).or_insert(index);
+            }
+        }
+        Self {
+            positions,
+            first_index,
+        }
+    }
+
+    /// The list without the index, so every lookup scans as `calc_priority` used to.
+    #[cfg(test)]
+    pub(crate) fn unindexed(positions: Vec<ChunkPos>) -> Self {
+        Self {
+            positions,
+            first_index: HashMapType::default(),
+        }
+    }
+
+    /// Distance to the first ticket, in ticket order, whose full chunk needs `stage` at `pos`.
+    fn first_dependent_distance(&self, pos: ChunkPos, stage: StagedChunkEnum) -> Option<i32> {
+        let needs = |dst: i32| {
+            dst <= StagedChunkEnum::FULL_RADIUS
+                && stage <= StagedChunkEnum::FULL_DEPENDENCIES[dst as usize]
+        };
+        if self.first_index.is_empty() {
+            return self.positions.iter().find_map(|i| {
+                let dst = max((i.x - pos.x).abs(), (i.y - pos.y).abs());
+                needs(dst).then_some(dst)
+            });
+        }
+        let radius = StagedChunkEnum::FULL_RADIUS;
+        let mut first: Option<(usize, i32)> = None;
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                let Some(&index) = self.first_index.get(&pos.add_raw(dx, dz)) else {
+                    continue;
+                };
+                let dst = max(dx.abs(), dz.abs());
+                if needs(dst) && first.is_none_or(|(first_index, _)| index < first_index) {
+                    first = Some((index, dst));
+                }
+            }
+        }
+        first.map(|(_, dst)| dst)
+    }
+}
+
 pub struct GenerationSchedule {
     queue: BinaryHeap<TaskHeapNode>,
     graph: DAG,
 
     last_level: ChunkLevel,
-    last_high_priority: Vec<ChunkPos>,
+    last_high_priority: HighPriority,
     send_level: Arc<LevelChannel>,
 
     public_chunk_map: Arc<DashMap<Vector2<i32>, SyncChunk, FxBuildHasher>>,
@@ -174,7 +243,7 @@ impl GenerationSchedule {
                     queue: BinaryHeap::new(),
                     graph: DAG::default(),
                     last_level: ChunkLevel::default(),
-                    last_high_priority: Vec::new(),
+                    last_high_priority: HighPriority::default(),
                     send_level: level_channel,
                     public_chunk_map: level_sched.loaded_chunks.clone(),
                     chunks_with_scheduled_ticks: level_sched.chunks_with_scheduled_ticks.clone(),
@@ -239,7 +308,7 @@ impl GenerationSchedule {
 
     pub(crate) fn calc_priority(
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
+        last_high_priority: &HighPriority,
         pos: ChunkPos,
         stage: StagedChunkEnum,
     ) -> TaskPriority {
@@ -274,22 +343,15 @@ impl GenerationSchedule {
             };
         }
         let eff_level = base_level.saturating_sub(stage_radius);
-        if !last_high_priority.is_empty() {
-            for i in last_high_priority {
-                let dst = max((i.x - pos.x).abs(), (i.y - pos.y).abs());
-                if dst <= StagedChunkEnum::FULL_RADIUS
-                    && stage <= StagedChunkEnum::FULL_DEPENDENCIES[dst as usize]
-                {
-                    return TaskPriority {
-                        eff_level: eff_level
-                            .saturating_sub(100)
-                            .saturating_add((dst as i8).saturating_sub(stage_radius).max(0)),
-                        rev_stage,
-                        x: pos.x,
-                        z: pos.y,
-                    };
-                }
-            }
+        if let Some(dst) = last_high_priority.first_dependent_distance(pos, stage) {
+            return TaskPriority {
+                eff_level: eff_level
+                    .saturating_sub(100)
+                    .saturating_add((dst as i8).saturating_sub(stage_radius).max(0)),
+                rev_stage,
+                x: pos.x,
+                z: pos.y,
+            };
         }
         TaskPriority {
             eff_level,
@@ -324,7 +386,7 @@ impl GenerationSchedule {
         queue: &mut BinaryHeap<TaskHeapNode>,
         chunk_map: &HashMap<ChunkPos, ChunkHolder>,
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
+        last_high_priority: &HighPriority,
         waiting_for_chunks: &HashSetType<NodeKey>,
     ) -> usize {
         debug_assert!(queue.is_empty());
@@ -418,7 +480,7 @@ impl GenerationSchedule {
         graph: &mut DAG,
         queue: &mut BinaryHeap<TaskHeapNode>,
         last_level: &ChunkLevel,
-        last_high_priority: &[ChunkPos],
+        last_high_priority: &HighPriority,
         dependency_task: NodeKey,
         chunk_pos: ChunkPos,
         holder: &mut ChunkHolder,
@@ -605,7 +667,7 @@ impl GenerationSchedule {
             return false;
         }
         if let Some(high_priority) = new_data.1 {
-            self.last_high_priority = high_priority;
+            self.last_high_priority = HighPriority::new(high_priority);
             self.queue_dirty = true;
         }
         let Some(new_level) = new_data.0 else {

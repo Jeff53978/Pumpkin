@@ -1,6 +1,7 @@
 use super::*;
 use crate::chunk_system::dag::Node;
 use crate::chunk_system::dag::NodeKey;
+use crate::chunk_system::schedule::HighPriority;
 use slotmap::Key;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ fn ensure_dependency_chain_builds_multistage_chain() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let last_high_priority = HighPriority::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
 
@@ -69,7 +70,7 @@ fn ensure_dependency_chain_resumes_partial_chain() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let last_high_priority = HighPriority::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
     let dependency_task = graph
@@ -115,7 +116,7 @@ fn ensure_dependency_chain_does_nothing_if_already_met() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let last_high_priority = HighPriority::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
     let dependency_task = graph
@@ -153,7 +154,7 @@ fn ensure_dependency_chain_respects_occupied_lock() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level: ChunkLevel = HashMapType::default();
-    let last_high_priority: Vec<ChunkPos> = Vec::new();
+    let last_high_priority = HighPriority::default();
 
     let chunk_pos = ChunkPos::new(0, 0);
     let dependency_task = graph
@@ -205,7 +206,7 @@ fn ensure_dependency_chain_early_return_skips_edge() {
     let mut graph = DAG::default();
     let mut queue = BinaryHeap::new();
     let last_level = HashMapType::default();
-    let last_high_priority = Vec::new();
+    let last_high_priority = HighPriority::default();
 
     let dependency_task = graph
         .nodes
@@ -474,7 +475,7 @@ fn center_chunk_pyramid_prioritized_ahead_of_outer_rings() {
             last_level.insert(ChunkPos::new(dx, dz), base_center_level + dist);
         }
     }
-    let high_priority = Vec::new();
+    let high_priority = HighPriority::default();
 
     let center_full = GenerationSchedule::calc_priority(
         &last_level,
@@ -514,4 +515,57 @@ fn center_chunk_pyramid_prioritized_ahead_of_outer_rings() {
         ring1_full < outer_ring_empty,
         "Inner ring Full chunks must not be preempted by outer-ring Empty tasks"
     );
+}
+
+/// Past `INDEXED_ABOVE` tickets the boost comes from a position index instead of a scan.
+/// It must still come from the first ticket in order, so tickets at different distances
+/// and duplicates have to give the same priority as the scan.
+#[test]
+fn indexed_high_priority_matches_ticket_order_scan() {
+    let mut positions = Vec::new();
+    // A dense block with duplicates in a non-spatial order, plus a far ticket.
+    for i in 0..400i32 {
+        positions.push(ChunkPos::new((i * 7) % 23 - 11, (i * 13) % 19 - 9));
+    }
+    positions.push(ChunkPos::new(40, -40));
+    let mut last_level = ChunkLevel::default();
+    for x in -20..=20 {
+        for z in -20..=20 {
+            last_level.insert(ChunkPos::new(x, z), 40);
+        }
+    }
+    let indexed = HighPriority::new(positions.clone());
+    let scanned = HighPriority::unindexed(positions);
+    let stages = [
+        StagedChunkEnum::Empty,
+        StagedChunkEnum::Biomes,
+        StagedChunkEnum::Noise,
+        StagedChunkEnum::Carvers,
+        StagedChunkEnum::Features,
+        StagedChunkEnum::Lighting,
+        StagedChunkEnum::Spawn,
+        StagedChunkEnum::Full,
+    ];
+    let mut boosted = 0;
+    for x in -20..=45 {
+        for z in -45..=20 {
+            let pos = ChunkPos::new(x, z);
+            for stage in stages {
+                let expected = GenerationSchedule::calc_priority(&last_level, &scanned, pos, stage);
+                let actual = GenerationSchedule::calc_priority(&last_level, &indexed, pos, stage);
+                assert!(actual == expected, "{pos:?} {stage:?}");
+                if expected
+                    != GenerationSchedule::calc_priority(
+                        &last_level,
+                        &HighPriority::default(),
+                        pos,
+                        stage,
+                    )
+                {
+                    boosted += 1;
+                }
+            }
+        }
+    }
+    assert!(boosted > 0, "the tickets must boost some tasks");
 }

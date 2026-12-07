@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -28,13 +28,32 @@ const MAX_REQUESTS_PER_PACKET: usize = 1024;
 const DEFAULT_MAX_CHUNKS_PER_TICK: usize = 64;
 const DEFAULT_MAX_PENDING_PER_PLAYER: usize = 30_000;
 const DEFAULT_BYTES_PER_SECOND_PER_PLAYER: u64 = 48 * 1024 * 1024;
-const MAX_PREGEN_RADIUS_CHUNKS: i32 = 120;
+const MAX_PREGEN_RADIUS_CHUNKS: i32 = 512;
+const MAX_PREGEN_QUEUED_CHUNKS: usize = 2_000_000;
+const BASE_TICK_TIME_BUDGET_MS: f64 = 6.0;
+const MAX_TICK_TIME_BUDGET_MS: f64 = 40.0;
+const MIN_TICK_TIME_BUDGET_MS: f64 = 1.0;
+const TICK_HEADROOM_MS: f64 = 5.0;
+const TICK_MSPT: f64 = 50.0;
+const SCALE_UP_BELOW_MSPT: f64 = 30.0;
+const SCALE_DOWN_ABOVE_MSPT: f64 = 40.0;
+const SCALE_FACTOR_UP: f64 = 1.5;
+const SCALE_FACTOR_DOWN: f64 = 0.8;
+const SCALE_FACTOR_OVERLOADED: f64 = 0.5;
+const MIN_SCALE: f64 = 0.25;
+const MAX_SCALE: f64 = 16.0;
+const ADJUST_INTERVAL_TICKS: u32 = 20;
+const MAX_ADAPTIVE_CHUNKS_PER_TICK: usize = 1024;
+const MAX_FORCED_CHECKS_PER_TICK: usize = 256;
+const MAX_ADAPTIVE_GENERATION_IN_FLIGHT: usize = 2048;
 const PLUGIN_NAME: &str = "pumpkin-voxy-vss";
 const LOD_COMMAND: &str = "lod";
 const LOD_COMMAND_PERMISSION: &str = "command.lod";
 
 struct VoxyVssPlugin {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
+    pregen: Arc<Mutex<VecDeque<PregenJob>>>,
+    adaptive: Arc<Mutex<Adaptive>>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -51,6 +70,8 @@ struct VssConfig {
     bytes_per_second_limit_per_player: u64,
     bytes_per_second_limit_global: u64,
     data_version: i32,
+    adaptive_limits: bool,
+    progress_report_interval_seconds: u64,
 }
 
 impl Default for VssConfig {
@@ -67,6 +88,8 @@ impl Default for VssConfig {
             bytes_per_second_limit_per_player: DEFAULT_BYTES_PER_SECOND_PER_PLAYER,
             bytes_per_second_limit_global: 256 * 1024 * 1024,
             data_version: 4671,
+            adaptive_limits: true,
+            progress_report_interval_seconds: 10,
         }
     }
 }
@@ -110,6 +133,7 @@ fn load_config(context: &Context) -> VssConfig {
         bytes_per_second_limit_per_player: config.bytes_per_second_limit_per_player.max(1_048_576),
         bytes_per_second_limit_global: config.bytes_per_second_limit_global.max(1_048_576),
         data_version: config.data_version.max(0),
+        progress_report_interval_seconds: config.progress_report_interval_seconds.clamp(1, 3600),
         ..config
     }
 }
@@ -120,14 +144,14 @@ struct Session {
     queued: HashSet<(i32, i32)>,
     forced: HashSet<(i32, i32)>,
     forced_queue: VecDeque<(i32, i32)>,
-    pre_generate_queue: VecDeque<(i32, i32)>,
-    pre_generate: HashSet<(i32, i32)>,
 }
 
 impl Plugin for VoxyVssPlugin {
     fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            pregen: Arc::new(Mutex::new(VecDeque::new())),
+            adaptive: Arc::new(Mutex::new(Adaptive::default())),
         }
     }
 
@@ -171,13 +195,20 @@ impl Plugin for VoxyVssPlugin {
         context.register_event_handler(
             TickHandler {
                 sessions: Arc::clone(&self.sessions),
+                pregen: Arc::clone(&self.pregen),
+                adaptive: Arc::clone(&self.adaptive),
                 config: Arc::clone(&config),
                 cache_dir,
             },
             EventPriority::Normal,
             false,
         )?;
-        register_pregen_command(&context, Arc::clone(&self.sessions), Arc::clone(&config));
+        register_lod_command(
+            &context,
+            Arc::clone(&self.pregen),
+            Arc::clone(&self.adaptive),
+            Arc::clone(&config),
+        );
         info!(
             config_path = "plugins/data/pumpkin-voxy-vss/vss-server-config.json",
             enabled = config.enabled,
@@ -187,6 +218,7 @@ impl Plugin for VoxyVssPlugin {
             enable_chunk_generation = config.enable_chunk_generation,
             generation_concurrency_limit_per_player =
                 config.generation_concurrency_limit_per_player,
+            adaptive_limits = config.adaptive_limits,
             "Voxy VSS plugin loaded"
         );
         Ok(())
@@ -198,9 +230,10 @@ impl Plugin for VoxyVssPlugin {
     }
 }
 
-fn register_pregen_command(
+fn register_lod_command(
     context: &Context,
-    sessions: Arc<Mutex<HashMap<String, Session>>>,
+    pregen: Arc<Mutex<VecDeque<PregenJob>>>,
+    adaptive: Arc<Mutex<Adaptive>>,
     config: Arc<VssConfig>,
 ) {
     // An unregistered node denies everyone, so the command needs its own registered permission.
@@ -215,34 +248,74 @@ fn register_pregen_command(
     }
 
     let radius = CommandNode::argument(
-        "radius".into(),
+        "radius",
         &ArgumentType::Integer((Some(1), Some(MAX_PREGEN_RADIUS_CHUNKS))),
     );
-    let radius = radius.execute(PregenCommandHandler { sessions, config });
-    let z = CommandNode::argument("z".into(), &ArgumentType::String(StringType::SingleWord));
+    let radius = radius.execute(LodCommandHandler {
+        action: LodAction::Pregen,
+        pregen: Arc::clone(&pregen),
+        adaptive: Arc::clone(&adaptive),
+        config: Arc::clone(&config),
+    });
+    let z = CommandNode::argument("z", &ArgumentType::String(StringType::SingleWord));
     let z = z.then(radius);
-    let x = CommandNode::argument("x".into(), &ArgumentType::String(StringType::SingleWord));
+    let x = CommandNode::argument("x", &ArgumentType::String(StringType::SingleWord));
     let x = x.then(z);
-    let pregen = CommandNode::literal("pregen".into());
-    let pregen = pregen.then(x);
+    let pregen_node = CommandNode::literal("pregen");
+    let pregen_node = pregen_node.then(x);
+    let status = CommandNode::literal("status");
+    let status = status.execute(LodCommandHandler {
+        action: LodAction::Status,
+        pregen: Arc::clone(&pregen),
+        adaptive: Arc::clone(&adaptive),
+        config: Arc::clone(&config),
+    });
+    let cancel = CommandNode::literal("cancel");
+    let cancel = cancel.execute(LodCommandHandler {
+        action: LodAction::Cancel,
+        pregen,
+        adaptive,
+        config,
+    });
     // `/voxy` and `/vss` are taken by the client mod, so the server command uses its own root.
-    let command = Command::new(
-        &[LOD_COMMAND.into()],
-        "Generate and cache a circular Voxy LOD area",
-    );
-    context.register_command(command.then(pregen), LOD_COMMAND_PERMISSION);
+    let command = Command::new(&[LOD_COMMAND.into()], "Pre-generate and cache Voxy LODs");
+    let command = command.then(pregen_node).then(status).then(cancel);
+    context.register_command(command, LOD_COMMAND_PERMISSION);
 }
 
-struct PregenCommandHandler {
-    sessions: Arc<Mutex<HashMap<String, Session>>>,
+/// A server-wide pre-generation area, processed on the tick independently of any player.
+struct PregenJob {
+    dimension: String,
+    center: (i32, i32),
+    radius: i32,
+    total: usize,
+    done: usize,
+    pending: VecDeque<(i32, i32)>,
+    forced: VecDeque<(i32, i32)>,
+    started: std::time::Instant,
+    last_report: std::time::Instant,
+    done_at_last_report: usize,
+}
+
+#[derive(Clone, Copy)]
+enum LodAction {
+    Pregen,
+    Status,
+    Cancel,
+}
+
+struct LodCommandHandler {
+    action: LodAction,
+    pregen: Arc<Mutex<VecDeque<PregenJob>>>,
+    adaptive: Arc<Mutex<Adaptive>>,
     config: Arc<VssConfig>,
 }
 
-impl CommandHandler for PregenCommandHandler {
+impl CommandHandler for LodCommandHandler {
     fn handle(
         &self,
         sender: CommandSender,
-        _server: Server,
+        server: Server,
         args: pumpkin_plugin_api::command::ConsumedArgs,
     ) -> pumpkin_plugin_api::Result<i32, CommandError> {
         let text = |message: &str| {
@@ -254,83 +327,144 @@ impl CommandHandler for PregenCommandHandler {
             ));
             return Ok(0);
         }
-        if !self.config.enable_chunk_generation {
-            sender.send_error(text(
-                "Voxy chunk generation is disabled in the plugin config.",
-            ));
-            return Ok(0);
-        }
-        let Some(player) = sender.as_player() else {
-            sender.send_error(text(
-                "Run this command in-game as a Java player with Voxy connected.",
-            ));
+        let Ok(mut jobs) = self.pregen.lock() else {
+            sender.send_error(text("Voxy pre-generation state is unavailable."));
             return Ok(0);
         };
-        let parse_arg = |key| match args.get_value(key) {
-            Arg::Simple(value) => value.parse::<i32>().ok(),
-            Arg::Num(Ok(pumpkin_plugin_api::command_wit::Number::Int32(value))) => Some(value),
-            _ => None,
-        };
-        let (Some(x), Some(z), Some(radius)) =
-            (parse_arg("x"), parse_arg("z"), parse_arg("radius"))
-        else {
-            sender.send_error(text(
-                "Usage: /lod pregen <block-x> <block-z> <radius-in-chunks>",
-            ));
-            return Ok(0);
-        };
-        if !(1..=MAX_PREGEN_RADIUS_CHUNKS).contains(&radius) {
-            sender.send_error(text("Radius must be between 1 and 120 chunks."));
-            return Ok(0);
-        }
-        let player_name = player.get_name();
-        let center = (x.div_euclid(16), z.div_euclid(16));
-        let mut positions = Vec::new();
-        for dx in -radius..=radius {
-            for dz in -radius..=radius {
-                if i64::from(dx) * i64::from(dx) + i64::from(dz) * i64::from(dz)
-                    <= i64::from(radius) * i64::from(radius)
-                {
-                    positions.push((center.0.saturating_add(dx), center.1.saturating_add(dz)));
+        match self.action {
+            LodAction::Status => {
+                if jobs.is_empty() {
+                    sender.send_message(text("No LOD pre-generation is running."));
+                    return Ok(1);
                 }
+                if let Ok(adaptive) = self.adaptive.lock() {
+                    let limits = adaptive.limits(&self.config);
+                    sender.send_message(text(&format!(
+                        "MSPT {:.1} | scale x{:.2} | {} chunks/tick | {} generating at once",
+                        limits.mspt, limits.scale, limits.chunks_per_tick, limits.generation_global
+                    )));
+                }
+                for (index, job) in jobs.iter().enumerate() {
+                    let state = if index == 0 { "running" } else { "queued" };
+                    sender.send_message(text(&format!(
+                        "[{state}] {} around chunk {} {} radius {}: {}/{} chunks ({:.1}%)",
+                        job.dimension,
+                        job.center.0,
+                        job.center.1,
+                        job.radius,
+                        job.done,
+                        job.total,
+                        job.done as f64 * 100.0 / job.total.max(1) as f64,
+                    )));
+                }
+                Ok(1)
+            }
+            LodAction::Cancel => {
+                let cancelled = jobs.len();
+                let worlds = server.get_all_worlds();
+                for job in jobs.drain(..) {
+                    if let Some(world) = worlds.iter().find(|w| w.get_dimension() == job.dimension)
+                    {
+                        for (cx, cz) in job.forced {
+                            world.set_chunk_force_loaded(cx, cz, false);
+                        }
+                    }
+                }
+                info!(jobs = cancelled, "Cancelled Voxy LOD pre-generation");
+                sender.send_message(text(&format!(
+                    "Cancelled {cancelled} LOD pre-generation job(s)."
+                )));
+                Ok(1)
+            }
+            LodAction::Pregen => {
+                if !self.config.enable_chunk_generation {
+                    sender.send_error(text(
+                        "Voxy chunk generation is disabled in the plugin config.",
+                    ));
+                    return Ok(0);
+                }
+                let parse_arg = |key| match args.get_value(key) {
+                    Arg::Simple(value) => value.parse::<i32>().ok(),
+                    Arg::Num(Ok(pumpkin_plugin_api::command_wit::Number::Int32(value))) => {
+                        Some(value)
+                    }
+                    _ => None,
+                };
+                let (Some(x), Some(z), Some(radius)) =
+                    (parse_arg("x"), parse_arg("z"), parse_arg("radius"))
+                else {
+                    sender.send_error(text(
+                        "Usage: /lod pregen <block-x> <block-z> <radius-in-chunks>",
+                    ));
+                    return Ok(0);
+                };
+                if !(1..=MAX_PREGEN_RADIUS_CHUNKS).contains(&radius) {
+                    sender.send_error(text(&format!(
+                        "Radius must be between 1 and {MAX_PREGEN_RADIUS_CHUNKS} chunks."
+                    )));
+                    return Ok(0);
+                }
+                // The console has no world of its own, so it pre-generates the default world.
+                let Some(world) = sender
+                    .world()
+                    .or_else(|| server.get_all_worlds().into_iter().next())
+                else {
+                    sender.send_error(text("No world is loaded."));
+                    return Ok(0);
+                };
+                let center = (x.div_euclid(16), z.div_euclid(16));
+                let mut offsets = Vec::new();
+                for dx in -radius..=radius {
+                    for dz in -radius..=radius {
+                        let distance =
+                            i64::from(dx) * i64::from(dx) + i64::from(dz) * i64::from(dz);
+                        if distance <= i64::from(radius) * i64::from(radius) {
+                            offsets.push((distance, dx, dz));
+                        }
+                    }
+                }
+                // Inside out, so the area around the center is usable first.
+                offsets.sort_unstable();
+                let pending: VecDeque<_> = offsets
+                    .into_iter()
+                    .map(|(_, dx, dz)| (center.0.saturating_add(dx), center.1.saturating_add(dz)))
+                    .collect();
+                let queued_total: usize = jobs.iter().map(|job| job.pending.len()).sum();
+                if queued_total.saturating_add(pending.len()) > MAX_PREGEN_QUEUED_CHUNKS {
+                    sender.send_error(text(
+                        "Too many chunks are already queued; wait or run /lod cancel.",
+                    ));
+                    return Ok(0);
+                }
+                let total = pending.len();
+                let dimension = world.get_dimension();
+                info!(
+                    dimension = %dimension,
+                    center_chunk_x = center.0,
+                    center_chunk_z = center.1,
+                    radius_chunks = radius,
+                    queued_chunks = total,
+                    "Queued Voxy LOD pre-generation"
+                );
+                sender.send_message(text(&format!(
+                    "Queued {total} chunks in {dimension} within {radius} chunks of chunk {} {}. Use /lod status to follow progress.",
+                    center.0, center.1
+                )));
+                jobs.push_back(PregenJob {
+                    dimension,
+                    center,
+                    radius,
+                    total,
+                    done: 0,
+                    pending,
+                    forced: VecDeque::new(),
+                    started: std::time::Instant::now(),
+                    last_report: std::time::Instant::now(),
+                    done_at_last_report: 0,
+                });
+                Ok(1)
             }
         }
-        let queued = positions.len();
-        let mut sessions = match self.sessions.lock() {
-            Ok(sessions) => sessions,
-            Err(_) => {
-                sender.send_error(text("Voxy session state is unavailable."));
-                return Ok(0);
-            }
-        };
-        let Some(session) = sessions.get_mut(&player_name) else {
-            sender.send_error(text(
-                "Connect with Voxy first so the generated LODs can be streamed.",
-            ));
-            return Ok(0);
-        };
-        let pending = session
-            .pre_generate
-            .len()
-            .saturating_add(session.queue.len());
-        if pending.saturating_add(queued) > self.config.max_pending_chunks_per_player {
-            sender.send_error(text(
-                "Pregen area exceeds the configured pending chunk limit.",
-            ));
-            return Ok(0);
-        }
-        let mut added = 0;
-        for position in positions {
-            if session.pre_generate.insert(position) {
-                session.pre_generate_queue.push_back(position);
-                added += 1;
-            }
-        }
-        info!(player = %player_name, center_chunk_x = center.0, center_chunk_z = center.1, radius_chunks = radius, queued_chunks = added, "Queued Voxy circular pre-generation");
-        sender.send_message(text(&format!(
-            "Queued {added} chunks in a {radius}-chunk radius. Chunks and Voxy LOD cache will be generated and streamed in the background."
-        )));
-        Ok(1)
     }
 }
 
@@ -368,8 +502,6 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
                             queued: HashSet::new(),
                             forced: HashSet::new(),
                             forced_queue: VecDeque::new(),
-                            pre_generate_queue: VecDeque::new(),
-                            pre_generate: HashSet::new(),
                         },
                     );
                 }
@@ -416,10 +548,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
                             session
                                 .forced
                                 .iter()
-                                .filter(|position| {
-                                    !wanted.contains(position)
-                                        && !session.pre_generate.contains(position)
-                                })
+                                .filter(|position| !wanted.contains(position))
                                 .copied(),
                         );
                         for position in &stale_tickets {
@@ -467,11 +596,134 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
     }
 }
 
+/// Per-tick work limits, scaled from the configured base values by the MSPT controller.
+#[derive(Clone, Copy)]
+struct TickLimits {
+    chunks_per_tick: usize,
+    generation_global: usize,
+    generation_per_player: usize,
+    time_budget: std::time::Duration,
+    scale: f64,
+    mspt: f64,
+}
+
+/// MSPT feedback state shared by the tick handler and `/lod status`.
+struct Adaptive {
+    scale: f64,
+    /// Server MSPT plus this plugin's own tick time, which the server's figure leaves out.
+    mspt: f64,
+    server_mspt: f64,
+    ticks_since_adjust: u32,
+    own_tick_time: std::time::Duration,
+    saturated: bool,
+}
+
+impl Default for Adaptive {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            mspt: 0.0,
+            server_mspt: 0.0,
+            ticks_since_adjust: 0,
+            own_tick_time: std::time::Duration::ZERO,
+            saturated: false,
+        }
+    }
+}
+
+impl Adaptive {
+    /// Grows the limits while the server has headroom and work is waiting, and backs off as
+    /// MSPT approaches the 50 ms tick (20 TPS).
+    fn adjust(&mut self, server_mspt: f64) {
+        let own_mspt = self.own_tick_time.as_secs_f64() * 1000.0 / f64::from(ADJUST_INTERVAL_TICKS);
+        self.own_tick_time = std::time::Duration::ZERO;
+        self.server_mspt = server_mspt;
+        self.mspt = server_mspt + own_mspt;
+        let mspt = self.mspt;
+        let factor = if mspt >= TICK_MSPT {
+            SCALE_FACTOR_OVERLOADED
+        } else if mspt > SCALE_DOWN_ABOVE_MSPT {
+            SCALE_FACTOR_DOWN
+        } else if mspt < SCALE_UP_BELOW_MSPT && self.saturated {
+            SCALE_FACTOR_UP
+        } else {
+            1.0
+        };
+        self.scale = (self.scale * factor).clamp(MIN_SCALE, MAX_SCALE);
+        self.saturated = false;
+    }
+
+    fn limits(&self, config: &VssConfig) -> TickLimits {
+        let scale = if config.adaptive_limits {
+            self.scale
+        } else {
+            1.0
+        };
+        let scaled =
+            |base: usize, cap: usize| ((base as f64 * scale).round() as usize).clamp(1, cap);
+        TickLimits {
+            chunks_per_tick: scaled(config.max_chunks_per_tick, MAX_ADAPTIVE_CHUNKS_PER_TICK),
+            generation_global: scaled(
+                config.generation_concurrency_limit_global,
+                MAX_ADAPTIVE_GENERATION_IN_FLIGHT,
+            ),
+            generation_per_player: scaled(
+                config.generation_concurrency_limit_per_player,
+                MAX_ADAPTIVE_GENERATION_IN_FLIGHT,
+            ),
+            // The rest of the tick keeps its share: never plan past the 50 ms tick minus headroom.
+            time_budget: std::time::Duration::from_secs_f64(
+                (BASE_TICK_TIME_BUDGET_MS * scale)
+                    .min(MAX_TICK_TIME_BUDGET_MS)
+                    .min(
+                        (TICK_MSPT - TICK_HEADROOM_MS - self.server_mspt)
+                            .max(MIN_TICK_TIME_BUDGET_MS),
+                    )
+                    / 1000.0,
+            ),
+            scale,
+            mspt: self.mspt,
+        }
+    }
+}
+
+fn format_duration(seconds: f64) -> String {
+    if !seconds.is_finite() {
+        return "?".into();
+    }
+    let seconds = seconds.max(0.0) as u64;
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m{:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h{:02}m", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+/// Sends a progress line to the console and to every online operator.
+fn broadcast_to_ops(server: &Server, message: &str) {
+    info!("{message}");
+    for player in server.get_all_players() {
+        if !matches!(
+            player.get_permission_level(),
+            pumpkin_plugin_api::permission::PermissionLevel::Zero
+                | pumpkin_plugin_api::permission::PermissionLevel::One
+        ) {
+            player.send_system_message(
+                pumpkin_plugin_api::wit::pumpkin::plugin::text::TextComponent::text(message),
+                false,
+            );
+        }
+    }
+}
+
 struct TickHandler {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
+    pregen: Arc<Mutex<VecDeque<PregenJob>>>,
+    adaptive: Arc<Mutex<Adaptive>>,
     config: Arc<VssConfig>,
     cache_dir: Arc<PathBuf>,
 }
+
 
 impl EventHandler<ServerTickEndEvent> for TickHandler {
     fn handle(
@@ -482,20 +734,49 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
         if !self.config.enabled {
             return event;
         }
+        // Column serialization and cache I/O run on the tick thread, so cap the time spent per tick.
+        let tick_started = std::time::Instant::now();
+        let Ok(limits) = self.adaptive.lock().map(|mut adaptive| {
+            adaptive.ticks_since_adjust += 1;
+            if adaptive.ticks_since_adjust >= ADJUST_INTERVAL_TICKS {
+                adaptive.ticks_since_adjust = 0;
+                adaptive.adjust(server.get_mspt());
+            }
+            adaptive.limits(&self.config)
+        }) else {
+            return event;
+        };
+        let players_saturated = self.tick_players(&server, tick_started, &limits);
+        let pregen_saturated = self.tick_pregen(&server, tick_started, &limits);
+        if let Ok(mut adaptive) = self.adaptive.lock() {
+            adaptive.own_tick_time += tick_started.elapsed();
+            adaptive.saturated |= players_saturated || pregen_saturated;
+        }
+        event
+    }
+}
+
+impl TickHandler {
+    /// Returns whether a limit held back waiting work.
+    fn tick_players(
+        &self,
+        server: &Server,
+        tick_started: std::time::Instant,
+        limits: &TickLimits,
+    ) -> bool {
+        let mut saturated = false;
         let players: Vec<String> = self.sessions.lock().map_or_else(
             |_| Vec::new(),
             |sessions| sessions.keys().cloned().collect(),
         );
         let mut global_tick_budget = self.config.bytes_per_second_limit_global / 20;
-        // Column serialization and cache I/O run on the tick thread, so cap the time spent per tick.
-        let tick_started = std::time::Instant::now();
-        let tick_time_budget = std::time::Duration::from_millis(6);
         for name in players {
             let mut player_tick_budget = self.config.bytes_per_second_limit_per_player / 20;
             let Some(player) = server.get_player_by_name(&name) else {
                 continue;
             };
             let world = player.get_world();
+            let dimension = world.get_dimension();
             let protocol = self
                 .sessions
                 .lock()
@@ -507,48 +788,45 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
             let Some(java_player) = player.as_java() else {
                 continue;
             };
-            for _ in 0..self.config.max_chunks_per_tick.max(1) {
-                if tick_started.elapsed() >= tick_time_budget {
-                    return event;
+            for iteration in 0..=limits.chunks_per_tick {
+                if tick_started.elapsed() >= limits.time_budget {
+                    return true;
                 }
-                let Some((position, pre_generating)) =
-                    self.sessions.lock().ok().and_then(|mut sessions| {
-                        let session = sessions.get_mut(&name)?;
-                        if let Some(position) = session.forced_queue.pop_front() {
-                            if session.forced.contains(&position) {
-                                return Some((position, session.pre_generate.contains(&position)));
-                            }
-                        }
-                        if let Some(position) = session.pre_generate_queue.pop_front() {
-                            return Some((position, true));
-                        }
-                        let position = session.queue.pop_front()?;
-                        session.queued.remove(&position);
-                        Some((position, session.pre_generate.contains(&position)))
-                    })
-                else {
+                let Some(position) = self.sessions.lock().ok().and_then(|mut sessions| {
+                    let session = sessions.get_mut(&name)?;
+                    if let Some(position) = session.forced_queue.pop_front()
+                        && session.forced.contains(&position)
+                    {
+                        return Some(position);
+                    }
+                    let position = session.queue.pop_front()?;
+                    session.queued.remove(&position);
+                    Some(position)
+                }) else {
                     break;
                 };
+                if iteration == limits.chunks_per_tick {
+                    self.requeue(&name, position, true);
+                    saturated = true;
+                    break;
+                }
                 let (cx, cz) = position;
                 let cache_path = lod_cache_path(
                     &self.cache_dir,
-                    &world.get_dimension(),
+                    &dimension,
                     protocol,
                     self.config.data_version,
                     cx,
                     cz,
                 );
                 // A cached column needs no chunk, so check it first to avoid loading chunks and their entities.
-                let cached_column = if pre_generating {
-                    None
-                } else {
-                    fs::read(&cache_path).ok()
-                };
+                let cached_column = fs::read(&cache_path).ok();
                 let chunk = if cached_column.is_some() {
                     None
                 } else {
                     let Some(chunk) = world.get_chunk(cx, cz) else {
                         if self.config.enable_chunk_generation {
+                            let pregen_forced = self.pregen_forced_count();
                             let (already_forced, player_has_slot, has_global_slot) = self
                                 .sessions
                                 .lock()
@@ -559,10 +837,8 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                                         sessions.values().map(|session| session.forced.len()).sum();
                                     Some((
                                         session.forced.contains(&position),
-                                        session.forced.len()
-                                            < self.config.generation_concurrency_limit_per_player,
-                                        forced_count
-                                            < self.config.generation_concurrency_limit_global,
+                                        session.forced.len() < limits.generation_per_player,
+                                        forced_count + pregen_forced < limits.generation_global,
                                     ))
                                 })
                                 .unwrap_or_default();
@@ -588,7 +864,8 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                                     session.forced_queue.push_back(position);
                                 }
                             } else {
-                                self.requeue_back(&name, position, pre_generating);
+                                self.requeue(&name, position, false);
+                                saturated = true;
                                 break;
                             }
                         }
@@ -598,9 +875,8 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                 };
                 let cache_hit = cached_column.is_some();
                 let column = cached_column.or_else(|| {
-                    let chunk = chunk.as_ref()?;
-                    let mut dictionary = IdentityDictionary::default();
-                    serialize_column(&world, chunk, cx, cz, protocol, &mut dictionary)
+                    let sections = read_column(chunk.as_ref()?)?;
+                    serialize_column(&encode_sections(&sections)?, &dimension, cx, cz, protocol)
                 });
                 let Some(column) = column else {
                     warn!(
@@ -609,74 +885,17 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                         chunk_z = cz,
                         "Could not serialize Voxy VSS chunk"
                     );
-                    let release_ticket = self
-                        .sessions
-                        .lock()
-                        .ok()
-                        .and_then(|mut sessions| {
-                            sessions.get_mut(&name).map(|session| {
-                                session.forced_queue.retain(|pending| *pending != position);
-                                session
-                                    .pre_generate_queue
-                                    .retain(|pending| *pending != position);
-                                session.pre_generate.remove(&position);
-                                session.forced.remove(&position)
-                            })
-                        })
-                        .unwrap_or(false);
-                    if release_ticket {
+                    if self.release_session_ticket(&name, position) {
                         world.set_chunk_force_loaded(cx, cz, false);
                     }
                     continue;
                 };
                 if !cache_hit {
-                    if let Some(parent) = cache_path.parent()
-                        && let Err(error) = fs::create_dir_all(parent)
-                    {
-                        warn!(path = %parent.display(), %error, "Could not create Voxy LOD cache directory");
-                    }
-                    if let Err(error) = fs::write(&cache_path, &column) {
-                        warn!(path = %cache_path.display(), %error, "Could not save Voxy LOD column");
-                    } else {
-                        debug!(chunk_x = cx, chunk_z = cz, path = %cache_path.display(), "Saved Voxy LOD column");
-                    }
-                }
-                if pre_generating {
-                    let (release_ticket, batch_complete) = self
-                        .sessions
-                        .lock()
-                        .ok()
-                        .and_then(|mut sessions| {
-                            let session = sessions.get_mut(&name)?;
-                            session.forced_queue.retain(|pending| *pending != position);
-                            session
-                                .pre_generate_queue
-                                .retain(|pending| *pending != position);
-                            session.pre_generate.remove(&position);
-                            Some((
-                                session.forced.remove(&position),
-                                session.pre_generate.is_empty(),
-                            ))
-                        })
-                        .unwrap_or_default();
-                    if release_ticket {
-                        world.set_chunk_force_loaded(cx, cz, false);
-                    }
-                    if batch_complete {
-                        match world.save() {
-                            Ok(()) => {
-                                info!(player = %name, "Saved world chunks and completed Voxy LOD pre-generation")
-                            }
-                            Err(error) => {
-                                warn!(player = %name, %error, "Voxy LOD pre-generation completed, but world chunk save failed")
-                            }
-                        }
-                    }
-                    continue;
+                    save_column(&cache_path, &column);
                 }
                 let column_bytes = u64::try_from(column.len()).unwrap_or(u64::MAX);
                 if column_bytes > global_tick_budget || column_bytes > player_tick_budget {
-                    self.requeue(&name, position, pre_generating);
+                    self.requeue(&name, position, true);
                     break;
                 }
                 let player_allowed = self.sessions.lock().ok().is_some_and(|mut sessions| {
@@ -684,10 +903,6 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                         return false;
                     };
                     session.forced_queue.retain(|pending| *pending != position);
-                    session
-                        .pre_generate_queue
-                        .retain(|pending| *pending != position);
-                    session.pre_generate.remove(&position);
                     if session.forced.remove(&position) {
                         world.set_chunk_force_loaded(cx, cz, false);
                     }
@@ -697,52 +912,327 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                     java_player.send_custom_payload(VOXEL_COLUMN, &column);
                     global_tick_budget -= column_bytes;
                     player_tick_budget -= column_bytes;
-                    let batch_complete = pre_generating
-                        && self.sessions.lock().is_ok_and(|sessions| {
-                            sessions
-                                .get(&name)
-                                .is_some_and(|session| session.pre_generate.is_empty())
-                        });
-                    if batch_complete {
-                        match world.save() {
-                            Ok(()) => {
-                                info!(player = %name, "Saved world chunks and completed Voxy LOD pre-generation")
-                            }
-                            Err(error) => {
-                                warn!(player = %name, %error, "Voxy LOD pre-generation completed, but world chunk save failed")
-                            }
-                        }
-                    }
                 }
             }
         }
-        event
+        saturated
     }
-}
 
-impl TickHandler {
-    fn requeue_back(&self, name: &str, position: (i32, i32), pre_generating: bool) {
+    /// Advances the first queued pre-generation job; it needs no player and no Voxy session.
+    /// Returns whether a limit held back waiting work.
+    fn tick_pregen(
+        &self,
+        server: &Server,
+        tick_started: std::time::Instant,
+        limits: &TickLimits,
+    ) -> bool {
+        let Some((dimension, forced)) = self.pregen.lock().ok().and_then(|mut jobs| {
+            let job = jobs.front_mut()?;
+            Some((
+                job.dimension.clone(),
+                job.forced.drain(..).collect::<Vec<_>>(),
+            ))
+        }) else {
+            return false;
+        };
+        let Some(world) = server
+            .get_all_worlds()
+            .into_iter()
+            .find(|world| world.get_dimension() == dimension)
+        else {
+            warn!(dimension = %dimension, "World for Voxy LOD pre-generation is gone; dropping the job");
+            if let Ok(mut jobs) = self.pregen.lock() {
+                jobs.pop_front();
+            }
+            return false;
+        };
+        let session_forced: usize = self.sessions.lock().map_or(0, |sessions| {
+            sessions.values().map(|session| session.forced.len()).sum()
+        });
+        let generation_limit = limits
+            .generation_global
+            .saturating_sub(session_forced)
+            .max(1);
+        let has_time = || tick_started.elapsed() < limits.time_budget;
+        let mut processed = 0;
+        let mut saturated = false;
+
+        // Chunks force-loaded on earlier ticks are cached as soon as they are loaded.
+        // Only a bounded slice is polled per tick; the rest rotates to the front for the next one.
+        let mut unchecked = VecDeque::new();
+        let mut not_ready = VecDeque::new();
+        let mut checks = 0;
+        for (cx, cz) in forced {
+            if checks >= MAX_FORCED_CHECKS_PER_TICK
+                || processed >= limits.chunks_per_tick
+                || !has_time()
+            {
+                unchecked.push_back((cx, cz));
+                continue;
+            }
+            checks += 1;
+            if let Some(chunk) = world.get_chunk(cx, cz) {
+                self.cache_pregen_column(&chunk, &dimension, cx, cz);
+                world.set_chunk_force_loaded(cx, cz, false);
+                processed += 1;
+            } else {
+                not_ready.push_back((cx, cz));
+            }
+        }
+        let mut still_forced = unchecked;
+        still_forced.append(&mut not_ready);
+
+        // Then new positions: loaded ones are cached directly, the rest get a force ticket.
+        let mut started = Vec::new();
+        let mut in_flight = still_forced.len();
+        loop {
+            if processed >= limits.chunks_per_tick || !has_time() {
+                saturated = true;
+                break;
+            }
+            let Some(position) = self
+                .pregen
+                .lock()
+                .ok()
+                .and_then(|mut jobs| jobs.front_mut()?.pending.pop_front())
+            else {
+                break;
+            };
+            let (cx, cz) = position;
+            if let Some(chunk) = world.get_chunk(cx, cz) {
+                self.cache_pregen_column(&chunk, &dimension, cx, cz);
+                processed += 1;
+            } else if in_flight < generation_limit {
+                world.set_chunk_force_loaded(cx, cz, true);
+                started.push(position);
+                in_flight += 1;
+            } else {
+                if let Ok(mut jobs) = self.pregen.lock()
+                    && let Some(job) = jobs.front_mut()
+                {
+                    job.pending.push_front(position);
+                }
+                saturated = true;
+                break;
+            }
+        }
+
+        let interval = std::time::Duration::from_secs(self.config.progress_report_interval_seconds);
+        let mut report = None;
+        let finished = self.pregen.lock().ok().and_then(|mut jobs| {
+            let job = jobs.front_mut()?;
+            if job.dimension != dimension {
+                return None;
+            }
+            job.forced = still_forced;
+            job.forced.extend(started);
+            job.done += processed;
+            let since_report = job.last_report.elapsed();
+            if since_report >= interval {
+                let cps = (job.done - job.done_at_last_report) as f64 / since_report.as_secs_f64();
+                let average_cps = job.done as f64 / job.started.elapsed().as_secs_f64().max(0.001);
+                let remaining = job.total.saturating_sub(job.done);
+                report = Some(format!(
+                    "[LOD] {cps:.1} chunks/s | {}/{} ({:.1}%) | ETA {} | {} generating | MSPT {:.1} | x{:.2}",
+                    job.done,
+                    job.total,
+                    job.done as f64 * 100.0 / job.total.max(1) as f64,
+                    format_duration(remaining as f64 / average_cps),
+                    job.forced.len(),
+                    limits.mspt,
+                    limits.scale,
+                ));
+                job.last_report = std::time::Instant::now();
+                job.done_at_last_report = job.done;
+            }
+            if job.pending.is_empty() && job.forced.is_empty() {
+                jobs.pop_front()
+            } else {
+                None
+            }
+        });
+        if let Some(report) = report {
+            broadcast_to_ops(server, &report);
+        }
+        if let Some(job) = finished {
+            let seconds = job.started.elapsed().as_secs_f64();
+            if let Err(error) = world.save() {
+                warn!(dimension = %job.dimension, %error, "Voxy LOD pre-generation completed, but world chunk save failed");
+            }
+            broadcast_to_ops(
+                server,
+                &format!(
+                    "[LOD] Done: {} chunks in {} ({:.1} chunks/s), world saved",
+                    job.done,
+                    format_duration(seconds),
+                    job.done as f64 / seconds.max(0.001),
+                ),
+            );
+        }
+        saturated
+    }
+
+    /// The client protocol is unknown without a session, so this caches every supported one.
+    fn cache_pregen_column(
+        &self,
+        chunk: &pumpkin_plugin_api::world::Chunk,
+        dimension: &str,
+        cx: i32,
+        cz: i32,
+    ) {
+        let Some(sections) = read_column(chunk) else {
+            warn!(chunk_x = cx, chunk_z = cz, "Could not read Voxy VSS chunk");
+            return;
+        };
+        let Some(encoded) = encode_sections(&sections) else {
+            warn!(
+                chunk_x = cx,
+                chunk_z = cz,
+                "Could not serialize Voxy VSS chunk"
+            );
+            return;
+        };
+        for protocol in [PROTOCOL_V18, PROTOCOL_V20] {
+            let Some(column) = serialize_column(&encoded, dimension, cx, cz, protocol) else {
+                warn!(
+                    chunk_x = cx,
+                    chunk_z = cz,
+                    "Could not serialize Voxy VSS chunk"
+                );
+                continue;
+            };
+            let path = lod_cache_path(
+                &self.cache_dir,
+                dimension,
+                protocol,
+                self.config.data_version,
+                cx,
+                cz,
+            );
+            save_column(&path, &column);
+        }
+    }
+
+    fn pregen_forced_count(&self) -> usize {
+        self.pregen
+            .lock()
+            .map_or(0, |jobs| jobs.front().map_or(0, |job| job.forced.len()))
+    }
+
+    fn release_session_ticket(&self, name: &str, position: (i32, i32)) -> bool {
+        self.sessions.lock().ok().is_some_and(|mut sessions| {
+            sessions.get_mut(name).is_some_and(|session| {
+                session.forced_queue.retain(|pending| *pending != position);
+                session.forced.remove(&position)
+            })
+        })
+    }
+
+    /// Puts a position back in the player's queue, at the front when it should be retried first.
+    fn requeue(&self, name: &str, position: (i32, i32), front: bool) {
         if let Ok(mut sessions) = self.sessions.lock()
             && let Some(session) = sessions.get_mut(name)
+            && session.queued.insert(position)
         {
-            if pre_generating {
-                session.pre_generate_queue.push_front(position);
-            } else if session.queued.insert(position) {
+            if front {
+                session.queue.push_front(position);
+            } else {
                 session.queue.push_back(position);
             }
         }
     }
+}
 
-    fn requeue(&self, name: &str, position: (i32, i32), pre_generating: bool) {
-        if let Ok(mut sessions) = self.sessions.lock()
-            && let Some(session) = sessions.get_mut(name)
-        {
-            if pre_generating {
-                session.pre_generate_queue.push_front(position);
-            } else if session.queued.insert(position) {
-                session.queue.push_front(position);
+thread_local! {
+    static CREATED_CACHE_DIRS: std::cell::RefCell<HashSet<PathBuf>> = std::cell::RefCell::new(HashSet::new());
+}
+
+thread_local! {
+    /// Open handles to cache directories. `None` marks a directory that could not be opened.
+    static CACHE_DIR_HANDLES: std::cell::RefCell<HashMap<PathBuf, Option<wasip2::filesystem::types::Descriptor>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Writes a file through a cached handle to its directory. `fs::write` resolves every path
+/// component on the host for each file, which made writing the cache slower than serializing it.
+/// Returns false when the caller should fall back to `fs::write`.
+fn write_in_cached_dir(path: &Path, data: &[u8]) -> bool {
+    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|name| name.to_str()))
+    else {
+        return false;
+    };
+    CACHE_DIR_HANDLES.with_borrow_mut(|dirs| {
+        let dir = dirs
+            .entry(parent.to_path_buf())
+            .or_insert_with(|| open_preopened_subdir(parent));
+        let Some(dir) = dir else {
+            return false;
+        };
+        let Ok(file) = dir.open_at(
+            PathFlags::empty(),
+            name,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE,
+            DescriptorFlags::WRITE,
+        ) else {
+            return false;
+        };
+        let mut written = 0;
+        while written < data.len() {
+            match file.write(&data[written..], written as u64) {
+                Ok(count) if count > 0 => written += count as usize,
+                _ => return false,
             }
         }
+        true
+    })
+}
+
+fn open_preopened_subdir(dir: &Path) -> Option<wasip2::filesystem::types::Descriptor> {
+    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
+    let dir = dir.to_str()?;
+    for (descriptor, name) in wasip2::filesystem::preopens::get_directories() {
+        let Some(rest) = dir.strip_prefix(name.as_str()) else {
+            continue;
+        };
+        if rest.is_empty() {
+            return Some(descriptor);
+        }
+        let Some(rest) = rest.strip_prefix('/') else {
+            continue;
+        };
+        return descriptor
+            .open_at(
+                PathFlags::empty(),
+                rest,
+                OpenFlags::DIRECTORY,
+                DescriptorFlags::READ | DescriptorFlags::MUTATE_DIRECTORY,
+            )
+            .ok();
+    }
+    None
+}
+
+fn save_column(cache_path: &Path, column: &[u8]) {
+    if let Some(parent) = cache_path.parent()
+        && !CREATED_CACHE_DIRS.with_borrow(|dirs| dirs.contains(parent))
+    {
+        match fs::create_dir_all(parent) {
+            Ok(()) => CREATED_CACHE_DIRS.with_borrow_mut(|dirs| {
+                dirs.insert(parent.to_path_buf());
+            }),
+            Err(error) => {
+                warn!(path = %parent.display(), %error, "Could not create Voxy LOD cache directory");
+            }
+        }
+    }
+    if write_in_cached_dir(cache_path, column) {
+        return;
+    }
+    if let Err(error) = fs::write(cache_path, column) {
+        warn!(path = %cache_path.display(), %error, "Could not save Voxy LOD column");
+    } else {
+        debug!(path = %cache_path.display(), "Saved Voxy LOD column");
     }
 }
 
@@ -764,115 +1254,261 @@ fn lod_cache_path(
         .join(format!("{cx}_{cz}.vss"))
 }
 
-fn serialize_column(
-    world: &pumpkin_plugin_api::world::World,
-    chunk: &pumpkin_plugin_api::world::Chunk,
-    cx: i32,
-    cz: i32,
-    version: i32,
-    dictionary: &mut IdentityDictionary,
-) -> Option<Vec<u8>> {
+/// One chunk section as read from the host, shared by every protocol's serializer.
+struct SectionData {
+    y: i32,
+    states: Vec<u16>,
+    biomes: Vec<pumpkin_plugin_api::wit::pumpkin::plugin::biomes::Biome>,
+    block_light: Option<Vec<u8>>,
+    sky_light: Option<Vec<u8>>,
+    non_air: i16,
+    liquid: i16,
+}
+
+const UNKNOWN_PALETTE_INDEX: u32 = u32::MAX;
+
+thread_local! {
+    // Block states and biomes are fixed for the server's lifetime, so their lookups are cached
+    // across columns instead of asking the host again.
+    static LIQUID_STATES: std::cell::RefCell<HashMap<u16, bool>> = std::cell::RefCell::new(HashMap::new());
+    static STATE_IDENTITIES: std::cell::RefCell<HashMap<u16, String>> = std::cell::RefCell::new(HashMap::new());
+    static BIOME_IDENTITIES: std::cell::RefCell<HashMap<u16, String>> = std::cell::RefCell::new(HashMap::new());
+    // Value -> palette index scratch table; entries are reset to UNKNOWN_PALETTE_INDEX after each use.
+    static PALETTE_SCRATCH: std::cell::RefCell<Vec<u32>> =
+        std::cell::RefCell::new(vec![UNKNOWN_PALETTE_INDEX; usize::from(u16::MAX) + 1]);
+}
+
+/// Reads every non-empty section of a chunk with one set of host calls.
+fn read_column(chunk: &pumpkin_plugin_api::world::Chunk) -> Option<Vec<SectionData>> {
     let (first_section, last_section) = chunk.get_section_y_range();
     let mut sections = Vec::new();
-    let mut state_identities = HashMap::new();
-    for section_y in first_section..=last_section {
-        let mut block_ids = Vec::with_capacity(4096);
-        let mut non_air = 0_i16;
-        let mut liquid = 0_i16;
-        let mut liquid_states = HashMap::new();
-        let states = chunk.get_block_state_ids(section_y);
-        if states.len() != 4096 {
-            return None;
-        }
-        let (block_light, sky_light) = chunk.get_light_data(section_y);
-        for state in states {
-            if state != 0 {
+    LIQUID_STATES.with_borrow_mut(|liquid_states| {
+        for section_y in first_section..=last_section {
+            let states = chunk.get_block_state_ids(section_y);
+            if states.len() != 4096 {
+                return None;
+            }
+            let (block_light, sky_light) = chunk.get_light_data(section_y);
+            let mut non_air = 0_i16;
+            let mut liquid = 0_i16;
+            let mut previous = (0_u16, false);
+            for &state in &states {
+                if state == 0 {
+                    continue;
+                }
                 non_air += 1;
-                let is_liquid = *liquid_states.entry(state).or_insert_with(|| {
-                    pumpkin_plugin_api::wit::pumpkin::plugin::world::BlockState::from_id(state)
-                        .is_some_and(|state| state.is_liquid)
-                });
+                let is_liquid = if state == previous.0 {
+                    previous.1
+                } else {
+                    let is_liquid = *liquid_states.entry(state).or_insert_with(|| {
+                        pumpkin_plugin_api::wit::pumpkin::plugin::world::BlockState::from_id(state)
+                            .is_some_and(|state| state.is_liquid)
+                    });
+                    previous = (state, is_liquid);
+                    is_liquid
+                };
                 if is_liquid {
                     liquid += 1;
                 }
             }
-            block_ids.push(u32::from(state));
+            if non_air == 0 && block_light.is_none() && sky_light.is_none() {
+                continue;
+            }
+            let biomes = chunk.get_biomes(section_y);
+            if biomes.len() != 64 {
+                return None;
+            }
+            sections.push(SectionData {
+                y: section_y,
+                states,
+                biomes,
+                block_light,
+                sky_light,
+                non_air,
+                liquid,
+            });
         }
-        if non_air == 0 && block_light.is_none() && sky_light.is_none() {
-            continue;
+        Some(sections)
+    })
+}
+
+/// Builds a palette in first-occurrence order and the per-value palette indices.
+fn build_palette(
+    values: impl Iterator<Item = u16>,
+    palette: &mut Vec<u16>,
+    remapped: &mut Vec<u32>,
+) {
+    palette.clear();
+    remapped.clear();
+    PALETTE_SCRATCH.with_borrow_mut(|scratch| {
+        for value in values {
+            let slot = &mut scratch[usize::from(value)];
+            if *slot == UNKNOWN_PALETTE_INDEX {
+                *slot = palette.len() as u32;
+                palette.push(value);
+            }
+            remapped.push(*slot);
         }
-        let biomes = chunk.get_biomes(section_y);
-        if biomes.len() != 64 {
-            return None;
+        for value in palette.iter() {
+            scratch[usize::from(*value)] = UNKNOWN_PALETTE_INDEX;
         }
-        let mut section = Vec::new();
-        section.push(section_y as u8);
+    });
+}
+
+/// A section's block palette and packed indices; identical for both protocols unless v18
+/// falls back to direct mode.
+struct EncodedSection<'a> {
+    data: &'a SectionData,
+    palette: Vec<u16>,
+    remapped: Vec<u32>,
+    bits: u8,
+    packed: Vec<u8>,
+    packed_longs: usize,
+}
+
+fn encode_sections(sections: &[SectionData]) -> Option<Vec<EncodedSection<'_>>> {
+    let mut encoded = Vec::with_capacity(sections.len());
+    for data in sections {
+        let mut palette = Vec::new();
+        let mut remapped = Vec::with_capacity(4096);
+        build_palette(data.states.iter().copied(), &mut palette, &mut remapped);
+        let bits = palette_bits(palette.len(), true)?;
+        let mut packed = Vec::with_capacity(4096 * usize::from(bits) / 8 + 8);
+        let packed_longs = pack_indices_be(&remapped, bits, &mut packed)?;
+        encoded.push(EncodedSection {
+            data,
+            palette,
+            remapped,
+            bits,
+            packed,
+            packed_longs,
+        });
+    }
+    Some(encoded)
+}
+
+fn serialize_column(
+    sections: &[EncodedSection<'_>],
+    dimension: &str,
+    cx: i32,
+    cz: i32,
+    version: i32,
+) -> Option<Vec<u8>> {
+    let mut dictionary = IdentityDictionary::default();
+    let mut biome_palette = Vec::new();
+    let mut biome_remapped = Vec::with_capacity(64);
+    let mut global_palette = Vec::new();
+    let mut body = Vec::with_capacity(sections.len() * 4096 + 1024);
+    for section in sections {
+        let data = section.data;
+        body.push(data.y as u8);
         if version == PROTOCOL_V20 {
             // The 1.21.11 native section header folds fluid blocks into this count.
-            section.extend_from_slice(&non_air.saturating_add(liquid).to_be_bytes());
-            section.extend_from_slice(&0_i16.to_be_bytes());
-            write_palette_v20(
-                &mut section,
-                &block_ids,
-                true,
-                dictionary,
-                &mut state_identities,
-            )?;
-        } else {
-            section.extend_from_slice(&non_air.to_be_bytes());
-            write_palette_v18(&mut section, &block_ids, true)?;
-        }
-        let biome_ids: Vec<_> = biomes
-            .into_iter()
-            .map(|biome| {
-                if version == PROTOCOL_V20 {
-                    dictionary.index(biome_identity(&format!("{biome:?}")))
-                } else {
-                    Some(biome as u32)
+            body.extend_from_slice(&data.non_air.saturating_add(data.liquid).to_be_bytes());
+            body.extend_from_slice(&0_i16.to_be_bytes());
+            global_palette.clear();
+            STATE_IDENTITIES.with_borrow_mut(|identities| {
+                for &state in &section.palette {
+                    let identity = match identities.get(&state) {
+                        Some(identity) => identity,
+                        None => {
+                            let identity = block_state_identity(state)?;
+                            identities.entry(state).or_insert(identity)
+                        }
+                    };
+                    global_palette.push(dictionary.index(identity)?);
                 }
-            })
-            .collect::<Option<_>>()?;
-        if version == PROTOCOL_V20 {
-            write_palette_indices_v20(&mut section, &biome_ids)?;
+                Some(())
+            })?;
+            write_palette_header(&mut body, section.bits, &global_palette)?;
+            body.extend_from_slice(&section.packed);
         } else {
-            write_palette_v18(&mut section, &biome_ids, false)?;
+            body.extend_from_slice(&data.non_air.to_be_bytes());
+            if section.palette.len() > 256 {
+                // Direct mode stores raw state ids instead of palette indices.
+                const DIRECT_BITS: u8 = 15;
+                body.push(DIRECT_BITS);
+                let raw: Vec<u32> = section
+                    .remapped
+                    .iter()
+                    .map(|index| u32::from(section.palette[*index as usize]))
+                    .collect();
+                let mut packed = Vec::new();
+                let longs = pack_indices_be(&raw, DIRECT_BITS, &mut packed)?;
+                write_varint(&mut body, longs as i32);
+                body.extend_from_slice(&packed);
+            } else {
+                write_palette_header(&mut body, section.bits, &section.palette)?;
+                write_varint(&mut body, section.packed_longs as i32);
+                body.extend_from_slice(&section.packed);
+            }
         }
-        write_light_layer(&mut section, block_light)?;
-        write_light_layer(&mut section, sky_light)?;
-        sections.push(section);
+
+        build_palette(
+            data.biomes.iter().map(|biome| *biome as u16),
+            &mut biome_palette,
+            &mut biome_remapped,
+        );
+        let biome_bits = palette_bits(biome_palette.len(), false)?;
+        if version == PROTOCOL_V20 {
+            global_palette.clear();
+            BIOME_IDENTITIES.with_borrow_mut(|identities| {
+                for &id in &biome_palette {
+                    let identity = match identities.get(&id) {
+                        Some(identity) => identity,
+                        None => {
+                            let biome = data.biomes.iter().find(|biome| **biome as u16 == id)?;
+                            identities
+                                .entry(id)
+                                .or_insert(biome_identity(&format!("{biome:?}")))
+                        }
+                    };
+                    global_palette.push(dictionary.index(identity)?);
+                }
+                Some(())
+            })?;
+            write_palette_header(&mut body, biome_bits, &global_palette)?;
+            pack_indices_be(&biome_remapped, biome_bits, &mut body)?;
+        } else {
+            write_palette_header(&mut body, biome_bits, &biome_palette)?;
+            let mut packed = Vec::with_capacity(64);
+            let longs = pack_indices_be(&biome_remapped, biome_bits, &mut packed)?;
+            write_varint(&mut body, longs as i32);
+            body.extend_from_slice(&packed);
+        }
+        write_light_layer(&mut body, data.block_light.as_deref())?;
+        write_light_layer(&mut body, data.sky_light.as_deref())?;
     }
 
-    let mut body = Vec::new();
+    let mut header = Vec::new();
     if version == PROTOCOL_V20 {
-        write_varint(&mut body, dictionary.entries.len() as i32);
+        write_varint(&mut header, dictionary.entries.len() as i32);
         for identity in &dictionary.entries {
-            write_string(&mut body, identity);
+            write_string(&mut header, identity);
         }
     }
-    write_varint(&mut body, sections.len() as i32);
-    for section in sections {
-        body.extend_from_slice(&section);
-    }
+    write_varint(&mut header, sections.len() as i32);
 
-    let mut payload = Vec::with_capacity(body.len() + 64);
+    let mut payload = Vec::with_capacity(header.len() + body.len() + 64);
     payload.extend_from_slice(&cx.to_be_bytes());
     payload.extend_from_slice(&cz.to_be_bytes());
-    write_string(&mut payload, &world.get_dimension());
+    write_string(&mut payload, dimension);
     payload.extend_from_slice(&now_seconds().to_be_bytes());
     payload.push(0);
     if version == PROTOCOL_V20 {
         payload.push(0); // Raw v20 section body
     }
-    write_varint(&mut payload, body.len() as i32);
+    write_varint(&mut payload, (header.len() + body.len()) as i32);
+    payload.extend_from_slice(&header);
     payload.extend_from_slice(&body);
     Some(payload)
 }
 
-fn write_light_layer(out: &mut Vec<u8>, light: Option<Vec<u8>>) -> Option<()> {
+fn write_light_layer(out: &mut Vec<u8>, light: Option<&[u8]>) -> Option<()> {
     match light {
         Some(data) if data.len() == 2048 => {
             out.push(1);
-            out.extend_from_slice(&data);
+            out.extend_from_slice(data);
         }
         Some(_) => return None,
         None => out.push(0),
@@ -887,129 +1523,55 @@ struct IdentityDictionary {
 }
 
 impl IdentityDictionary {
-    fn index(&mut self, identity: String) -> Option<u32> {
-        if let Some(index) = self.indices.get(&identity) {
+    fn index(&mut self, identity: &str) -> Option<u32> {
+        if let Some(index) = self.indices.get(identity) {
             return Some(*index);
         }
         let index = self.entries.len().try_into().ok()?;
-        self.indices.insert(identity.clone(), index);
-        self.entries.push(identity);
+        self.indices.insert(identity.to_owned(), index);
+        self.entries.push(identity.to_owned());
         Some(index)
     }
 }
 
-fn write_palette_v18(out: &mut Vec<u8>, values: &[u32], blocks: bool) -> Option<()> {
-    let mut palette = Vec::new();
-    let mut indices = HashMap::new();
-    let mut remapped = Vec::with_capacity(values.len());
-    for value in values {
-        let index = if let Some(index) = indices.get(value) {
-            *index
-        } else {
-            let index = u32::try_from(palette.len()).ok()?;
-            indices.insert(*value, index);
-            palette.push(*value);
-            index
-        };
-        remapped.push(index);
-    }
-    let direct = blocks && palette.len() > 256;
-    let bits = if direct {
-        15
-    } else {
-        palette_bits(palette.len(), blocks)?
-    };
-    out.push(bits);
-    if direct {
-        remapped.clone_from_slice(values);
-        palette.clear();
-    } else if bits == 0 {
-        write_varint(out, i32::try_from(*palette.first()?).ok()?);
-    } else {
-        write_varint(out, palette.len() as i32);
-        for value in &palette {
-            write_varint(out, i32::try_from(*value).ok()?);
-        }
-    }
-    let packed = pack_indices(&remapped, bits)?;
-    write_varint(out, packed.len() as i32);
-    for value in packed {
-        out.extend_from_slice(&value.to_be_bytes());
-    }
-    Some(())
-}
-
-fn write_palette_v20(
+/// Writes the bits-per-entry byte and the palette (a single value when `bits` is 0).
+fn write_palette_header<T: Copy + TryInto<i32>>(
     out: &mut Vec<u8>,
-    state_ids: &[u32],
-    blocks: bool,
-    dictionary: &mut IdentityDictionary,
-    state_identities: &mut HashMap<u16, String>,
+    bits: u8,
+    palette: &[T],
 ) -> Option<()> {
-    let mut palette = Vec::new();
-    let mut indices = HashMap::new();
-    let mut remapped = Vec::with_capacity(state_ids.len());
-    for state_id in state_ids {
-        let state_id = u16::try_from(*state_id).ok()?;
-        let identity = if let Some(identity) = state_identities.get(&state_id) {
-            identity.clone()
-        } else {
-            let identity = block_state_identity(state_id)?;
-            state_identities.insert(state_id, identity.clone());
-            identity
-        };
-        let global_id = dictionary.index(identity)?;
-        let local_id = if let Some(index) = indices.get(&global_id) {
-            *index
-        } else {
-            let index = u32::try_from(palette.len()).ok()?;
-            indices.insert(global_id, index);
-            palette.push(global_id);
-            index
-        };
-        remapped.push(local_id);
-    }
-    write_palette_body(out, &palette, &remapped, blocks)
-}
-
-fn write_palette_indices_v20(out: &mut Vec<u8>, values: &[u32]) -> Option<()> {
-    let mut palette = Vec::new();
-    let mut indices = HashMap::new();
-    let mut remapped = Vec::with_capacity(values.len());
-    for value in values {
-        let index = if let Some(index) = indices.get(value) {
-            *index
-        } else {
-            let index = u32::try_from(palette.len()).ok()?;
-            indices.insert(*value, index);
-            palette.push(*value);
-            index
-        };
-        remapped.push(index);
-    }
-    write_palette_body(out, &palette, &remapped, false)
-}
-
-fn write_palette_body(
-    out: &mut Vec<u8>,
-    palette: &[u32],
-    values: &[u32],
-    blocks: bool,
-) -> Option<()> {
-    let bits = palette_bits(palette.len(), blocks)?;
     out.push(bits);
     if bits == 0 {
-        write_varint(out, i32::try_from(*palette.first()?).ok()?);
+        write_varint(out, (*palette.first()?).try_into().ok()?);
     } else {
         write_varint(out, palette.len() as i32);
         for value in palette {
-            write_varint(out, i32::try_from(*value).ok()?);
+            write_varint(out, (*value).try_into().ok()?);
         }
     }
-    for value in pack_indices(values, bits)? {
-        out.extend_from_slice(&value.to_be_bytes());
-    }
     Some(())
+}
+
+/// Packs indices into big-endian longs appended to `out`, returning the number of longs.
+fn pack_indices_be(values: &[u32], bits: u8, out: &mut Vec<u8>) -> Option<usize> {
+    if bits == 0 {
+        return values.iter().all(|value| *value == 0).then_some(0);
+    }
+    let values_per_long = 64 / usize::from(bits);
+    let mask = (1_u32 << bits) - 1;
+    let mut longs = 0;
+    for chunk in values.chunks(values_per_long) {
+        let mut word = 0_u64;
+        for (index, value) in chunk.iter().copied().enumerate() {
+            if value > mask {
+                return None;
+            }
+            word |= u64::from(value) << (index * usize::from(bits));
+        }
+        out.extend_from_slice(&word.to_be_bytes());
+        longs += 1;
+    }
+    Some(longs)
 }
 
 fn block_state_identity(state_id: u16) -> Option<String> {
@@ -1063,23 +1625,6 @@ fn palette_bits(size: usize, blocks: bool) -> Option<u8> {
     } else {
         u8::try_from(bits).ok().filter(|bits| *bits <= 6)?
     })
-}
-
-fn pack_indices(values: &[u32], bits: u8) -> Option<Vec<i64>> {
-    if bits == 0 {
-        return values.iter().all(|value| *value == 0).then(Vec::new);
-    }
-    let values_per_long = 64 / usize::from(bits);
-    let mut packed = vec![0_u64; values.len().div_ceil(values_per_long)];
-    let mask = (1_u32 << bits) - 1;
-    for (index, value) in values.iter().copied().enumerate() {
-        if value > mask {
-            return None;
-        }
-        packed[index / values_per_long] |=
-            u64::from(value) << ((index % values_per_long) * usize::from(bits));
-    }
-    Some(packed.into_iter().map(|value| value as i64).collect())
 }
 
 fn decode_requests(data: &[u8], max_requests: usize) -> Option<Vec<(i32, i32)>> {

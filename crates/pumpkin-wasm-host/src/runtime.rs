@@ -569,6 +569,9 @@ pub async fn on_load(
 
     builder.inherit_stdout();
     builder.inherit_stderr();
+    // The guest already runs synchronously on its store driver, so file calls block it either way.
+    // Doing them in place skips a `spawn_blocking` round trip per open, write and close.
+    builder.allow_blocking_current_thread(true);
 
     let metadata = context.get_metadata();
     let plugin_config = &context.server.advanced_config.plugins;

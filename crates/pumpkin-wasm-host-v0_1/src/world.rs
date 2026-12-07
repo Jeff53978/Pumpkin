@@ -663,8 +663,8 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
                 loading.remove_force_ticket(pos);
             }
             loading.send_change();
-            drop(loading);
-            world_ref.update_active_chunks();
+            // `World::tick` rebuilds the active chunk set at the start of every tick. Doing it
+            // here too made each call clone the whole forced set, so bulk forcing was quadratic.
         }
         Ok(())
     }
@@ -1396,17 +1396,34 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<Vec<pumpkin::plugin::biomes::Biome>> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
+        let relative_y = section_y * 16 - chunk_data.section.min_y;
+        // One lock per section instead of one per biome cell.
+        let sections = chunk_data
+            .section
+            .biome_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let section = usize::try_from(relative_y)
+            .ok()
+            .and_then(|relative_y| sections.get(relative_y / 16));
         let mut biomes = Vec::with_capacity(64);
+        // The WIT lookup is a string search; sections rarely hold more than a few biomes.
+        let mut last: Option<(u8, pumpkin::plugin::biomes::Biome)> = None;
         for y in 0..4 {
             for z in 0..4 {
                 for x in 0..4 {
-                    let id = chunk_data
-                        .section
-                        .get_rough_biome_absolute_y(x * 4, section_y * 16 + y * 4, z * 4)
-                        .unwrap_or(0);
-                    let biome = pumpkin_data::biome::Biome::from_id(id)
-                        .unwrap_or(&pumpkin_data::biome::Biome::THE_VOID);
-                    biomes.push(Self::get_wit_biome(biome)?);
+                    let id = section.map_or(0, |section| section.get(x, y, z));
+                    let wit_biome = match last {
+                        Some((last_id, wit_biome)) if last_id == id => wit_biome,
+                        _ => {
+                            let biome = pumpkin_data::biome::Biome::from_id(id)
+                                .unwrap_or(&pumpkin_data::biome::Biome::THE_VOID);
+                            let wit_biome = Self::get_wit_biome(biome)?;
+                            last = Some((id, wit_biome));
+                            wit_biome
+                        }
+                    };
+                    biomes.push(wit_biome);
                 }
             }
         }
@@ -1435,18 +1452,24 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
     ) -> wasmtime::Result<Vec<u16>> {
         let chunk_res = self.get(&chunk)?;
         let (_, chunk_data) = &chunk_res;
-        let chunk_data = std::sync::Arc::clone(chunk_data);
+        let section_index = section_y - chunk_data.section.min_y.div_euclid(16);
+        // One lock per section instead of one per block.
+        let sections = chunk_data
+            .section
+            .block_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(section) = usize::try_from(section_index)
+            .ok()
+            .and_then(|index| sections.get(index))
+        else {
+            return Ok(vec![BlockStateId::AIR.as_u16(); 4096]);
+        };
         let mut states = Vec::with_capacity(4096);
         for y in 0..16 {
             for z in 0..16 {
                 for x in 0..16 {
-                    states.push(
-                        chunk_data
-                            .section
-                            .get_block_absolute_y(x, section_y * 16 + y, z)
-                            .unwrap_or(BlockStateId::AIR)
-                            .as_u16(),
-                    );
+                    states.push(section.get(x, y, z).as_u16());
                 }
             }
         }
