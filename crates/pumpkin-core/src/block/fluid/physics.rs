@@ -1,5 +1,5 @@
 use pumpkin_data::tag::Taggable;
-use pumpkin_data::{Block, BlockDirection, BlockState, fluid::Fluid, tag};
+use pumpkin_data::{Block, BlockDirection, BlockState, tag};
 use pumpkin_util::math::position::BlockPos;
 
 /// Blocks whose `getFluidState` is always water in vanilla, so water neither replaces nor washes them away.
@@ -12,31 +12,34 @@ pub fn is_always_water_filled(block: &Block) -> bool {
         || block == &Block::BUBBLE_COLUMN
 }
 
-/// Check if a specific block can be replaced by fluid (based on block properties)
+/// Vanilla `LiquidBlockContainer`: waterloggable blocks, kelp, seagrass and bubble columns.
 #[must_use]
-pub fn can_be_replaced(block_state: &BlockState, block: &Block, fluid: &'static Fluid) -> bool {
-    if block.is_waterlogged(block_state.id) || is_always_water_filled(block) {
-        return false;
-    }
-    if fluid.matches_type(&Fluid::WATER) && block_state.set_waterlogged(true).is_some() {
-        return true;
-    }
-
-    // Fluid Logic
-    if let Some(other_fluid) = Fluid::from_state_id(block_state.id)
-        && !fluid.matches_type(other_fluid)
-    {
-        return true;
-    }
-
-    block.has_tag(&tag::Block::MINECRAFT_WASHED_AWAY_BY_FLUIDS)
+pub fn is_liquid_container(state: &BlockState) -> bool {
+    is_waterloggable(state) || is_always_water_filled(Block::from_state_id(state.id))
 }
 
-/// Whether a block can contain fluid, even when that fluid cannot replace it.
+/// Whether the block has a `waterlogged` property.
 #[must_use]
-pub fn can_hold_fluid(block_state: &BlockState, block: &Block, fluid: &'static Fluid) -> bool {
-    (fluid.matches_type(&Fluid::WATER) && block_state.set_waterlogged(true).is_some())
-        || block.has_tag(&tag::Block::MINECRAFT_WASHED_AWAY_BY_FLUIDS)
+pub fn is_waterloggable(state: &BlockState) -> bool {
+    state.is_waterlogged() || state.set_waterlogged(true).is_some()
+}
+
+/// Vanilla `FlowingFluid.canHoldAnyFluid`.
+#[must_use]
+pub fn can_hold_any_fluid(state: &BlockState) -> bool {
+    is_liquid_container(state)
+        || Block::from_state_id(state.id).has_tag(&tag::Block::MINECRAFT_WASHED_AWAY_BY_FLUIDS)
+}
+
+/// Vanilla `FlowingFluid.canHoldSpecificFluid`. Containers only take a water source
+/// (`SimpleWaterloggedBlock.canPlaceLiquid`), so flowing water never waterlogs a block.
+#[must_use]
+pub fn can_hold_specific_fluid(state: &BlockState, new_is_water_source: bool) -> bool {
+    if is_liquid_container(state) {
+        is_waterloggable(state) && new_is_water_source
+    } else {
+        true
+    }
 }
 
 /// Matches vanilla's `FlowingFluid.canPassThroughWall` for static block collision shapes.
