@@ -24,6 +24,7 @@ use pumpkin_data::dimension::Dimension;
 use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_util::world_seed::Seed;
+use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -402,6 +403,7 @@ impl Level {
     pub async fn shutdown(&self) {
         let world_id = self.level_folder.root_folder.display();
         info!("Saving level ({})...", world_id);
+        self.light_engine.flush_updates(self);
         self.cancel_token.cancel();
         self.shut_down_chunk_system.store(true, Ordering::Relaxed);
         self.level_channel.notify();
@@ -615,9 +617,16 @@ impl Level {
             random_ticks: Vec::with_capacity(active_chunks.len() * 3),
         };
 
-        // 1. Process active chunks (random ticks, block entities)
-        for pos in active_chunks {
-            if let Some(chunk) = self.loaded_chunks.get(pos) {
+        // 1. Random tick positions, sampled per chunk in parallel. The result keeps the order
+        // of `active_chunks`, which the world ticks the chunks in.
+        let chunk_positions: Vec<_> = active_chunks.iter().copied().collect();
+        let per_chunk: Vec<Vec<RandomTickSample>> = chunk_positions
+            .par_iter()
+            .map(|pos| {
+                let mut samples = Vec::new();
+                let Some(chunk) = self.loaded_chunks.get(pos) else {
+                    return samples;
+                };
                 let chunk = chunk.value();
                 let chunk_x_base = chunk.x * 16;
                 let chunk_z_base = chunk.z * 16;
@@ -625,44 +634,47 @@ impl Level {
 
                 // Use the bitmask to skip sections
                 let mask = chunk.section.randomly_ticking_mask.load(Ordering::Relaxed);
-                if mask != 0 {
-                    let sections = chunk
-                        .section
-                        .block_sections
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let min_y = chunk.section.min_y;
+                if mask == 0 {
+                    return samples;
+                }
+                let sections = chunk
+                    .section
+                    .block_sections
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let min_y = chunk.section.min_y;
 
-                    for i in 0..section_count {
-                        if (mask & (1 << i)) == 0 {
-                            continue;
-                        }
-                        let y_base = min_y + (i as i32 * 16);
-                        for _ in 0..samples_per_section {
-                            let r = rand::random::<u32>();
-                            let x_offset = (r & 0xF) as usize;
-                            let z_offset = (r >> 8 & 0xF) as usize;
-                            let y_in_section = ((r >> 4) & 0xF) as usize;
+                for i in 0..section_count {
+                    if (mask & (1 << i)) == 0 {
+                        continue;
+                    }
+                    let y_base = min_y + (i as i32 * 16);
+                    for _ in 0..samples_per_section {
+                        let r = rand::random::<u32>();
+                        let x_offset = (r & 0xF) as usize;
+                        let z_offset = (r >> 8 & 0xF) as usize;
+                        let y_in_section = ((r >> 4) & 0xF) as usize;
 
-                            let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
-                            let tick_block = has_random_ticks(block_state_id);
-                            let tick_fluid = has_random_ticking_fluid(block_state_id);
-                            if tick_block || tick_fluid {
-                                ticks.random_ticks.push(RandomTickSample {
-                                    position: BlockPos::new(
-                                        chunk_x_base + x_offset as i32,
-                                        y_base + y_in_section as i32,
-                                        chunk_z_base + z_offset as i32,
-                                    ),
-                                    tick_block,
-                                    tick_fluid,
-                                });
-                            }
+                        let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
+                        let tick_block = has_random_ticks(block_state_id);
+                        let tick_fluid = has_random_ticking_fluid(block_state_id);
+                        if tick_block || tick_fluid {
+                            samples.push(RandomTickSample {
+                                position: BlockPos::new(
+                                    chunk_x_base + x_offset as i32,
+                                    y_base + y_in_section as i32,
+                                    chunk_z_base + z_offset as i32,
+                                ),
+                                tick_block,
+                                tick_fluid,
+                            });
                         }
                     }
                 }
-            }
-        }
+                samples
+            })
+            .collect();
+        ticks.random_ticks = per_chunk.into_iter().flatten().collect();
 
         // 2. Process chunks with scheduled ticks
         // We collect keys first to avoid holding DashSet shard lock while accessing loaded_chunks (deadlock risk)
