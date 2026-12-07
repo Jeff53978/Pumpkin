@@ -18,6 +18,7 @@ use crate::chunk_system::Chunk;
 use crate::chunk_system::generation_cache::Cache;
 use crate::generation::height_limit::HeightLimitView;
 use crate::generation::proto_chunk::GenerationCache;
+use crate::lighting::LightEngine;
 
 /// Light loses at least one level per block, so no source further away reaches the chunk.
 const REACH: i32 = 15;
@@ -255,14 +256,16 @@ impl InitialLight {
                     blocks.min_z + az,
                 ) - bottom_y;
                 let mut lowest = 0;
+                let mut top_state = BlockStateId::AIR;
                 for y in (0..top.min(height)).rev() {
-                    if blocks
-                        .get(ax, y, az)
-                        .is_some_and(|state| state.to_state().opacity != 0)
-                    {
+                    let Some(state) = blocks.get(ax, y, az) else {
+                        break;
+                    };
+                    if LightEngine::is_edge_occluded(top_state, state) {
                         lowest = y + 1;
                         break;
                     }
+                    top_state = state;
                 }
                 self.lowest_source[column] = lowest;
             }
@@ -394,6 +397,12 @@ impl InitialLight {
                     }
                     let new_level = level - opacity;
                     if new_level <= to_level {
+                        continue;
+                    }
+                    if let (Some(from), Some(to)) =
+                        (blocks.get(ax, y, az), blocks.get(to_x, to_y, to_z))
+                        && LightEngine::shape_occludes(from, to, direction as usize)
+                    {
                         continue;
                     }
                     self.levels[to_index] = new_level;
@@ -530,6 +539,23 @@ mod tests {
         assert_eq!(light(&cache, 5, FLOOR_Y + 1, 8).0, 15);
         // Below the floor no light gets in.
         assert_eq!(light(&cache, 8, FLOOR_Y - 1, 8).0, 0);
+    }
+
+    /// A bottom slab lets no sky light through its full bottom face, though it dampens
+    /// nothing; vanilla checks the block shapes for that.
+    #[test]
+    fn bottom_slab_roof_blocks_sky_light_by_shape() {
+        let mut cache = flat_cache();
+        for x in 6..=10 {
+            for z in 6..=10 {
+                set(&mut cache, x, 70, z, Block::STONE_SLAB.default_state);
+            }
+        }
+        light_cache(&mut cache);
+
+        // The slab is the lowest sky source; the light below comes in from the side.
+        assert_eq!(light(&cache, 8, 70, 8).0, 15);
+        assert_eq!(light(&cache, 8, 69, 8).0, 12);
     }
 
     /// A light source in a neighboring chunk lights the center chunk across the border,
