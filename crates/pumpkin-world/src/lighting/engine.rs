@@ -5,6 +5,9 @@ use crate::generation::proto_chunk::GenerationCache;
 use crate::lighting::initial::InitialLight;
 use crate::lighting::storage::{get_block_light, get_sky_light, set_block_light, set_sky_light};
 use pumpkin_config::lighting::LightingEngineConfig;
+use pumpkin_data::light_occlusion::{
+    face_shape_occludes, is_empty_light_shape, light_occlusion_face,
+};
 use pumpkin_data::{BlockDirection, BlockState, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
 use std::collections::VecDeque;
@@ -578,8 +581,29 @@ impl LightEngine {
     /// Checks if a block state has an empty shape for light occlusion, matching vanilla `LightEngine.isEmptyShape`.
     #[inline]
     #[must_use]
-    pub const fn is_empty_shape(state: &BlockState) -> bool {
-        !state.can_occlude()
+    pub fn is_empty_shape(state: &BlockState) -> bool {
+        !state.can_occlude() || is_empty_light_shape(state.id)
+    }
+
+    /// Vanilla `LightEngine.shapeOccludes`: the faces of the two blocks together close the
+    /// side that light crosses going `direction` (a `Direction.get3DDataValue`).
+    #[must_use]
+    pub fn shape_occludes(from: BlockStateId, to: BlockStateId, direction: usize) -> bool {
+        face_shape_occludes(
+            light_occlusion_face(from, direction),
+            light_occlusion_face(to, direction ^ 1),
+        )
+    }
+
+    /// Vanilla `ChunkSkyLightSources.isEdgeOccluded`: sky light can't pass down from `top`
+    /// into `bottom`.
+    #[must_use]
+    pub fn is_edge_occluded(top: BlockStateId, bottom: BlockStateId) -> bool {
+        bottom.to_state().opacity != 0
+            || face_shape_occludes(
+                light_occlusion_face(top, BlockDirection::Down as usize),
+                light_occlusion_face(bottom, BlockDirection::Up as usize),
+            )
     }
 
     /// Checks if two block states have different light properties, matching vanilla `LightEngine.hasDifferentLightProperties`.
@@ -592,7 +616,8 @@ impl LightEngine {
 
         old_state.opacity != new_state.opacity
             || old_state.luminance != new_state.luminance
-            || old_state.can_occlude() != new_state.can_occlude()
+            || !is_empty_light_shape(old_state.id)
+            || !is_empty_light_shape(new_state.id)
     }
 
     /// Returns the minimum light dampening for this block state, matching vanilla `LightEngine.getOpacity`.
@@ -605,21 +630,20 @@ impl LightEngine {
     /// Calculates the light dampening between two blocks, matching vanilla `LightEngine.getLightDampeningInto`.
     #[inline]
     #[must_use]
-    pub const fn get_light_dampening_into(
+    pub fn get_light_dampening_into(
         from_state: &BlockState,
         to_state: &BlockState,
-        _direction: BlockDirection,
+        direction: BlockDirection,
         simple_opacity: u8,
     ) -> u8 {
-        let from_empty = Self::is_empty_shape(from_state);
-        let to_empty = Self::is_empty_shape(to_state);
-        if from_empty && to_empty {
+        if Self::is_empty_shape(from_state) && Self::is_empty_shape(to_state) {
             return simple_opacity;
         }
-        if to_state.can_occlude() && to_state.is_solid_render() {
-            return 16;
+        if Self::shape_occludes(from_state.id, to_state.id, direction as usize) {
+            16
+        } else {
+            simple_opacity
         }
-        simple_opacity
     }
 }
 
