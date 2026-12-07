@@ -9,7 +9,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -22,7 +22,6 @@ use pumpkin_plugin_api::{
     },
     commands::{CommandHandler, CommandSuggestionHandler},
     common::{BlockPos, ClickType, Position},
-    wit::pumpkin::plugin::sounds::{Sound, SoundCategory},
     events::{
         EntityDamageByEntityEvent, EventData, EventHandler, EventPriority, InventoryClickEvent,
         InventoryCloseEvent, PlayerDeathEvent, PlayerLeaveEvent, ServerTickEndEvent,
@@ -35,6 +34,7 @@ use pumpkin_plugin_api::{
     scheduler::schedule_delayed_task,
     text::TextComponent,
     uuid::Uuid,
+    wit::pumpkin::plugin::sounds::{Sound, SoundCategory},
     world::World,
 };
 use serde::{Deserialize, Serialize};
@@ -46,8 +46,22 @@ const MAX_HOME_NAME_LENGTH: usize = 16;
 const COLUMNS_PER_CHUNK: u32 = 12;
 const BAR_LENGTH: usize = 20;
 const BEDS: [&str; 16] = [
-    "purple", "magenta", "pink", "blue", "light_blue", "cyan", "lime", "green", "yellow",
-    "orange", "red", "brown", "white", "light_gray", "gray", "black",
+    "purple",
+    "magenta",
+    "pink",
+    "blue",
+    "light_blue",
+    "cyan",
+    "lime",
+    "green",
+    "yellow",
+    "orange",
+    "red",
+    "brown",
+    "white",
+    "light_gray",
+    "gray",
+    "black",
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -99,6 +113,8 @@ struct RtpConfig {
     chunk_timeout_ticks: u64,
     /// Blocks a player may never land on or in.
     unsafe_blocks: Vec<String>,
+    /// Never land on top of trees.
+    avoid_leaves: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -159,14 +175,32 @@ impl Default for RtpConfig {
             parallel_chunks: 4,
             chunk_timeout_ticks: 200,
             unsafe_blocks: [
-                "lava", "magma_block", "cactus", "fire", "soul_fire", "campfire", "soul_campfire",
-                "sweet_berry_bush", "powder_snow", "cobweb", "wither_rose", "pointed_dripstone",
-                "bubble_column", "nether_portal", "end_portal", "end_gateway", "water",
-                "kelp", "kelp_plant", "seagrass", "tall_seagrass",
+                "lava",
+                "magma_block",
+                "cactus",
+                "fire",
+                "soul_fire",
+                "campfire",
+                "soul_campfire",
+                "sweet_berry_bush",
+                "powder_snow",
+                "cobweb",
+                "wither_rose",
+                "pointed_dripstone",
+                "bubble_column",
+                "nether_portal",
+                "end_portal",
+                "end_gateway",
+                "water",
+                "kelp",
+                "kelp_plant",
+                "seagrass",
+                "tall_seagrass",
             ]
             .iter()
             .map(|name| format!("minecraft:{name}"))
             .collect(),
+            avoid_leaves: true,
         }
     }
 }
@@ -241,7 +275,7 @@ impl Config {
     }
 }
 
-fn load_config(data_dir: &PathBuf) -> Config {
+fn load_config(data_dir: &Path) -> Config {
     let path = data_dir.join("config.json");
     let config = match fs::read_to_string(&path) {
         Ok(contents) => match serde_json::from_str::<Config>(&contents) {
@@ -419,9 +453,8 @@ fn uuid_key(player: &Player) -> (Uuid, String) {
 fn bar(config: &Config, fraction: f64) -> String {
     let filled = ((fraction.clamp(0.0, 1.0)) * BAR_LENGTH as f64).round() as usize;
     format!(
-        "{a}{}{}§8{}",
+        "{a}{}§8{}",
         "|".repeat(filled),
-        "",
         "|".repeat(BAR_LENGTH - filled),
         a = config.color(&config.color_accent)
     )
@@ -622,7 +655,12 @@ fn register_commands(context: &Context, shared: &Arc<Shared>) {
     );
     context.register_command(home, &node);
 
-    let (homes, node) = simple(&["homes"], "Open your homes", "command.homes", Action::Homes);
+    let (homes, node) = simple(
+        &["homes"],
+        "Open your homes",
+        "command.homes",
+        Action::Homes,
+    );
     context.register_command(homes, &node);
 
     let (sethome, node) = simple(
@@ -695,7 +733,12 @@ fn register_commands(context: &Context, shared: &Arc<Shared>) {
     }
 
     let reload = CommandNode::literal("reload").execute(Handler::new(shared, Action::Reload));
-    register_permission(context, "command.admin", "Reload the RTP/homes config", true);
+    register_permission(
+        context,
+        "command.admin",
+        "Reload the RTP/homes config",
+        true,
+    );
     let admin = Command::new(&["rtphomes".to_string()], "RTP/homes admin").then(reload);
     context.register_command(admin, "command.admin");
 }
@@ -950,7 +993,11 @@ fn start_home(shared: &Shared, config: &Config, player: &Player, name: &str) {
         if !may_teleport(&state, config, player, &id, CooldownKind::Home) {
             return;
         }
-        state.homes.get(&id).and_then(|homes| homes.get(name)).cloned()
+        state
+            .homes
+            .get(&id)
+            .and_then(|homes| homes.get(name))
+            .cloned()
     };
     let Some(home) = home else {
         player.send_system_message(
@@ -1069,7 +1116,11 @@ fn open_homes_menu(shared: &Shared, config: &Config, player: &Player) {
         );
         return;
     }
-    let rows = config.homes.max_homes.div_ceil(9).max(homes.len().div_ceil(9));
+    let rows = config
+        .homes
+        .max_homes
+        .div_ceil(9)
+        .max(homes.len().div_ceil(9));
     let title = config.plain(&format!(
         "{{p}}&lJouw homes &8({}/{})",
         homes.len(),
@@ -1080,8 +1131,7 @@ fn open_homes_menu(shared: &Shared, config: &Config, player: &Player) {
     gui.set_allow_put_items(false);
     for (slot, (name, home)) in homes.iter().enumerate() {
         let item = ItemStack::new(&format!("minecraft:{}_bed", BEDS[slot % BEDS.len()]), 1);
-        let label = config.plain(&format!("{{a}}&l{name}"));
-        label.italic(false);
+        let label = config.plain(&format!("{{a}}&l{name}")).italic(false);
         item.set_custom_name(Some(label));
         let world = home
             .world
@@ -1101,11 +1151,7 @@ fn open_homes_menu(shared: &Shared, config: &Config, player: &Player) {
             "{a}Shift-rechtsklik &7om te verwijderen".to_string(),
         ]
         .iter()
-        .map(|line| {
-            let line = config.plain(line);
-            line.italic(false);
-            line
-        })
+        .map(|line| config.plain(line).italic(false))
         .collect::<Vec<_>>();
         item.set_lore(lore);
         gui.set_item(slot as u32, item);
@@ -1228,34 +1274,35 @@ fn send_request(
 
     let name = player.get_name();
     let what = if here {
-        format!("{{a}}{name}&7 wil dat jij naar {{p}}hem/haar&7 teleporteert.")
+        format!("{{a}}{name}&7 vraagt of jij naar {{a}}{name}&7 toe wilt teleporteren.")
     } else {
         format!("{{a}}{name}&7 wil naar {{p}}jou&7 teleporteren.")
     };
-    let message = config.message(&what);
-    message.add_child(config.plain("\n"));
-    let accept = config.plain("&a&l[ACCEPT]");
-    accept.click_run_command(&format!("/tpaccept {name}"));
-    accept.hover_show_text(config.plain("&aKlik om te accepteren"));
-    message.add_child(accept);
-    message.add_child(config.plain(" "));
-    let deny = config.plain("&c&l[DENY]");
-    deny.click_run_command(&format!("/tpdeny {name}"));
-    deny.hover_show_text(config.plain("&cKlik om te weigeren"));
-    message.add_child(deny);
-    message.add_child(config.plain(&format!(
-        " &8(verloopt over {:.0}s)",
-        config.tpa.expire_seconds
-    )));
+    let accept = config
+        .plain("&a&l[ACCEPT]")
+        .click_run_command(&format!("/tpaccept {name}"))
+        .hover_show_text(config.plain("&aKlik om te accepteren"));
+    let deny = config
+        .plain("&c&l[DENY]")
+        .click_run_command(&format!("/tpdeny {name}"))
+        .hover_show_text(config.plain("&cKlik om te weigeren"));
+    let message = config
+        .message(&what)
+        .add_child(config.plain("\n"))
+        .add_child(accept)
+        .add_child(config.plain(" "))
+        .add_child(deny)
+        .add_child(config.plain(&format!(
+            " &8(verloopt over {:.0}s)",
+            config.tpa.expire_seconds
+        )));
     target.send_system_message(message, false);
-    target.play_sound(
-        Sound::BlockNoteBlockPling,
-        SoundCategory::Players,
-        1.0,
-        1.5,
-    );
+    target.play_sound(Sound::BlockNoteBlockPling, SoundCategory::Players, 1.0, 1.5);
     player.send_system_message(
-        config.message(&format!("Verzoek gestuurd naar {{a}}{}&7.", target.get_name())),
+        config.message(&format!(
+            "Verzoek gestuurd naar {{a}}{}&7.",
+            target.get_name()
+        )),
         false,
     );
 }
@@ -1298,11 +1345,17 @@ fn answer_request(
     };
     if !accept {
         player.send_system_message(
-            config.message(&format!("Verzoek van {{a}}{}&7 geweigerd.", request.from_name)),
+            config.message(&format!(
+                "Verzoek van {{a}}{}&7 geweigerd.",
+                request.from_name
+            )),
             false,
         );
         sender.send_system_message(
-            config.message(&format!("&c{} heeft je verzoek geweigerd.", player.get_name())),
+            config.message(&format!(
+                "&c{} heeft je verzoek geweigerd.",
+                player.get_name()
+            )),
             false,
         );
         return;
@@ -1334,11 +1387,17 @@ fn answer_request(
     }
     let (_, destination_id) = uuid_key(destination);
     player.send_system_message(
-        config.message(&format!("Verzoek van {{a}}{}&7 geaccepteerd.", request.from_name)),
+        config.message(&format!(
+            "Verzoek van {{a}}{}&7 geaccepteerd.",
+            request.from_name
+        )),
         false,
     );
     sender.send_system_message(
-        config.message(&format!("{{a}}{}&7 heeft je verzoek geaccepteerd.", player.get_name())),
+        config.message(&format!(
+            "{{a}}{}&7 heeft je verzoek geaccepteerd.",
+            player.get_name()
+        )),
         false,
     );
     start_countdown(
@@ -1469,7 +1528,7 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
         let mut state = self.0.state();
         state.tick += 1;
         let tick = state.tick;
-        let show = tick % config.actionbar_interval_ticks == 0;
+        let show = tick.is_multiple_of(config.actionbar_interval_ticks);
 
         tick_combat(&mut state, &config, &server, show);
         tick_requests(&mut state, &config, &server);
@@ -1501,9 +1560,7 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                         release_search(&player, &countdown.destination);
                     }
                     player.send_system_message(
-                        config.message(
-                            "&cGeen veilige plek gevonden. Probeer het nog eens.",
-                        ),
+                        config.message("&cGeen veilige plek gevonden. Probeer het nog eens."),
                         false,
                     );
                 }
@@ -1530,19 +1587,33 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                     player.get_world().play_sound(
                         Sound::EntityEndermanTeleport,
                         SoundCategory::Players,
-                        &from,
+                        from,
                         1.0,
                         1.0,
                     );
                     let (yaw, pitch) = rotation.unzip();
-                    player.teleport(&position, yaw, pitch, &world);
                     world.play_sound(
                         Sound::EntityEndermanTeleport,
                         SoundCategory::Players,
-                        &position,
+                        position,
                         1.0,
                         1.0,
                     );
+                    if let Destination::Rtp(search) = &countdown.destination
+                        && let Some((_, (cx, cz), true)) = search.found
+                    {
+                        // Kept loaded for the countdown; unforce after the player is there.
+                        let (cx, cz) = (cx, cz);
+                        schedule_delayed_task(40, {
+                            let dimension = world.get_dimension();
+                            move |server| {
+                                if let Some(world) = find_world(&server, &dimension) {
+                                    world.set_chunk_force_loaded(cx, cz, false);
+                                }
+                            }
+                        });
+                    }
+                    player.teleport(position, yaw, pitch, world);
                     player.show_actionbar(config.plain("{a}&l✦ Geteleporteerd!"));
                     let message = match &countdown.destination {
                         Destination::Rtp(_) => format!(
@@ -1559,12 +1630,6 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                         }
                     };
                     player.send_system_message(config.message(&message), false);
-                    // The chunk was only kept for the countdown; the player now holds it.
-                    if let Destination::Rtp(search) = &countdown.destination
-                        && let Some((_, (cx, cz), true)) = search.found
-                    {
-                        world.set_chunk_force_loaded(cx, cz, false);
-                    }
                     state = self.0.state();
                 }
             }
@@ -1586,8 +1651,11 @@ fn tick_combat(state: &mut State, config: &Config, server: &Server, show: bool) 
             continue;
         }
         // A countdown can't run in combat; its bar would only flicker against this one.
-        if show && !state.countdowns.contains_key(id) {
-            if let Some(player) = server.get_player_by_uuid(uuid) {
+        if show
+            && !state.countdowns.contains_key(id)
+            && let Some(player) = server.get_player_by_uuid(uuid)
+        {
+            {
                 let left = end - tick;
                 player.show_actionbar(config.plain(&format!(
                     "&c⚔ &lIn combat &8» {} &f{:.1}s",
@@ -1604,15 +1672,17 @@ fn tick_combat(state: &mut State, config: &Config, server: &Server, show: bool) 
 
 fn tick_requests(state: &mut State, config: &Config, server: &Server) {
     let tick = state.tick;
-    for (receiver, requests) in &mut state.requests {
+    for requests in state.requests.values_mut() {
         requests.retain(|request| {
             if request.expires > tick {
                 return true;
             }
             if let Some(sender) = server.get_player_by_uuid(request.from) {
-                sender.send_system_message(config.message("&7Je teleportverzoek is verlopen."), false);
+                sender.send_system_message(
+                    config.message("&7Je teleportverzoek is verlopen."),
+                    false,
+                );
             }
-            let _ = receiver;
             false
         });
     }
@@ -1645,21 +1715,19 @@ fn tick_countdown(
     }
     let (end_tick, total_ticks) = (countdown.end_tick, countdown.total_ticks);
 
-    if config.countdown_particles && tick % 2 == 0 {
+    if config.countdown_particles && tick.is_multiple_of(2) {
         player.get_world().spawn_particle(
             Particle::Portal,
-            &(position.0, position.1 + 1.0, position.2),
-            &(0.4, 0.8, 0.4),
+            (position.0, position.1 + 1.0, position.2),
+            (0.4, 0.8, 0.4),
             0.6,
             12,
         );
     }
 
     let is_rtp = matches!(countdown.destination, Destination::Rtp(_));
-    if is_rtp {
-        if let Some(outcome) = advance_search(state, config, server, player, id) {
-            return outcome;
-        }
+    if is_rtp && let Some(outcome) = advance_search(state, config, server, id) {
+        return outcome;
     }
     let Some(countdown) = state.countdowns.get(id) else {
         return Outcome::Waiting;
@@ -1679,15 +1747,14 @@ fn tick_countdown(
 
     match &countdown.destination {
         Destination::Rtp(search) => match search.found {
-            Some((position, _, _)) => rtp_world(server, config)
-                .map_or(Outcome::Failed, |world| {
-                    Outcome::Teleport(position, None, world)
-                }),
+            Some((position, _, _)) => rtp_world(server, config).map_or(Outcome::Failed, |world| {
+                Outcome::Teleport(position, None, world)
+            }),
             None => {
                 if show {
-                    player.show_actionbar(config.plain(
-                        "{p}✦ {a}&lVeilige plek zoeken... &8| &7niet bewegen",
-                    ));
+                    player.show_actionbar(
+                        config.plain("{p}✦ {a}&lVeilige plek zoeken... &8| &7niet bewegen"),
+                    );
                 }
                 Outcome::Waiting
             }
@@ -1709,11 +1776,9 @@ fn tick_countdown(
                 .into_iter()
                 .find(|other| other.get_id().to_string() == *destination_id);
             match destination {
-                Some(destination) => Outcome::Teleport(
-                    destination.get_position(),
-                    None,
-                    destination.get_world(),
-                ),
+                Some(destination) => {
+                    Outcome::Teleport(destination.get_position(), None, destination.get_world())
+                }
                 None => Outcome::Cancelled("de andere speler is offline"),
             }
         }
@@ -1745,7 +1810,6 @@ fn advance_search(
     state: &mut State,
     config: &Config,
     server: &Server,
-    player: &Player,
     id: &str,
 ) -> Option<Outcome> {
     let Some(world) = rtp_world(server, config) else {
@@ -1812,7 +1876,6 @@ fn advance_search(
         {
             search.found = Some(found);
         }
-        let _ = player;
         return None;
     }
 
@@ -1882,15 +1945,27 @@ fn find_safe_spot(
         let top = chunk.get_top_block_y(local_x, local_z);
         // The top can mean the block or the air above it; scan a little to be sure.
         for y in ((top - 3).max(min_y)..=top + 1).rev() {
-            let ground = safety(state, config, world.get_block_state_id(&BlockPos { x, y, z }));
+            let ground = safety(
+                state,
+                config,
+                world.get_block_state_id(BlockPos { x, y, z }),
+            );
             if ground.0 {
                 continue;
             }
             if !ground.1 {
                 break;
             }
-            let feet = safety(state, config, world.get_block_state_id(&BlockPos { x, y: y + 1, z }));
-            let head = safety(state, config, world.get_block_state_id(&BlockPos { x, y: y + 2, z }));
+            let feet = safety(
+                state,
+                config,
+                world.get_block_state_id(BlockPos { x, y: y + 1, z }),
+            );
+            let head = safety(
+                state,
+                config,
+                world.get_block_state_id(BlockPos { x, y: y + 2, z }),
+            );
             if feet.0 && head.0 {
                 return Some((f64::from(x) + 0.5, f64::from(y + 1), f64::from(z) + 0.5));
             }
@@ -1905,18 +1980,17 @@ fn safety(state: &mut State, config: &Config, id: u16) -> (bool, bool) {
     if let Some(&safety) = state.block_safety.get(&id) {
         return safety;
     }
-    let safety = pumpkin_plugin_api::world::get_block_state_by_id(id).map_or(
-        (false, false),
-        |block| {
-            let unsafe_block = config.rtp.unsafe_blocks.contains(&block.block_name);
+    let safety =
+        pumpkin_plugin_api::world::get_block_state_by_id(id).map_or((false, false), |block| {
+            let unsafe_block = config.rtp.unsafe_blocks.contains(&block.block_name)
+                || (config.rtp.avoid_leaves && block.block_name.ends_with("_leaves"));
             let passable = block.collision_shapes.is_empty() && !block.is_liquid && !unsafe_block;
             let ground = !block.collision_shapes.is_empty()
                 && !block.is_liquid
                 && !unsafe_block
                 && (block.up_side_solid || block.up_center_solid);
             (passable, ground)
-        },
-    );
+        });
     state.block_safety.insert(id, safety);
     safety
 }

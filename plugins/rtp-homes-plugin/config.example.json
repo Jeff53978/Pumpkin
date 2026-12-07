@@ -1,0 +1,58 @@
+{
+  "prefix": "&5&l✦ &dServer &8» &7",
+  "color_primary": "&5",
+  "color_accent": "&d",
+  "actionbar_interval_ticks": 2,
+  "cancel_move_distance": 0.4,
+  "countdown_particles": true,
+  "rtp": {
+    "world": "minecraft:overworld",
+    "radius": 5000,
+    "min_radius": 0,
+    "center_x": null,
+    "center_z": null,
+    "warmup_seconds": 5.0,
+    "cooldown_seconds": 0.0,
+    "max_attempts": 48,
+    "parallel_chunks": 4,
+    "chunk_timeout_ticks": 200,
+    "unsafe_blocks": [
+      "minecraft:lava",
+      "minecraft:magma_block",
+      "minecraft:cactus",
+      "minecraft:fire",
+      "minecraft:soul_fire",
+      "minecraft:campfire",
+      "minecraft:soul_campfire",
+      "minecraft:sweet_berry_bush",
+      "minecraft:powder_snow",
+      "minecraft:cobweb",
+      "minecraft:wither_rose",
+      "minecraft:pointed_dripstone",
+      "minecraft:bubble_column",
+      "minecraft:nether_portal",
+      "minecraft:end_portal",
+      "minecraft:end_gateway",
+      "minecraft:water",
+      "minecraft:kelp",
+      "minecraft:kelp_plant",
+      "minecraft:seagrass",
+      "minecraft:tall_seagrass"
+    ],
+    "avoid_leaves": true
+  },
+  "homes": {
+    "max_homes": 9,
+    "warmup_seconds": 5.0,
+    "cooldown_seconds": 0.0
+  },
+  "tpa": {
+    "warmup_seconds": 5.0,
+    "cooldown_seconds": 0.0,
+    "expire_seconds": 60.0
+  },
+  "combat": {
+    "seconds": 8.0,
+    "tag_on_mob_damage": true
+  }
+}
