@@ -1,4 +1,4 @@
-use super::flowing_trait::FlowingFluid;
+use super::flowing_trait::{FlowingFluid, amount};
 use crate::{
     block::{
         FluidMetadata,
@@ -12,7 +12,7 @@ use pumpkin_data::fluid::FlowingFluidProperties;
 use pumpkin_data::{
     Block, BlockDirection, BlockState, BlockStateId,
     damage::DamageType,
-    fluid::{Falling, Fluid, Level},
+    fluid::{Falling, Fluid},
     tag::{self, Taggable},
     world::WorldEvent,
 };
@@ -256,31 +256,58 @@ impl FlowingFluid for FlowingLava {
         world.level_info.load().game_rules.lava_source_conversion
     }
 
+    /// `LavaFluid.getSpreadDelay`: rising lava waits four times as long three times in four.
+    fn get_spread_delay(
+        &self,
+        world: &Arc<World>,
+        pos: &BlockPos,
+        old: FlowingFluidProperties,
+        new: Option<FlowingFluidProperties>,
+    ) -> u8 {
+        let delay = self.get_flow_speed(world);
+        let Some(new) = new else {
+            return delay;
+        };
+        // Both heights are 1 under more lava, so only the own heights can differ.
+        let rises = old.falling == Falling::False
+            && new.falling == Falling::False
+            && !world.get_fluid(&pos.up()).matches_type(&Fluid::LAVA)
+            && amount(new) > amount(old);
+        if rises && rand::random_range(0..4) != 0 {
+            delay * 4
+        } else {
+            delay
+        }
+    }
+
+    /// `LavaFluid.beforeDestroyingBlock`: no drops, only the fizz.
+    fn before_destroying_block(&self, world: &Arc<World>, pos: &BlockPos) {
+        world.sync_world_event(WorldEvent::LavaFizz, *pos, 0);
+    }
+
+    /// `LavaFluid.spreadTo`: lava falling into water turns a water block into stone.
     fn spread_to(
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
         pos: &BlockPos,
-        new_props: FlowingFluidProperties,
+        direction: BlockDirection,
+        target: Option<FlowingFluidProperties>,
     ) {
-        let current_state_id = world.get_block_state_id(pos);
-        let block = Block::from_state_id(current_state_id);
-
-        if new_props.level == Level::L8 && new_props.falling == Falling::True {
-            // Stone creation when lava meets water
-            if block == &Block::WATER {
-                world.set_block_state(pos, Block::STONE.default_state.id, BlockFlags::NOTIFY_ALL);
+        if direction == BlockDirection::Down {
+            let state_id = world.get_block_state_id(pos);
+            if Fluid::of_block_state(state_id).matches_type(&Fluid::WATER) {
+                if Block::from_state_id(state_id) == &Block::WATER {
+                    world.set_block_state(
+                        pos,
+                        Block::STONE.default_state.id,
+                        BlockFlags::NOTIFY_ALL,
+                    );
+                }
                 world.sync_world_event(WorldEvent::LavaFizz, *pos, 0);
                 return;
             }
         }
-
-        // Don't flow into waterlogged blocks
-        if block.is_waterlogged(current_state_id) {
-            return;
-        }
-
-        // Delegate quiescence, replacement and scheduling to the shared helper
-        self.apply_spread(world, fluid, pos, new_props);
+        self.place_fluid(world, fluid, pos, target);
     }
 }
