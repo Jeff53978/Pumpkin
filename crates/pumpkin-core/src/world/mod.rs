@@ -16,6 +16,7 @@ use pumpkin_world::generation::generator::WorldGenerator;
 use pumpkin_world::generation::proto_chunk::GenerationCache;
 use pumpkin_world::poi::{PoiStorage, SectionPos};
 use rayon::prelude::*;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, RwLock, Weak};
 use std::{collections::HashMap, sync::atomic::Ordering};
@@ -337,6 +338,9 @@ pub struct World {
     pub block_registry: Arc<BlockRegistry>,
     pub server: Weak<Server>,
     synced_block_event_queue: std::sync::Mutex<Vec<BlockEvent>>,
+    /// Vanilla `ServerLevel.handlingTick`: true from the start of the level tick through its
+    /// block events, but not while players' packets, entities or block entities run.
+    handling_tick: AtomicBool,
     /// A map of unsent block changes, keyed by block position.
     unsent_block_changes: std::sync::Mutex<HashMap<BlockPos, BlockStateId>>,
     /// Persisted vanilla POI storage for portals, test controllers, and other block POIs.
@@ -541,6 +545,7 @@ impl World {
             sea_level: generation_settings.sea_level,
             min_y: i32::from(generation_settings.shape.min_y),
             synced_block_event_queue: std::sync::Mutex::new(Vec::new()),
+            handling_tick: AtomicBool::new(false),
             unsent_block_changes: std::sync::Mutex::new(HashMap::new()),
             portal_poi: std::sync::Mutex::new(portal_poi),
             poi_chunk_receiver: std::sync::Mutex::new(poi_chunk_receiver),
@@ -1175,6 +1180,11 @@ impl World {
             level_time.send_time(self);
         }
         true
+    }
+
+    /// Vanilla `ServerLevel.isHandlingTick`.
+    pub fn is_handling_tick(&self) -> bool {
+        self.handling_tick.load(Ordering::Relaxed)
     }
 
     pub fn add_synced_block_event(&self, pos: BlockPos, r#type: u8, data: u8) {
@@ -1853,7 +1863,6 @@ impl World {
         let start = std::time::Instant::now();
 
         self.flush_block_updates();
-        self.flush_synced_block_events();
         // Scan newly loaded chunks for POIs before the packets, so `/locate poi` finds them.
         self.process_poi_chunks();
         // Vanilla `processPacketsAndTick` handles every player's queued packets before the level
@@ -1864,6 +1873,7 @@ impl World {
         });
         let packet_elapsed = t_packets.elapsed();
         self.update_active_chunks();
+        self.handling_tick.store(true, Ordering::Relaxed);
         self.tick_environment();
         let mut raids = {
             let mut guard = self
@@ -1888,6 +1898,12 @@ impl World {
         let t_chunks = std::time::Instant::now();
         self.tick_chunks();
         let chunk_elapsed = t_chunks.elapsed();
+        // Vanilla `ServerChunkCache.tick` ends with `lightEngine.tryScheduleUpdate`.
+        pumpkin_world::lighting::DynamicLightEngine::schedule_updates(&self.level);
+        // Vanilla `runBlockEvents` comes after the chunk ticks, so a piston powered by a
+        // player's packet moves in that same tick.
+        self.flush_synced_block_events();
+        self.handling_tick.store(false, Ordering::Relaxed);
 
         let players = self.players.load();
         let player_count = players.len();
@@ -2499,9 +2515,7 @@ impl World {
         }
     }
 
-    #[expect(clippy::too_many_lines)]
     pub fn tick_chunks(self: &Arc<Self>) {
-        const BATCH_SIZE: usize = 32;
         const INHABITED_TIME_BATCH_SIZE: usize = 1024;
         let random_tick_speed = self.level_info.load().game_rules.random_tick_speed;
 
@@ -2512,81 +2526,46 @@ impl World {
             .clone();
         let tick_data = self.level.get_tick_data(&active_chunks, random_tick_speed);
 
-        // 1. Parallel Block Ticks via Rayon
-        let world = self.clone();
-        tick_data
-            .block_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let block = world.get_block(&pos);
-                    if let Some(pumpkin_block) = world.block_registry.get_pumpkin_block(block.id) {
-                        pumpkin_block.on_scheduled_tick(OnScheduledTickArgs {
-                            world: &world,
-                            block,
-                            position: &pos,
-                        });
-                    }
-                }
-            });
+        // Vanilla `ServerLevel.tick` runs block ticks and then fluid ticks one by one, in
+        // scheduled order, and skips a tick whose block or fluid was replaced since.
+        for scheduled_tick in &tick_data.block_ticks {
+            let pos = scheduled_tick.position;
+            let block = self.get_block(&pos);
+            if block != scheduled_tick.value {
+                continue;
+            }
+            if let Some(pumpkin_block) = self.block_registry.get_pumpkin_block(block.id) {
+                pumpkin_block.on_scheduled_tick(OnScheduledTickArgs {
+                    world: self,
+                    block,
+                    position: &pos,
+                });
+            }
+        }
 
-        // 2. Parallel Fluid Ticks via Rayon
-        let world = self.clone();
-        tick_data
-            .fluid_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let fluid = world.get_fluid(&pos);
-                    if let Some(pumpkin_fluid) = world.block_registry.get_pumpkin_fluid(fluid.id) {
-                        pumpkin_fluid.on_scheduled_tick(&world, fluid, &pos);
-                    }
-                }
-            });
+        for scheduled_tick in &tick_data.fluid_ticks {
+            let pos = scheduled_tick.position;
+            let fluid = self.get_fluid(&pos);
+            if fluid != scheduled_tick.value {
+                continue;
+            }
+            if let Some(pumpkin_fluid) = self.block_registry.get_pumpkin_fluid(fluid.id) {
+                pumpkin_fluid.on_scheduled_tick(self, fluid, &pos);
+            }
+        }
 
-        // 3. Parallel Random Ticks via Rayon
-        let world = self.clone();
-        tick_data
-            .random_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let (block, fluid) =
-                        match (scheduled_tick.tick_block, scheduled_tick.tick_fluid) {
-                            (true, true) => {
-                                let (b, f) = world.get_block_and_fluid(&pos);
-                                (Some(b), Some(f))
-                            }
-                            (true, false) => (Some(world.get_block(&pos)), None),
-                            (false, true) => (None, Some(world.get_fluid(&pos))),
-                            (false, false) => (None, None),
-                        };
-
-                    if let Some(block) = block
-                        && let Some(pumpkin_block) =
-                            world.block_registry.get_pumpkin_block(block.id)
-                    {
-                        pumpkin_block.random_tick(RandomTickArgs {
-                            world: &world,
-                            block,
-                            position: &pos,
-                        });
-                    }
-
-                    if let Some(fluid) = fluid
-                        && let Some(pumpkin_fluid) =
-                            world.block_registry.get_pumpkin_fluid(fluid.id)
-                    {
-                        pumpkin_fluid.random_tick(fluid, &world, &pos);
-                    }
-                }
-            });
+        // 3. Chunk ticks, one chunk after another like vanilla `tickChunk`: weather first,
+        // then the random ticks. Positions are sampled up front; the block is read again when
+        // its tick runs, because an earlier tick may have changed it.
+        let mut random_ticks = tick_data.random_ticks.iter().peekable();
+        for &chunk_pos in active_chunks.iter() {
+            self.tick_chunk_weather(chunk_pos, random_tick_speed);
+            while let Some(sample) =
+                random_ticks.next_if(|sample| sample.position.chunk_position() == chunk_pos)
+            {
+                self.random_tick_at(&sample.position);
+            }
+        }
 
         // 4. Calculate Spawn List (Sequential setup)
         let spawn_state = self.spawn_state.load();
@@ -2600,11 +2579,6 @@ impl World {
         };
         let spawn_enemies = !peaceful && spawn_monsters && spawn_mobs;
         let spawn_list = spawn_list_for_tick(self, &spawn_state, spawn_mobs, spawn_enemies);
-
-        // 5. Chunk Weather (thunder, ice, snow, cauldron precipitation)
-        for &chunk_pos in active_chunks.iter() {
-            self.tick_chunk_weather(chunk_pos, random_tick_speed);
-        }
 
         // 6. Sequential Chunk Spawners (vanilla `tickSpawningChunks`)
         if !spawn_list.is_empty() {
@@ -3095,6 +3069,28 @@ impl World {
             spawn_list,
             self.is_thundering(),
         );
+    }
+
+    /// The random tick part of vanilla `ServerLevel.tickChunk` for one sampled position.
+    fn random_tick_at(self: &Arc<Self>, pos: &BlockPos) {
+        let state_id = self.get_block_state_id(pos);
+        let block = Block::from_state_id(state_id);
+        if pumpkin_data::block_properties::has_random_ticks(state_id)
+            && let Some(pumpkin_block) = self.block_registry.get_pumpkin_block(block.id)
+        {
+            pumpkin_block.random_tick(RandomTickArgs {
+                world: self,
+                block,
+                position: pos,
+            });
+        }
+        // Vanilla reads the fluid from the state it had before the block tick.
+        if pumpkin_world::chunk::palette::has_random_ticking_fluid(state_id) {
+            let fluid = Fluid::of_block_state(state_id);
+            if let Some(pumpkin_fluid) = self.block_registry.get_pumpkin_fluid(fluid.id) {
+                pumpkin_fluid.random_tick(fluid, self, pos);
+            }
+        }
     }
 
     fn tick_chunk_weather(self: &Arc<Self>, chunk_pos: Vector2<i32>, random_tick_speed: i64) {
