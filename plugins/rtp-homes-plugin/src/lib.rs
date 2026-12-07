@@ -664,7 +664,7 @@ fn register_commands(context: &Context, shared: &Arc<Shared>) {
     let rtp = command(&["rtp"], "Random teleport", "command.rtp", Action::Rtp);
     context.register_command(rtp, "command.rtp");
 
-    let home = command(&["home"], "Teleport to your home", "command.home", Action::Home)
+    let home = command(&["home", "homes"], "Teleport to your home", "command.home", Action::Home)
         .then(home_name(Action::Home));
     context.register_command(home, "command.home");
 
@@ -705,7 +705,8 @@ fn register_commands(context: &Context, shared: &Arc<Shared>) {
 
 fn string_arg(args: &ConsumedArgs, name: &str) -> Option<String> {
     match args.get_value(name) {
-        Arg::Simple(value) => Some(value),
+        // The host hands an argument that wasn't typed over as an empty string.
+        Arg::Simple(value) if !value.is_empty() => Some(value),
         _ => None,
     }
 }
@@ -2030,8 +2031,14 @@ fn find_safe_spot(
                 config,
                 world.get_block_state_id(BlockPos { x, y: y + 2, z }),
             );
-            if feet.0 && head.0 {
-                return Some((f64::from(x) + 0.5, f64::from(y + 1), f64::from(z) + 0.5));
+            // Players land one block above the ground and drop onto it, so that block is free too.
+            let above = safety(
+                state,
+                config,
+                world.get_block_state_id(BlockPos { x, y: y + 3, z }),
+            );
+            if feet.0 && head.0 && above.0 {
+                return Some((f64::from(x) + 0.5, f64::from(y + 2), f64::from(z) + 0.5));
             }
             break;
         }

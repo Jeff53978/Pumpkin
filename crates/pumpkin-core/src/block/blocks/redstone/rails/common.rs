@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use pumpkin_data::{
-    Block, BlockDirection, BlockStateId,
+    Block, BlockDirection, BlockState, BlockStateId,
     block_properties::{HorizontalFacing, RailShape, RailShapeStraight},
 };
-use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos};
 use pumpkin_world::world::{BlockAccessor, BlockFlags};
 
 use crate::block::entities::piston::PistonBlockEntity;
@@ -45,15 +45,42 @@ fn can_support_rigid_block(world: &World, pos: &BlockPos) -> bool {
             entity
                 .as_any()
                 .downcast_ref::<PistonBlockEntity>()
-                .is_some_and(|piston| piston.is_side_solid(BlockDirection::Up))
+                .and_then(PistonBlockEntity::finished_block_state)
+                .is_some_and(is_up_face_rigid)
         });
     }
-    world.get_block_state(pos).is_side_solid(BlockDirection::Up)
+    is_up_face_rigid(world.get_block_state(pos))
 }
 
 pub(super) fn can_place_rail_at(world: &dyn BlockAccessor, pos: &BlockPos) -> bool {
-    let state = world.get_block_state(&pos.down());
-    state.is_side_solid(BlockDirection::Up)
+    is_up_face_rigid(world.get_block_state(&pos.down()))
+}
+
+/// Vanilla `isFaceSturdy(level, pos, Direction.UP, SupportType.RIGID)`: the top face only has to
+/// cover the outer two-pixel ring, so hoppers, cauldrons and composters hold rails too.
+fn is_up_face_rigid(state: &BlockState) -> bool {
+    if state.is_side_solid(BlockDirection::Up) {
+        return true;
+    }
+    let top_faces: Vec<BoundingBox> = state
+        .get_block_collision_shapes()
+        .filter(|shape| shape.max.y >= 1.0 - 1.0e-7)
+        .collect();
+    if top_faces.is_empty() {
+        return false;
+    }
+    (0..16).all(|x| {
+        (0..16).all(|z| {
+            let in_ring = !(2..14).contains(&x) || !(2..14).contains(&z);
+            if !in_ring {
+                return true;
+            }
+            let (cx, cz) = ((f64::from(x) + 0.5) / 16.0, (f64::from(z) + 0.5) / 16.0);
+            top_faces.iter().any(|shape| {
+                shape.min.x <= cx && cx <= shape.max.x && shape.min.z <= cz && cz <= shape.max.z
+            })
+        })
+    })
 }
 
 pub(super) fn compute_placed_rail_shape(

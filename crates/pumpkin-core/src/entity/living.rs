@@ -2219,6 +2219,9 @@ impl LivingEntity {
             }
             if mob.is_none_or(|mob| mob.can_push_entity(entity.as_ref())) {
                 entity.push(dyn_self);
+                if let Some(pushed) = entity.get_mob() {
+                    pushed.mob_push(dyn_self);
+                }
             }
         }
     }
@@ -4234,7 +4237,11 @@ impl LivingEntity {
         let mut amount = amount;
 
         // Check invulnerability before applying damage
-        if self.entity.is_invulnerable_to(&damage_type, cause) {
+        let invulnerable = caller
+            .get_mob()
+            .and_then(|mob| mob.mob_is_invulnerable_to(&damage_type, source, cause))
+            .unwrap_or_else(|| self.entity.is_invulnerable_to(&damage_type, cause));
+        if invulnerable {
             return false;
         }
 
@@ -4503,6 +4510,20 @@ impl LivingEntity {
                 server.plugin_manager.fire_blocking(&server, death_event);
             }
             self.on_death(damage_type, source, cause);
+        }
+
+        // Vanilla `hurtServer`: every active effect hears about the hit (Infested's silverfish).
+        let active_effects: Vec<_> = self
+            .active_effects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(|effect| (effect.effect_type, effect.amplifier))
+            .collect();
+        for (effect_type, amplifier) in active_effects {
+            if let Some(mob_effect) = crate::entity::effect::get_mob_effect(effect_type) {
+                mob_effect.on_mob_hurt(self, amplifier, &damage_type, amount);
+            }
         }
 
         if let Some(attacker_player) = cause.or(source).and_then(EntityBase::get_player) {

@@ -13,7 +13,9 @@ use pumpkin_protocol::{
 use pumpkin_util::{math::vector3::Vector3, text::TextComponent};
 
 use crate::{
-    entity::{Entity, EntityBase, living::LivingEntity},
+    entity::{
+        Entity, EntityBase, living::LivingEntity, text_component_from_nbt, text_component_to_nbt,
+    },
     server::Server,
 };
 
@@ -811,11 +813,23 @@ impl EntityBase for ItemDisplayEntity {
             8 => "fixed",
             _ => "none",
         };
+        let item = self.get_item();
+        if !item.is_empty()
+            && let Some(item) = item.to_nbt()
+        {
+            nbt.put_compound("item", item);
+        }
         nbt.put_string("item_display", display_mode_str.to_string());
     }
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
         self.display.read_display_nbt(nbt);
+        // Vanilla `ItemDisplay.readAdditionalSaveData`: a missing item is empty.
+        self.set_item(
+            nbt.get_compound("item")
+                .and_then(ItemStack::read_item_stack)
+                .unwrap_or_else(|| ItemStack::new(0, &pumpkin_data::item::Item::AIR)),
+        );
         if let Some(mode_str) = nbt.get_string("item_display") {
             let mode = match mode_str {
                 "thirdperson_lefthand" => 1,
@@ -1049,15 +1063,15 @@ impl TextDisplayEntity {
 impl EntityBase for TextDisplayEntity {
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
         self.display.write_display_nbt(nbt);
-        let text_json_res = pumpkin_util::serde_json::to_string(
-            &*self
-                .text
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        nbt.put(
+            "text",
+            text_component_to_nbt(
+                &self
+                    .text
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
         );
-        if let Ok(text_json) = text_json_res {
-            nbt.put_string("text", text_json);
-        }
         nbt.put_int("line_width", self.line_width.load(Ordering::Relaxed));
         nbt.put_int("background", self.background.load(Ordering::Relaxed));
         nbt.put_byte("text_opacity", self.text_opacity.load(Ordering::Relaxed));
@@ -1078,14 +1092,11 @@ impl EntityBase for TextDisplayEntity {
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
         self.display.read_display_nbt(nbt);
-        if let Some(text_json) = nbt.get_string("text")
-            && let Ok(component) = pumpkin_util::serde_json::from_str(text_json)
-        {
-            *self
-                .text
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = component;
-        }
+        // Vanilla `TextDisplay.readAdditionalSaveData`: a missing text is empty.
+        self.set_text(
+            nbt.get("text")
+                .map_or_else(|| TextComponent::text(""), text_component_from_nbt),
+        );
         if let Some(lw) = nbt.get_int("line_width") {
             self.line_width.store(lw, Ordering::Relaxed);
         }

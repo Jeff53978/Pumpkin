@@ -337,7 +337,7 @@ pub struct World {
     /// Block Behaviour
     pub block_registry: Arc<BlockRegistry>,
     pub server: Weak<Server>,
-    synced_block_event_queue: std::sync::Mutex<Vec<BlockEvent>>,
+    synced_block_event_queue: std::sync::Mutex<std::collections::VecDeque<BlockEvent>>,
     /// Vanilla `ServerLevel.handlingTick`: true from the start of the level tick through its
     /// block events, but not while players' packets, entities or block entities run.
     handling_tick: AtomicBool,
@@ -544,7 +544,7 @@ impl World {
             block_registry,
             sea_level: generation_settings.sea_level,
             min_y: i32::from(generation_settings.shape.min_y),
-            synced_block_event_queue: std::sync::Mutex::new(Vec::new()),
+            synced_block_event_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             handling_tick: AtomicBool::new(false),
             unsent_block_changes: std::sync::Mutex::new(HashMap::new()),
             portal_poi: std::sync::Mutex::new(portal_poi),
@@ -1192,21 +1192,25 @@ impl World {
             .synced_block_event_queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        queue.push(BlockEvent { pos, r#type, data });
+        // Vanilla keeps pending block events in a set: the same event twice in one tick runs once.
+        let event = BlockEvent { pos, r#type, data };
+        if !queue.contains(&event) {
+            queue.push_back(event);
+        }
     }
 
     pub fn flush_synced_block_events(self: &Arc<Self>) {
-        // THIS IS IMPORTANT
-        // it prevents deadlocks and also removes the need to wait for a lock when adding a new synced block
-        let events = {
-            let mut queue = self
+        // Vanilla `runBlockEvents`: events queued while these run still run this tick.
+        // The lock is released before each event runs, so events can queue new ones.
+        loop {
+            let Some(event) = self
                 .synced_block_event_queue
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *queue)
-        };
-
-        for event in events {
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+            else {
+                break;
+            };
             let block = self.get_block(&event.pos);
             if !self.block_registry.on_synced_block_event(
                 block,
@@ -4669,7 +4673,29 @@ impl World {
                 .init_client(client);
         }
 
+        // Vanilla `PlayerList.sendLevelInfo`: the new world's clock and weather, so a player
+        // arriving from another world doesn't keep that world's time or rain.
+        player.send_time(self);
         // TODO: World spawn (compass stuff)
+        let (is_raining, rain_level, thunder_level) = {
+            let weather = self
+                .weather
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                weather.raining,
+                weather.rain_level.clamp(0.0, 1.0),
+                weather.thunder_level.clamp(0.0, 1.0),
+            )
+        };
+        if is_raining {
+            player.try_send_client_packet(&CGameEvent::new(GameEvent::BeginRaining, 0.0));
+            player.try_send_client_packet(&CGameEvent::new(GameEvent::RainLevelChange, rain_level));
+            player.try_send_client_packet(&CGameEvent::new(
+                GameEvent::ThunderLevelChange,
+                thunder_level,
+            ));
+        }
 
         if let ClientPlatform::Java(client) = player.client.as_ref()
             && client.version.load() >= JavaMinecraftVersion::V_1_20_2
@@ -5247,8 +5273,10 @@ impl World {
                     None => entity.init_data_tracker(),
                 }
 
-                // Residual velocity from a saved item drop is stale on the client.
-                entity.get_entity().velocity.store(Vector3::default());
+                // Vanilla keeps the saved Motion (moving minecarts roll on); the spawn
+                // packet carries it so the client starts in step.
+                let base = entity.get_entity();
+                base.last_sent_velocity.store(base.velocity.load());
                 if self.add_entity_silent(entity.clone()) {
                     entities.push(entity);
                 }

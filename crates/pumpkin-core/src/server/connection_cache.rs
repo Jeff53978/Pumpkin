@@ -215,13 +215,24 @@ impl CachedStatus {
                 online: 0,
                 sample: vec![],
             }),
-            description: TextComponent::text(motd.to_string()),
+            description: motd_component(motd),
             favicon,
             // This should stay true even when reports are disabled.
             // It prevents the annoying popup when joining the server.
             enforce_secure_chat: true,
         }
     }
+}
+
+/// A MOTD written as a JSON text component keeps its colours; anything else is plain text.
+fn motd_component(motd: &str) -> TextComponent {
+    if motd.trim_start().starts_with(['{', '[']) {
+        match serde_json::from_str(motd) {
+            Ok(component) => return component,
+            Err(e) => warn!("MOTD is not a valid text component, showing it as plain text: {e}"),
+        }
+    }
+    TextComponent::text(motd.to_string())
 }
 
 impl Default for CachedStatus {

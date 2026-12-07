@@ -6544,6 +6544,11 @@ impl Player {
                 );
             event = server.plugin_manager.fire_blocking(&server, event);
             if event.cancelled {
+                // The client already took the item out; marking that as what it holds makes
+                // the content update send the unchanged stack back.
+                let mut predicted = item_stack;
+                predicted.decrement(drop_amount);
+                self.sync_selected_slot(predicted);
                 return;
             }
         }
@@ -6553,7 +6558,12 @@ impl Player {
         self.inventory().set_held_item(updated_stack.clone());
 
         self.drop_item(dropped_stack);
+        self.sync_selected_slot(updated_stack);
+    }
 
+    /// Records `stack` as what the client holds in the selected hotbar slot, then sends the
+    /// open screen handler's differences.
+    fn sync_selected_slot(&self, stack: ItemStack) {
         let inv: Arc<dyn Inventory> = self.inventory.clone();
         let screen_binding = self
             .current_screen_handler
@@ -6564,7 +6574,7 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let selected_slot = self.inventory.get_selected_slot();
         if let Some(slot_index) = screen_handler.get_slot_index(&inv, selected_slot as usize) {
-            screen_handler.set_received_stack(slot_index, updated_stack);
+            screen_handler.set_received_stack(slot_index, stack);
             screen_handler.send_content_updates();
         }
     }

@@ -142,12 +142,12 @@ impl SlimeEntity {
     /// Vanilla `AbstractCubeMob.dealDamage`: touching isn't enough, the player must be in
     /// melee range and in sight. Sight is checked fresh, not through the sensing cache, which
     /// `NoAI` cubes never clear.
-    pub fn deal_damage(&self, player: &crate::entity::player::Player) {
-        if self.entity.is_in_attack_range(player)
-            && self.get_entity().has_line_of_sight(player.get_entity())
-            && self.entity.try_attack(self, player)
+    pub fn deal_damage(&self, target: &dyn EntityBase) {
+        if self.entity.is_in_attack_range(target)
+            && self.get_entity().has_line_of_sight(target.get_entity())
+            && self.entity.try_attack(self, target)
         {
-            self.on_attack(player);
+            self.on_attack(target);
         }
     }
 
@@ -323,7 +323,14 @@ impl Mob for SlimeEntity {
 
     fn mob_player_collision(&self, player: &Arc<crate::entity::player::Player>) {
         if !self.is_tiny() {
-            self.deal_damage(player);
+            self.deal_damage(player.as_ref());
+        }
+    }
+
+    // Vanilla `Slime.push`: an iron golem bumping into a slime gets hurt by it.
+    fn mob_push(&self, pusher: &dyn EntityBase) {
+        if pusher.get_entity().entity_type == &EntityType::IRON_GOLEM && !self.is_tiny() {
+            self.deal_damage(pusher);
         }
     }
 
@@ -411,13 +418,13 @@ impl Goal for SlimeAttackGoal {
             return;
         };
         self.grow_tired_timer -= 1;
+        // Vanilla `lookAt(target, 10, 10)`, then the move control steers along the new yaw.
         if let Some(target) = slime.entity.get_target() {
-            let pos = target.get_entity().pos.load();
-            let my_pos = slime.entity.living_entity.entity.pos.load();
-            let dx = pos.x - my_pos.x;
-            let dz = pos.z - my_pos.z;
-            let yaw = dx.atan2(dz).to_degrees() as f32;
-            slime.cube_data().target_yaw.store(yaw);
+            slime.entity.look_at(target.get_entity(), 10.0, 10.0);
+            slime
+                .cube_data()
+                .target_yaw
+                .store(slime.get_entity().yaw.load());
         }
         slime
             .cube_data()

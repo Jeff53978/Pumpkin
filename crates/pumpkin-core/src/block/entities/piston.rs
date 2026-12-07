@@ -45,11 +45,11 @@ impl PistonBlockEntity {
         }
     }
 
-    /// Whether the moving block shows a sturdy `side`, like vanilla's `getCollisionShape`, which
-    /// puts the moved block's shape at its final position once the move is done.
+    /// The moved block once the move is done, when vanilla's `getCollisionShape` puts its shape
+    /// at the final position; `None` while it is still moving.
     #[must_use]
-    pub fn is_side_solid(&self, side: BlockDirection) -> bool {
-        self.current_progress.load() >= 1.0 && self.pushed_block_state.is_side_solid(side)
+    pub fn finished_block_state(&self) -> Option<&'static BlockState> {
+        (self.current_progress.load() >= 1.0).then_some(self.pushed_block_state)
     }
 
     /// Vanilla `getCollisionShape` as other entities collide with it: the moved block's shape

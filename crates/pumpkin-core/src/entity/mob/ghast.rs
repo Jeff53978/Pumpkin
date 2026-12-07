@@ -4,6 +4,7 @@ use std::sync::{Arc, Weak};
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::sound::{Sound, SoundCategory};
+use pumpkin_data::tag::Taggable;
 use pumpkin_data::tracked_data;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
@@ -23,6 +24,15 @@ use crate::world::World;
 
 const GHAST_HUNTS: &[Hunt] = &[Hunt::new(1, TargetMatch::Type(&EntityType::PLAYER), true)
     .matching(hunting::within_four_blocks_height)];
+
+/// Vanilla `Ghast.hurtServer`: what a fireball sent back by a player deals.
+const REFLECTED_FIREBALL_DAMAGE: f32 = 1000.0;
+
+/// Vanilla `Ghast.isReflectedFireball`: a large fireball hit back by a player.
+fn is_reflected_fireball(source: Option<&dyn EntityBase>, cause: Option<&dyn EntityBase>) -> bool {
+    source.is_some_and(|source| source.get_entity().entity_type == &EntityType::FIREBALL)
+        && cause.is_some_and(|cause| cause.get_player().is_some())
+}
 
 pub struct GhastEntity {
     pub mob_entity: MobEntity,
@@ -152,12 +162,43 @@ impl Mob for GhastEntity {
         }
     }
 
-    fn modify_incoming_damage(&self, amount: f32, damage_type: DamageType) -> f32 {
-        if damage_type.id == DamageType::FIREBALL.id {
-            1000.0
-        } else {
-            amount
+    fn mob_is_invulnerable_to(
+        &self,
+        damage_type: &DamageType,
+        source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) -> Option<bool> {
+        let entity = &self.mob_entity.living_entity.entity;
+        let bypasses =
+            damage_type.has_tag(&pumpkin_data::tag::DamageType::MINECRAFT_BYPASSES_INVULNERABILITY);
+        Some(
+            (entity.invulnerable.load(Ordering::Relaxed) && !bypasses)
+                || (!is_reflected_fireball(source, cause)
+                    && entity.is_invulnerable_to(damage_type, cause)),
+        )
+    }
+
+    /// Vanilla `Ghast.hurtServer`: a reflected fireball always lands, for 1000.
+    fn mob_hurt_server(
+        &self,
+        _amount: f32,
+        damage_type: DamageType,
+        position: Option<Vector3<f64>>,
+        source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) -> Option<bool> {
+        if !is_reflected_fireball(source, cause) {
+            return None;
         }
+        self.mob_entity.living_entity.damage_with_context(
+            self,
+            REFLECTED_FIREBALL_DAMAGE,
+            damage_type,
+            position,
+            source,
+            cause,
+        );
+        Some(true)
     }
 
     fn xp_reward(&self) -> u32 {

@@ -226,10 +226,13 @@ impl EntityBase for BoatEntity {
         Some(container.clone() as Arc<dyn Inventory>)
     }
 
-    fn tick(&self, _caller: &dyn EntityBase, _server: &Server) {
+    fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
         // Like minecarts: the tracker syncs the velocity, `velocity_dirty` marks pushes.
         self.vehicle.entity.update_last_pos();
         self.vehicle.tick();
+        // Vanilla `AbstractBoat.tick` runs `applyEffectsFromBlocks` twice (cactus, fire, ...).
+        self.vehicle.entity.tick_block_collisions(caller);
+        self.vehicle.entity.tick_block_collisions(caller);
 
         let underwater = self.ticks_underwater.load();
         if self.vehicle.entity.touching_water.load(Ordering::Relaxed) {

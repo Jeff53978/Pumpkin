@@ -29,11 +29,19 @@ use pumpkin_plugin_api::{
     permission,
     player::Player,
     text::TextComponent,
+    wit::pumpkin::plugin::player::PlayerSkin,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+mod layout;
+
 const PLUGIN_NAME: &str = "pumpkin-roles";
+/// TAB's `default-refresh-interval` of 500 ms.
+const LAYOUT_REFRESH_TICKS: u64 = 10;
+/// TAB's skin cache entry for `mineskin:37e93c8e12cd426cb28fce31969e0674`.
+const LAYOUT_DEFAULT_SKIN_VALUE: &str = "ewogICJ0aW1lc3RhbXAiIDogMTY0NDcwNTExNjQ2OCwKICAicHJvZmlsZUlkIiA6ICJmZDQ3Y2I4YjgzNjQ0YmY3YWIyYmUxODZkYjI1ZmMwZCIsCiAgInByb2ZpbGVOYW1lIiA6ICJDVUNGTDEyIiwKICAic2lnbmF0dXJlUmVxdWlyZWQiIDogdHJ1ZSwKICAidGV4dHVyZXMiIDogewogICAgIlNLSU4iIDogewogICAgICAidXJsIiA6ICJodHRwOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2ZmOWJiOWU1NjEyNWM4MjI3Yjk0YmJkYTlmNmUwZjg2MjkzMWMyMjkyNTViYThmMTIwNWQxM2M0NGMxYmI1NjEiCiAgICB9CiAgfQp9";
+const LAYOUT_DEFAULT_SKIN_SIGNATURE: &str = "D24yzbg+aBETxe5e+acQR8xJwBkhf8+CdkNYi1ufu3NgXk6YK67dIij8o3QtMx/y3rR6xupRq7bKHUGGgkw+joCC/mtG6yDdLbD32s//VAhA+VVDbIQq/CJrJ8oYarerElTjOF08zxQCw8n97cfI10gkoZvdTDouRfTfQYIIo6vvG9kTGyAJv7mIriTvxE/nwP3m6WlwRmtKWOqDhiMRNoWwo9btCp5JTZR9HVFaZdsNQvh6gUmjBqHoKtr/xWOVveEhQ5mc8WZh0dAiiC3Astfr0VIx7HW1+xNu+Z7xvRMgbZ+SbKuRwotW2KHCN+BDymTbiQ3GBljjXDjwFao0sBHQ24DjafWQcuEEWNsDnhDHtmG3tKdvGQbZ1bYhh97EjRYKXG+eZKMrFGG4jr9oCg0JD3JMBc88Z0mJWyKzPF9B+klFocmrFBF/UgkQnzkNShfkpC6RjUfCymrnAFAoV6XBcznbKQzyKKAMeNE3LPFZ3iS2Tygbrqo2Sjmq9zGpjva04RxWHJ1oeKzROQkge0z96AOO7ChTFTXqnNnAjdkfW2TjK7pSIwS0vMGsUgm1C/amzMpZdJuI0FXFEzz1jhFi5cdwHXSQY1gVpa4VTLNQvu1xgcnbOVJaV0Ty+AebI2s6CLt6OcpI3QKY+KPlITuwj5HydMiQvfYldhiHPjc=";
 const TEAM_PREFIX: &str = "role_";
 const MAX_ROLE_NAME_LENGTH: usize = 16;
 
@@ -48,6 +56,8 @@ struct Config {
     chat_format: String,
     /// Tab list entry. Placeholders: {tab_prefix} {name_color} {name} {role}.
     tab_name_format: String,
+    /// The old proxy's TAB layout: fake tab entries in a fixed grid.
+    layout: LayoutConfig,
     /// Tab list header and footer; `\n` starts a new line. Placeholders: {player} {role}
     /// {online} {max} {ping} {tps} {mspt}.
     tab_header: String,
@@ -74,6 +84,7 @@ impl Default for Config {
                 "\n&7Online: &d{online}&8/&d{max} &8| &7Ping: &d{ping}ms &8| &7TPS: &d{tps}\n"
                     .into(),
             tab_update_ticks: 20,
+            layout: LayoutConfig::default(),
             chat_color_permission: format!("{PLUGIN_NAME}:chat.color"),
             message_prefix: "&5&l✦ &dRollen &8» &7".into(),
             hub_world: "hub".into(),
@@ -82,6 +93,31 @@ impl Default for Config {
                 ("owner".into(), "\u{E004}".into()),
                 ("admin".into(), "\u{E005}".into()),
             ]),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct LayoutConfig {
+    enabled: bool,
+    /// TAB's `GROUPS` sorting; roles not listed come after these, then names A to Z.
+    sort_roles: Vec<String>,
+    /// The `default-skin` empty slots show (TAB's cached `mineskin:37e93c8e12cd426cb28fce31969e0674`).
+    default_skin_value: String,
+    default_skin_signature: String,
+    empty_slot_ping: i32,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            // The proxy sorted LuckPerms groups owner, admin, default.
+            sort_roles: vec!["owner".into(), "admin".into(), "speler".into()],
+            default_skin_value: LAYOUT_DEFAULT_SKIN_VALUE.into(),
+            default_skin_signature: LAYOUT_DEFAULT_SKIN_SIGNATURE.into(),
+            empty_slot_ping: 0,
         }
     }
 }
@@ -338,6 +374,7 @@ struct State {
     /// Nodes this plugin set on each online player, to undo them on a role change.
     applied: HashMap<String, Vec<String>>,
     tick: u64,
+    layouts: layout::Layouts,
 }
 
 struct Shared {
@@ -434,6 +471,15 @@ fn apply(server: &Server, state: &mut State, player: &Player) {
         }
     }
 
+    player.set_tab_list_name(Some(legacy(&tab_name(state, &id, &name))));
+    player.set_tab_list_order(role.weight);
+    // TAB's layout hides the real entries (`hideAllPlayers`); the fake slots show everyone.
+    player.set_tab_list_listed(!state.config.layout.enabled);
+}
+
+/// The tab list text of a player, as legacy text with `&` codes.
+fn tab_name(state: &State, id: &str, name: &str) -> String {
+    let (role_name, role) = state.data.role_of(id);
     let tab_name = state
         .config
         .tab_name_format
@@ -442,10 +488,52 @@ fn apply(server: &Server, state: &mut State, player: &Player) {
             role.tab_prefix.as_deref().unwrap_or(&role.chat_prefix),
         )
         .replace("{name_color}", &role.name_color)
-        .replace("{name}", &name)
+        .replace("{name}", name)
         .replace("{role}", &role_name);
-    player.set_tab_list_name(Some(legacy(&state.config.expand(&tab_name))));
-    player.set_tab_list_order(role.weight);
+    state.config.expand(&tab_name)
+}
+
+/// TAB's layout refresh: every online player in `GROUPS` then `PLACEHOLDER_A_TO_Z:%player%`
+/// order (case-sensitive), shown to every Java player.
+fn refresh_layout(server: &Server, state: &mut State) {
+    let layout = &state.config.layout;
+    if !layout.enabled {
+        return;
+    }
+    let mut players: Vec<(String, layout::SlotPlayer)> = server
+        .get_all_players()
+        .iter()
+        .map(|player| {
+            let id = player.get_id().to_string();
+            let name = player.get_name();
+            let (role_name, _) = state.data.role_of(&id);
+            // Groups.getChars: the 1-based position in the list, or one past it, as a char.
+            let position = layout
+                .sort_roles
+                .iter()
+                .position(|role| role.eq_ignore_ascii_case(&role_name))
+                .unwrap_or(layout.sort_roles.len())
+                + 1;
+            let group_char = char::from_u32(position as u32 + 47).unwrap_or('~');
+            let slot = layout::SlotPlayer {
+                display: tab_name(state, &id, &name),
+                skin: player.get_skin(),
+                ping: i32::try_from(player.get_ping()).unwrap_or(i32::MAX),
+                id,
+            };
+            (format!("{group_char}{name}"), slot)
+        })
+        .collect();
+    players.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let players: Vec<layout::SlotPlayer> = players.into_iter().map(|(_, slot)| slot).collect();
+    let default_skin = PlayerSkin {
+        value: layout.default_skin_value.clone(),
+        signature: Some(layout.default_skin_signature.clone()),
+    };
+    let empty_slot_ping = layout.empty_slot_ping;
+    state
+        .layouts
+        .refresh(server, &players, &default_skin, empty_slot_ping);
 }
 
 fn apply_all(server: &Server, shared: &Shared) {
@@ -493,6 +581,7 @@ impl Plugin for RolesPlugin {
                 data: Data::default(),
                 applied: HashMap::new(),
                 tick: 0,
+                layouts: layout::Layouts::default(),
             }),
         });
         shared.load();
@@ -563,7 +652,11 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
         event: EventData<PlayerLeaveEvent>,
     ) -> EventData<PlayerLeaveEvent> {
         let id = event.player.get_id().to_string();
-        let nodes = self.0.state().applied.remove(&id).unwrap_or_default();
+        let nodes = {
+            let mut state = self.0.state();
+            state.layouts.forget(&id);
+            state.applied.remove(&id).unwrap_or_default()
+        };
         for node in nodes {
             event.player.unset_permission(&node);
         }
@@ -644,8 +737,9 @@ impl EventHandler<PlayerChatEvent> for ChatHandler {
             .into_iter()
             .filter(|recipient| in_hub(recipient) == sender_in_hub)
         {
+            // A chat line from `name`, like CarbonChat's, so clients can show the sender's head.
             match TextComponent::from_json(&json) {
-                Ok(line) => recipient.send_system_message(line, false),
+                Ok(line) => recipient.send_chat_from(line, &name),
                 Err(error) => warn!(%error, "Could not build a chat line"),
             }
         }
@@ -663,6 +757,9 @@ impl EventHandler<ServerTickEndEvent> for TabHandler {
     ) -> EventData<ServerTickEndEvent> {
         let mut state = self.0.state();
         state.tick += 1;
+        if state.tick.is_multiple_of(LAYOUT_REFRESH_TICKS) {
+            refresh_layout(&server, &mut state);
+        }
         if !state
             .tick
             .is_multiple_of(state.config.tab_update_ticks.max(1))

@@ -686,12 +686,13 @@ impl pumpkin::plugin::server::HostServerWithStore<PluginHostState> for HasSelf<P
         command: String,
         sender: WasmCommandSender,
     ) -> wasmtime::Result<()> {
-        let (server, native_sender, plugin) = {
+        let (server, native_sender, plugin, silent) = {
             let state = host.get();
             let server = state
                 .server
                 .clone()
                 .ok_or_else(|| wasmtime::Error::msg("Server not available"))?;
+            let silent = matches!(sender, WasmCommandSender::Console);
             let native_sender = match sender {
                 WasmCommandSender::Console => CommandSender::Console,
                 WasmCommandSender::Player(player_res) => {
@@ -704,14 +705,17 @@ impl pumpkin::plugin::server::HostServerWithStore<PluginHostState> for HasSelf<P
                 .as_ref()
                 .and_then(std::sync::Weak::upgrade)
                 .ok_or_else(|| wasmtime::Error::msg("Plugin instance not available"))?;
-            (server, native_sender, plugin)
+            (server, native_sender, plugin, silent)
         };
 
         plugin
             .store
             .pump_blocking(&mut host, move || {
                 let dispatcher = server.command_dispatcher.load();
-                dispatcher.handle_command(&native_sender.into_source(&server), &command);
+                let mut source = native_sender.into_source(&server);
+                // A plugin's own console commands are internal: no "[Server: ...]" to ops.
+                source.silent = silent;
+                dispatcher.handle_command(&source, &command);
             })
             .await
     }

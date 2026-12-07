@@ -1445,6 +1445,27 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         Ok(())
     }
 
+    fn send_chat_from(
+        &mut self,
+        player: Resource<Player>,
+        text: Resource<pumpkin::plugin::text::TextComponent>,
+        sender: String,
+    ) -> wasmtime::Result<()> {
+        let component = self.take(text)?;
+        let player = self.get(&player)?;
+        if player.client.java().is_some() {
+            player.send_message(
+                &component,
+                pumpkin_data::world::RAW,
+                &pumpkin_util::text::TextComponent::text(sender),
+                None,
+            );
+        } else {
+            player.send_system_message_raw(&component, false);
+        }
+        Ok(())
+    }
+
     async fn delete_message_by_signature(
         &mut self,
         player: Resource<Player>,
@@ -3632,6 +3653,102 @@ impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
             internal_status as u8 as i8,
         );
         player.try_send_client_packet(&packet);
+        Ok(())
+    }
+
+    fn update_tab_entries(
+        &mut self,
+        player: Resource<pumpkin::plugin::player::JavaPlayer>,
+        entries: Vec<pumpkin::plugin::player::TabEntryUpdate>,
+    ) -> wasmtime::Result<()> {
+        use pumpkin_protocol::codec::var_int::VarInt;
+        use pumpkin_protocol::java::client::play::{
+            CPlayerInfoUpdate, Player as InfoEntry, PlayerAction, PlayerInfoFlags,
+        };
+
+        let player = self.get(&player)?.clone();
+        let Some(client) = player.client.java() else {
+            return Err(wasmtime::Error::msg("Not a java player"));
+        };
+        for entry in entries {
+            // The handles are taken even when nothing is sent, so the plugin's resources are freed.
+            let display_name = match entry.display_name {
+                Some(Some(name)) => Some(Some(self.take(name)?)),
+                Some(None) => Some(None),
+                None => None,
+            };
+            let properties: Vec<Property> = entry
+                .add
+                .as_ref()
+                .and_then(|profile| profile.skin.as_ref())
+                .map(|skin| Property {
+                    name: "textures".into(),
+                    value: skin.value.as_str().into(),
+                    signature: skin.signature.as_deref().map(Into::into),
+                })
+                .into_iter()
+                .collect();
+
+            let mut flags = PlayerInfoFlags::empty();
+            let mut actions = Vec::new();
+            if let Some(profile) = &entry.add {
+                flags |= PlayerInfoFlags::ADD_PLAYER;
+                actions.push(PlayerAction::AddPlayer {
+                    name: &profile.name,
+                    properties: &properties,
+                });
+            }
+            if let Some(game_mode) = entry.game_mode {
+                flags |= PlayerInfoFlags::UPDATE_GAME_MODE;
+                actions.push(PlayerAction::UpdateGameMode(VarInt(
+                    from_wasm_game_mode(game_mode) as i32
+                )));
+            }
+            if let Some(listed) = entry.listed {
+                flags |= PlayerInfoFlags::UPDATE_LISTED;
+                actions.push(PlayerAction::UpdateListed(listed));
+            }
+            if let Some(latency) = entry.latency {
+                flags |= PlayerInfoFlags::UPDATE_LATENCY;
+                actions.push(PlayerAction::UpdateLatency(VarInt(latency)));
+            }
+            if let Some(name) = &display_name {
+                flags |= PlayerInfoFlags::UPDATE_DISPLAY_NAME;
+                actions.push(PlayerAction::UpdateDisplayName(name.as_ref()));
+            }
+            if let Some(order) = entry.list_order {
+                flags |= PlayerInfoFlags::UPDATE_LIST_PRIORITY;
+                actions.push(PlayerAction::UpdateListOrder(VarInt(order)));
+            }
+            if let Some(show_hat) = entry.show_hat {
+                flags |= PlayerInfoFlags::UPDATE_HAT;
+                actions.push(PlayerAction::UpdateHat(show_hat));
+            }
+            if actions.is_empty() {
+                continue;
+            }
+            let info = [InfoEntry {
+                uuid: Uuid::from_wit(&entry.id),
+                actions: &actions,
+            }];
+            client.try_send_packet(&CPlayerInfoUpdate::new(flags.bits(), &info));
+        }
+        Ok(())
+    }
+
+    fn remove_tab_entries(
+        &mut self,
+        player: Resource<pumpkin::plugin::player::JavaPlayer>,
+        ids: Vec<Uuid>,
+    ) -> wasmtime::Result<()> {
+        let player = self.get(&player)?.clone();
+        let Some(client) = player.client.java() else {
+            return Err(wasmtime::Error::msg("Not a java player"));
+        };
+        let ids: Vec<uuid::Uuid> = ids.iter().map(Uuid::from_wit).collect();
+        client.try_send_packet(&pumpkin_protocol::java::client::play::CRemovePlayerInfo::new(
+            &ids,
+        ));
         Ok(())
     }
 

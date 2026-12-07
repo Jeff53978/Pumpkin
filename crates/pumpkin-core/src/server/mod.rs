@@ -511,6 +511,12 @@ impl Server {
                 block_registry.clone(),
                 Arc::downgrade(&server),
             ));
+            // Every dimension follows the saved overworld clock, like vanilla's shared day time.
+            world
+                .level_time
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_time(server.level_info.load().day_time);
             let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
             level.world_portal.store(Arc::new(Some(portal)));
             worlds_vec.push(world);
@@ -637,9 +643,24 @@ impl Server {
     }
 
     pub fn save_world_info(&self) -> Result<(), WorldInfoError> {
-        let level_data = self.level_info.load();
+        let level_data = self.level_info_with_time();
         self.world_info_writer
             .write_world_info(&level_data, &self.basic_config.get_world_path())
+    }
+
+    /// The level info with the overworld's current day time, which is what `world_clocks.dat`
+    /// stores.
+    fn level_info_with_time(&self) -> LevelData {
+        let mut level_data = (**self.level_info.load()).clone();
+        if let Some(overworld) = self
+            .worlds
+            .load()
+            .iter()
+            .find(|world| world.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name)
+        {
+            level_data.day_time = overworld.get_time_of_day();
+        }
+        level_data
     }
 
     pub fn reload_datapacks(&self, server: &Arc<Self>) {
@@ -1076,7 +1097,7 @@ impl Server {
         for world in self.worlds.load().iter() {
             world.shutdown().await;
         }
-        let level_data = self.level_info.load();
+        let level_data = self.level_info_with_time();
         // then lets save the world info
 
         if let Err(err) = self

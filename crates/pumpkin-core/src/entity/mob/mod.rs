@@ -2500,6 +2500,19 @@ pub trait Mob: EntityBase + Send + Sync {
 
     fn do_push(&self, _entity: &Arc<dyn EntityBase>) {}
 
+    /// Vanilla overrides of `push(Entity)`: runs after `pusher` pushed this mob.
+    fn mob_push(&self, _pusher: &dyn EntityBase) {}
+
+    /// Vanilla overrides of `isInvulnerableTo`; `None` keeps the entity's own check.
+    fn mob_is_invulnerable_to(
+        &self,
+        _damage_type: &DamageType,
+        _source: Option<&dyn EntityBase>,
+        _cause: Option<&dyn EntityBase>,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Runs before the normal damage path; `Some` ends the damage with that result.
     fn mob_hurt_server(
         &self,

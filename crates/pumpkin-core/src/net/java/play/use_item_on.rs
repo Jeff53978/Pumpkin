@@ -2,6 +2,7 @@
 use super::*;
 use crate::item::registry::should_try_block_placement;
 use pumpkin_data::block_properties::BlockProperties;
+use pumpkin_util::version::JavaMinecraftVersion;
 
 impl JavaClient {
     #[allow(clippy::too_many_lines)]
@@ -137,6 +138,8 @@ impl JavaClient {
 
                 if matches!(result, BlockActionResult::SuccessServer) {
                     player.swing_hand(hand, true);
+                } else if matches!(result, BlockActionResult::Success) {
+                    self.swing_for_others(player, hand);
                 }
                 return Ok(());
             }
@@ -175,11 +178,21 @@ impl JavaClient {
 
         if matches!(item_result, BlockActionResult::SuccessServer) {
             player.swing_hand(hand, true);
+        } else if should_try_decrement || matches!(item_result, BlockActionResult::Success) {
+            self.swing_for_others(player, hand);
         }
 
         sync_used_hand_item(player, hand, slot_index, &before, item);
 
         Ok(())
+    }
+
+    /// Vanilla `SUCCESS` swings on the client that used the item. Up to 26.2 that client sent
+    /// a swing packet for the others to see; 26.3 clients no longer do, so the server sends it.
+    fn swing_for_others(&self, player: &Player, hand: Hand) {
+        if self.version.load() >= JavaMinecraftVersion::V_26_3 {
+            player.swing_hand(hand, false);
+        }
     }
 
     #[expect(clippy::too_many_arguments)]

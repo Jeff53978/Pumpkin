@@ -6504,17 +6504,7 @@ impl Entity {
         nbt.put_bool("Invulnerable", self.invulnerable.load(Relaxed));
         nbt.put_int("PortalCooldown", self.portal_cooldown.load(Relaxed) as i32);
         if let Some(custom_name) = &**self.custom_name.load() {
-            let mut tag = custom_name
-                .to_nbt_tag_for_version(&pumpkin_util::version::JavaMinecraftVersion::V_26_3);
-            // A literal string starting with '{' would read back as legacy JSON, so keep it a compound.
-            if let NbtTag::String(text) = &tag
-                && text.starts_with('{')
-            {
-                let mut literal = NbtCompound::new();
-                literal.put_string("text", text.to_string());
-                tag = NbtTag::Compound(literal);
-            }
-            nbt.put("CustomName", tag);
+            nbt.put("CustomName", text_component_to_nbt(custom_name));
         }
         if self.custom_name_visible.load(Relaxed) {
             nbt.put_bool("CustomNameVisible", true);
@@ -6637,18 +6627,8 @@ impl Entity {
         self.portal_cooldown
             .store(nbt.get_int("PortalCooldown").unwrap_or(0) as u32, Relaxed);
         if let Some(name) = nbt.get("CustomName") {
-            // Vanilla stores a text component tag; a string is literal text. Older
-            // Pumpkin saves hold a JSON string (same data version, so it can't be told
-            // apart by version); the writer never emits a literal starting with '{'.
-            let component = match name {
-                NbtTag::String(json) if json.starts_with('{') => {
-                    pumpkin_util::serde_json::from_str(json)
-                        .unwrap_or_else(|_| TextComponent::from_nbt(name))
-                }
-                _ => TextComponent::from_nbt(name),
-            };
             // set_custom_name also updates the synced tracked data
-            self.set_custom_name(component);
+            self.set_custom_name(text_component_from_nbt(name));
         } else {
             self.clear_custom_name();
         }
@@ -7149,5 +7129,31 @@ mod velocity_sync_tests {
 
         world.level.shutdown().await;
         Ok(())
+    }
+}
+
+/// Writes a component the way vanilla's `ComponentSerialization.CODEC` saves it.
+pub(crate) fn text_component_to_nbt(component: &TextComponent) -> NbtTag {
+    let tag = component.to_nbt_tag_for_version(&JavaMinecraftVersion::V_26_3);
+    // A literal string starting with '{' would read back as legacy JSON, so keep it a compound.
+    if let NbtTag::String(text) = &tag
+        && text.starts_with('{')
+    {
+        let mut literal = NbtCompound::new();
+        literal.put_string("text", text.to_string());
+        return NbtTag::Compound(literal);
+    }
+    tag
+}
+
+/// Reads a component saved by vanilla (a component tag, or a string for literal text) or by
+/// older Pumpkin versions (a JSON string). Both share a data version, so they can't be told apart
+/// by version; [`text_component_to_nbt`] never writes a literal starting with '{'.
+pub(crate) fn text_component_from_nbt(tag: &NbtTag) -> TextComponent {
+    match tag {
+        NbtTag::String(json) if json.starts_with('{') => {
+            pumpkin_util::serde_json::from_str(json).unwrap_or_else(|_| TextComponent::from_nbt(tag))
+        }
+        _ => TextComponent::from_nbt(tag),
     }
 }

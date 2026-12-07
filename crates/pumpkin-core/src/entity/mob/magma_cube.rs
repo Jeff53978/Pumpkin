@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use pumpkin_data::{attributes::Attributes, sound::Sound};
+use pumpkin_data::{attributes::Attributes, entity::EntityType, sound::Sound};
 
 use crate::entity::{
     Entity, EntityBase,
@@ -102,6 +102,13 @@ impl Mob for MagmaCubeEntity {
     }
 
     fn mob_player_collision(&self, player: &Arc<crate::entity::player::Player>) {
-        self.slime.deal_damage(player);
+        self.slime.deal_damage(player.as_ref());
+    }
+
+    // Vanilla `Slime.push` with `MagmaCube.isDealsDamage`: even the smallest size hurts.
+    fn mob_push(&self, pusher: &dyn EntityBase) {
+        if pusher.get_entity().entity_type == &EntityType::IRON_GOLEM {
+            self.slime.deal_damage(pusher);
+        }
     }
 }

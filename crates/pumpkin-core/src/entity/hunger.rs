@@ -48,7 +48,19 @@ impl HungerManager {
             if saturation > 0.0 {
                 saturation = (saturation - 1.0).max(0.0);
             } else if difficulty != Difficulty::Peaceful {
-                level = level.saturating_sub(1);
+                let lowered = level.saturating_sub(1);
+                // Plugins may cancel or change the loss, as on Paper.
+                let mut food_event =
+                    crate::plugin::api::events::entity::food_level_change::FoodLevelChangeEvent::new(
+                        player.living_entity.entity.entity_id,
+                        lowered,
+                    );
+                if let Some(server) = player.world().server.upgrade() {
+                    food_event = server.plugin_manager.fire_blocking(&server, food_event);
+                }
+                if !food_event.cancelled {
+                    level = food_event.food_level;
+                }
             }
             needs_sync = true;
         }
