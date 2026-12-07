@@ -259,3 +259,37 @@ pub(super) async fn test_minecart_carries_chest_boat_to_hopper(
     })?;
     Ok(())
 }
+
+/// A piston pushing a block with a rail upwards carries the minecart on that rail along.
+pub(super) async fn test_piston_lifts_minecart_on_rail(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(5, 7, 5).await?;
+    test.build_floor(5, 5, &Block::STONE).await?;
+    test.execute_command(
+        &BlockPos::new(2, 1, 2),
+        "setblock ~ ~ ~ minecraft:piston[facing=up]",
+    )
+    .await?;
+    test.set_block_default(&BlockPos::new(2, 2, 2), &Block::STONE)
+        .await?;
+    test.set_block_default(&BlockPos::new(2, 3, 2), &Block::RAIL)
+        .await?;
+    test.spawn_entity("minecraft:minecart", Vector3::new(2.5, 3.0, 2.5))
+        .await?;
+    test.start_sequence()
+        .then_idle(10)
+        .then_execute(|test| async move {
+            test.set_block_default(&BlockPos::new(1, 1, 2), &Block::REDSTONE_BLOCK)
+                .await
+        })
+        .then_idle(20)
+        .then_execute(|test| async move {
+            test.assert_block_present(&BlockPos::new(2, 4, 2), &Block::RAIL)
+                .await?;
+            test.assert_entity_present_at("minecraft:minecart", &BlockPos::new(2, 4, 2))
+                .await
+        })
+        .then_succeed();
+    Ok(())
+}

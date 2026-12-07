@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:creeper_approaches_unreachable_snow_golem",
+  "max_ticks": 400,
+  "setup_ticks": 0
+}

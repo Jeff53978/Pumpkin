@@ -35,7 +35,6 @@ impl VillagerEntity {
         timestamp: i64,
         villagers_needed_to_agree: i32,
     ) {
-        tracing::warn!("DBG spawn_golem_if_needed slept={:?} detected={} t={timestamp}", state.get(types::LAST_SLEPT), state.has_memory_value(types::GOLEM_DETECTED_RECENTLY.id()));
         if !self.wants_to_spawn_golem(state, timestamp) {
             return;
         }
@@ -68,7 +67,6 @@ impl VillagerEntity {
                 agreeing += 1;
             }
         }
-        tracing::warn!("DBG agreeing={agreeing} nearby={}", nearby_villagers.len());
         if agreeing < villagers_needed_to_agree as usize {
             return;
         }

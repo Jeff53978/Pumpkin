@@ -1,4 +1,4 @@
-use crate::block::entities::{BlockEntity, block_entity_from_nbt};
+use crate::block::entities::{BlockEntity, block_entity_from_nbt, piston::PistonBlockEntity};
 use crossbeam::channel::Receiver;
 use dashmap::DashMap;
 use pumpkin_data::chunk::Biome;
@@ -2880,6 +2880,18 @@ impl World {
                     if shape.intersects(&bounding_box) {
                         collided = true;
                         collisions.push(shape);
+                    }
+                }
+            } else if block == &Block::MOVING_PISTON {
+                // Vanilla takes the moving block's shape from its block entity.
+                if let Some(entity) = self.get_block_entity(&pos)
+                    && let Some(piston) = entity.as_any().downcast_ref::<PistonBlockEntity>()
+                {
+                    for shape in piston.collision_shapes() {
+                        if shape.intersects(&bounding_box) {
+                            collided = true;
+                            collisions.push(shape);
+                        }
                     }
                 }
             } else {

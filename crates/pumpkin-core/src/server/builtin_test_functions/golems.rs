@@ -1,9 +1,10 @@
-use pumpkin_data::{Block, block_properties::OakLeavesLikeProperties};
-use pumpkin_gametest::{GameTestContext, GameTestError, GameTestResult};
+use pumpkin_data::{
+    Block,
+    block_properties::{BedPart, BedProperties, HorizontalFacing, OakLeavesLikeProperties},
+};
+use pumpkin_gametest::{GameTestContext, GameTestResult};
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 
-use crate::entity::ai::brain::memory::types;
-use crate::entity::passive::villager::VillagerEntity;
 use crate::server::server_test_manager::server_world;
 
 pub(super) async fn test_snow_golem_snow_trail_support(
@@ -132,16 +133,15 @@ pub(super) async fn test_wither_pattern_spawns(test: GameTestContext) -> GameTes
     Ok(())
 }
 
-/// Three villagers that slept recently and see a zombie agree on an iron golem, like an iron farm.
-pub(super) async fn test_villagers_scared_by_zombie_spawn_iron_golem(
+/// Villagers with beds sleep at night, and only then the zombie makes them summon a golem.
+pub(super) async fn test_iron_farm_villagers_sleep_then_spawn_golem(
     test: GameTestContext,
 ) -> GameTestResult<()> {
     test.set_dimensions(15, 10, 15).await?;
     test.build_floor(15, 15, &Block::STONE).await?;
-    // A pen two blocks high keeps the villagers in place while they can still see over it.
-    for x in 4..=8 {
-        for z in 6..=8 {
-            if z == 7 && (5..=7).contains(&x) {
+    for x in 3..=9 {
+        for z in 5..=9 {
+            if (4..=8).contains(&x) && (6..=8).contains(&z) {
                 continue;
             }
             for y in 1..=2 {
@@ -150,27 +150,127 @@ pub(super) async fn test_villagers_scared_by_zombie_spawn_iron_golem(
             }
         }
     }
+    for x in [4, 6, 8] {
+        for (z, part) in [(7, BedPart::Head), (8, BedPart::Foot)] {
+            let mut bed = BedProperties::default(&Block::WHITE_BED);
+            bed.facing = HorizontalFacing::North;
+            bed.part = part;
+            test.set_block(&BlockPos::new(x, 1, z), bed.to_state_id(&Block::WHITE_BED))
+                .await?;
+        }
+    }
     test.set_block_default(&BlockPos::new(6, 6, 11), &Block::STONE)
         .await?;
-    let world = server_world(&test)?;
-    let now = world.get_world_age();
-    for x in [5.5, 6.5, 7.5] {
-        let handle = test
-            .spawn_entity("minecraft:villager", Vector3::new(x, 1.0, 7.5))
+    test.execute_command(&BlockPos::new(0, 1, 0), "time set 13000")
+        .await?;
+    for x in [4.5, 6.5, 8.5] {
+        test.spawn_entity("minecraft:villager", Vector3::new(x, 1.0, 6.5))
             .await?;
-        let entity = world
-            .get_entity_by_id(handle.entity_id())
-            .ok_or_else(|| GameTestError::World("Villager is missing".to_string()))?;
-        let villager = entity
-            .cast_any()
-            .downcast_ref::<VillagerEntity>()
-            .ok_or_else(|| GameTestError::World("Spawned entity is not a villager".to_string()))?;
-        villager.mob_entity.with_brain(villager, |brain| {
-            brain.set(types::LAST_SLEPT, now);
-        });
     }
     test.spawn_entity("minecraft:zombie", Vector3::new(6.5, 7.0, 11.5))
         .await?
         .set_no_ai(true)?;
-    test.succeed_when(|test| async move { test.assert_entity_present("minecraft:iron_golem").await })
+    test.start_sequence()
+        .then_wait_until(
+            |test| async move { test.assert_entity_present("minecraft:iron_golem").await },
+        )
+        .then_execute(|test| async move {
+            test.execute_command(
+                &BlockPos::new(0, 1, 0),
+                "kill @e[type=minecraft:iron_golem]",
+            )
+            .await
+            .map(|_| ())
+        })
+        .then_wait_until(|test| async move {
+            test.assert_entity_not_present("minecraft:iron_golem").await
+        })
+        .then_wait_until(
+            |test| async move { test.assert_entity_present("minecraft:iron_golem").await },
+        )
+        .then_succeed();
+    Ok(())
+}
+
+/// A snowball does no damage, but it still makes the creeper target the snow golem that threw it.
+pub(super) async fn test_creeper_targets_snow_golem_that_hit_it(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(11, 5, 11).await?;
+    test.build_floor(11, 11, &Block::STONE).await?;
+    // Walls keep mobs and players of neighbouring tests out of sight, the roof keeps rain off.
+    for x in 0..11 {
+        for z in 0..11 {
+            let wall = x == 0 || z == 0 || x == 10 || z == 10;
+            for y in 1..=4 {
+                if wall || y == 4 {
+                    test.set_block_default(&BlockPos::new(x, y, z), &Block::GLASS)
+                        .await?;
+                }
+            }
+        }
+    }
+    let golem = test
+        .spawn_entity("minecraft:snow_golem", Vector3::new(2.5, 1.0, 5.5))
+        .await?
+        .entity_id();
+    let creeper = test
+        .spawn_entity("minecraft:creeper", Vector3::new(8.5, 1.0, 5.5))
+        .await?
+        .entity_id();
+    protect_snow_golems_from_melting(&test).await?;
+    test.succeed_when(move |test| async move {
+        let world = server_world(&test)?;
+        let target = world.get_entity_by_id(creeper).and_then(|entity| {
+            entity
+                .get_mob()
+                .and_then(|mob| mob.get_mob_entity().get_target())
+        });
+        test.assert_true(
+            target.is_some_and(|target| target.get_entity().entity_id == golem),
+            "Creeper does not target the snow golem",
+        )
+    })
+}
+
+/// A creeper still walks towards a snow golem it cannot reach, along a partial path.
+pub(super) async fn test_creeper_approaches_unreachable_snow_golem(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(11, 8, 11).await?;
+    test.build_floor(11, 11, &Block::STONE).await?;
+    for y in 1..=4 {
+        test.set_block_default(&BlockPos::new(2, y, 5), &Block::STONE)
+            .await?;
+    }
+    // A roof keeps rain off the snow golem.
+    for x in 0..11 {
+        for z in 0..11 {
+            test.set_block_default(&BlockPos::new(x, 7, z), &Block::GLASS)
+                .await?;
+        }
+    }
+    test.spawn_entity("minecraft:snow_golem", Vector3::new(2.5, 5.0, 5.5))
+        .await?;
+    test.spawn_entity("minecraft:creeper", Vector3::new(9.5, 1.0, 5.5))
+        .await?;
+    protect_snow_golems_from_melting(&test).await?;
+    test.succeed_when(|test| async move {
+        test.assert_entity_present_in_box(
+            "minecraft:creeper",
+            BlockPos::new(1, 1, 4),
+            BlockPos::new(4, 2, 7),
+        )
+        .await
+    })
+}
+
+/// Test structures can land in a hot biome, where snow golems melt.
+async fn protect_snow_golems_from_melting(test: &GameTestContext) -> GameTestResult<()> {
+    test.execute_command(
+        &BlockPos::new(0, 1, 0),
+        "effect give @e[type=minecraft:snow_golem,distance=..16] minecraft:fire_resistance infinite 0 true",
+    )
+    .await
+    .map(|_| ())
 }

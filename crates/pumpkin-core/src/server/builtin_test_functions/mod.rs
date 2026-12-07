@@ -140,6 +140,7 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:furnace_returns_empty_bucket_from_lava_bucket_fuel", furnace_smelting::test_furnace_returns_empty_bucket_from_lava_bucket_fuel);
         register_test_function("pumpkin:brewing_returns_glass_bottle_from_dragon_breath", brewing_stand::test_brewing_returns_glass_bottle_from_dragon_breath);
         register_test_function("pumpkin:powered_rail_propagation", rails::test_powered_rail_propagation);
+        register_test_function("pumpkin:piston_lifts_minecart_on_rail", rails::test_piston_lifts_minecart_on_rail);
         register_test_function("pumpkin:activator_rail_propagation", rails::test_activator_rail_propagation);
         register_test_function("pumpkin:detector_rail_minecart", rails::test_detector_rail_minecart);
         register_test_function("pumpkin:tnt_minecart_explodes_after_fall", rails::test_tnt_minecart_explodes_after_fall);
@@ -150,7 +151,9 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:snow_golem_snow_trail_support", golems::test_snow_golem_snow_trail_support);
         register_test_function("pumpkin:snow_golem_shearing_leash_and_snow_formation", snow_golem_interaction::test_snow_golem_shearing_leash_and_snow_formation);
         register_test_function("pumpkin:iron_golem_pattern_spawns", golems::test_iron_golem_pattern_spawns);
-        register_test_function("pumpkin:villagers_scared_by_zombie_spawn_iron_golem", golems::test_villagers_scared_by_zombie_spawn_iron_golem);
+        register_test_function("pumpkin:iron_farm_villagers_sleep_then_spawn_golem", golems::test_iron_farm_villagers_sleep_then_spawn_golem);
+        register_test_function("pumpkin:creeper_targets_snow_golem_that_hit_it", golems::test_creeper_targets_snow_golem_that_hit_it);
+        register_test_function("pumpkin:creeper_approaches_unreachable_snow_golem", golems::test_creeper_approaches_unreachable_snow_golem);
         register_test_function("pumpkin:wither_pattern_spawns", golems::test_wither_pattern_spawns);
         register_test_function("pumpkin:item_entities_merge", entities_and_ai::test_item_entities_merge);
         register_test_function("pumpkin:zombie_pathfinds_to_villager", entities_and_ai::test_zombie_pathfinds_to_villager);

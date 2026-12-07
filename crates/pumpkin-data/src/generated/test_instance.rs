@@ -159,8 +159,14 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:crafter_dispenses_crafting_remainders" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/crafter_dispenses_crafting_remainders.json"
         )),
+        "pumpkin:creeper_approaches_unreachable_snow_golem" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/creeper_approaches_unreachable_snow_golem.json"
+        )),
         "pumpkin:creeper_should_run_from_cat" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/creeper_should_run_from_cat.json"
+        )),
+        "pumpkin:creeper_targets_snow_golem_that_hit_it" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/creeper_targets_snow_golem_that_hit_it.json"
         )),
         "pumpkin:daylight_detector_normal_and_inverted_signal" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/daylight_detector_normal_and_inverted_signal.json"
@@ -315,6 +321,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:iron_bars_and_glass_pane_connections" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/iron_bars_and_glass_pane_connections.json"
         )),
+        "pumpkin:iron_farm_villagers_sleep_then_spawn_golem" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/iron_farm_villagers_sleep_then_spawn_golem.json"
+        )),
         "pumpkin:iron_golem_pattern_clears_all_four_blocks" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/iron_golem_pattern_clears_all_four_blocks.json"
         )),
@@ -410,6 +419,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         )),
         "pumpkin:piston_destroys_torch_and_moss_carpet" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/piston_destroys_torch_and_moss_carpet.json"
+        )),
+        "pumpkin:piston_lifts_minecart_on_rail" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/piston_lifts_minecart_on_rail.json"
         )),
         "pumpkin:piston_pushes_downward_and_retracts" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/piston_pushes_downward_and_retracts.json"
@@ -666,9 +678,6 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:villager_stays_when_player_is_far" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/villager_stays_when_player_is_far.json"
         )),
-        "pumpkin:villagers_scared_by_zombie_spawn_iron_golem" => Some(include_str!(
-            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/villagers_scared_by_zombie_spawn_iron_golem.json"
-        )),
         "pumpkin:wall_connects_to_fence_gate" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/wall_connects_to_fence_gate.json"
         )),
@@ -775,7 +784,9 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:crafter_crafts_iron_ingot_from_nuggets",
         "pumpkin:crafter_crafts_sticks_from_two_planks",
         "pumpkin:crafter_dispenses_crafting_remainders",
+        "pumpkin:creeper_approaches_unreachable_snow_golem",
         "pumpkin:creeper_should_run_from_cat",
+        "pumpkin:creeper_targets_snow_golem_that_hit_it",
         "pumpkin:daylight_detector_normal_and_inverted_signal",
         "pumpkin:detector_rail_activates_on_chest_minecart",
         "pumpkin:detector_rail_minecart",
@@ -827,6 +838,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:impulse_command_block_setblock_on_power",
         "pumpkin:inline_environment",
         "pumpkin:iron_bars_and_glass_pane_connections",
+        "pumpkin:iron_farm_villagers_sleep_then_spawn_golem",
         "pumpkin:iron_golem_pattern_clears_all_four_blocks",
         "pumpkin:iron_golem_pattern_spawns",
         "pumpkin:item_entities_merge",
@@ -859,6 +871,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:piston_blocked_by_bedrock",
         "pumpkin:piston_blocked_by_obsidian",
         "pumpkin:piston_destroys_torch_and_moss_carpet",
+        "pumpkin:piston_lifts_minecart_on_rail",
         "pumpkin:piston_pushes_downward_and_retracts",
         "pumpkin:piston_pushes_multi_block_row",
         "pumpkin:piston_pushes_north_and_south",
@@ -944,7 +957,6 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:trapdoor_wooden_variants_redstone",
         "pumpkin:tripwire_entity_collision",
         "pumpkin:villager_stays_when_player_is_far",
-        "pumpkin:villagers_scared_by_zombie_spawn_iron_golem",
         "pumpkin:wall_connects_to_fence_gate",
         "pumpkin:wall_connects_to_iron_bars_and_glass_pane",
         "pumpkin:wall_corner_raises_center_post",

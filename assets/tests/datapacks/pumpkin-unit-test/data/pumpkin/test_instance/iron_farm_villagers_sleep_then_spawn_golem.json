@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:iron_farm_villagers_sleep_then_spawn_golem",
+  "max_ticks": 6000,
+  "setup_ticks": 0
+}

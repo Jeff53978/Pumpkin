@@ -7,6 +7,7 @@ use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
 use pumpkin_world::block::BlockStateCodec;
 
+use crate::block::blocks::piston::piston::PistonProps;
 use crate::world::{BlockFlags, World};
 
 use super::BlockEntity;
@@ -42,6 +43,50 @@ impl PistonBlockEntity {
         } else {
             1.0 - progress
         }
+    }
+
+    /// Whether the moving block shows a sturdy `side`, like vanilla's `getCollisionShape`, which
+    /// puts the moved block's shape at its final position once the move is done.
+    #[must_use]
+    pub fn is_side_solid(&self, side: BlockDirection) -> bool {
+        self.current_progress.load() >= 1.0 && self.pushed_block_state.is_side_solid(side)
+    }
+
+    /// Vanilla `getCollisionShape` as other entities collide with it: the moved block's shape
+    /// at its current place along the move. A retracting piston keeps its extended base shape.
+    #[must_use]
+    pub fn collision_shapes(&self) -> Vec<BoundingBox> {
+        let pos = self.position;
+        let mut shapes = Vec::new();
+        let moved_block = Block::from_state_id(self.pushed_block_state.id);
+        let retracting_source = !self.extending && self.source;
+        if retracting_source
+            && (moved_block == &Block::PISTON || moved_block == &Block::STICKY_PISTON)
+        {
+            let mut props = PistonProps::from_state_id(self.pushed_block_state.id);
+            props.extended = true;
+            shapes.extend(
+                BlockState::from_id(props.to_state_id(moved_block))
+                    .get_block_collision_shapes_at(&pos)
+                    .map(|shape| shape.at_pos(pos)),
+            );
+        }
+        let offset = Self::dir_vec(
+            self.facing,
+            f64::from(self.amount_extended(self.current_progress.load())),
+        );
+        if retracting_source {
+            shapes.push(
+                Self::head_shape_aabb(BoundingBox::from_block(&pos), self.facing).shift(offset),
+            );
+        } else {
+            shapes.extend(
+                self.pushed_block_state
+                    .get_block_collision_shapes_at(&pos)
+                    .map(|shape| shape.at_pos(pos).shift(offset)),
+            );
+        }
+        shapes
     }
 
     fn dir_vec(dir: BlockDirection, scale: f64) -> Vector3<f64> {

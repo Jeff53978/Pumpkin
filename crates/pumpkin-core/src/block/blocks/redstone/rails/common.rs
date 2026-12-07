@@ -7,12 +7,13 @@ use pumpkin_data::{
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::world::{BlockAccessor, BlockFlags};
 
+use crate::block::entities::piston::PistonBlockEntity;
 use crate::world::World;
 
 use super::{HorizontalFacingRailExt, Rail, RailElevation, RailProperties, StraightRailShapeExt};
 
 pub(super) fn rail_placement_is_valid(world: &World, block: &Block, pos: &BlockPos) -> bool {
-    if !can_place_rail_at(world, pos) {
+    if !can_support_rigid_block(world, &pos.down()) {
         return false;
     }
 
@@ -27,12 +28,27 @@ pub(super) fn rail_placement_is_valid(world: &World, block: &Block, pos: &BlockP
     };
 
     if let Some(direction) = rail_leaning_direction
-        && !can_place_rail_at(world, &pos.offset(direction.to_offset()).up())
+        && !can_support_rigid_block(world, &pos.offset(direction.to_offset()))
     {
         return false;
     }
 
     true
+}
+
+/// Vanilla `canSupportRigidBlock`. A block still being moved by a piston counts with the shape
+/// of the block it carries, because vanilla gives `moving_piston` that shape through its block
+/// entity: rails pushed up together with their support stay in place.
+fn can_support_rigid_block(world: &World, pos: &BlockPos) -> bool {
+    if world.get_block(pos) == &Block::MOVING_PISTON {
+        return world.get_block_entity(pos).is_some_and(|entity| {
+            entity
+                .as_any()
+                .downcast_ref::<PistonBlockEntity>()
+                .is_some_and(|piston| piston.is_side_solid(BlockDirection::Up))
+        });
+    }
+    world.get_block_state(pos).is_side_solid(BlockDirection::Up)
 }
 
 pub(super) fn can_place_rail_at(world: &dyn BlockAccessor, pos: &BlockPos) -> bool {

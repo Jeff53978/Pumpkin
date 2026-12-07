@@ -2,7 +2,7 @@
   "type": "minecraft:function",
   "environment": "minecraft:default",
   "structure": "minecraft:empty",
-  "function": "pumpkin:villagers_scared_by_zombie_spawn_iron_golem",
+  "function": "pumpkin:creeper_targets_snow_golem_that_hit_it",
   "max_ticks": 400,
   "setup_ticks": 0
 }
