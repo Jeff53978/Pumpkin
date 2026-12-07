@@ -994,6 +994,9 @@ interface player {
         /// Opens a GUI for the player.
         open-gui: func (gui-ref: gui);
 
+        /// Closes the player's open container screen, if any.
+        close-inventory: func ();
+
         /// Bans the player with the specified options.
         ban: func (options: ban-player-options);
         /// Bans the player's IP address with the specified options.
