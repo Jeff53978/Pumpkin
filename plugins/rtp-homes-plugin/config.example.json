@@ -15,7 +15,7 @@
     "cooldown_seconds": 0.0,
     "max_attempts": 48,
     "parallel_chunks": 4,
-    "chunk_timeout_ticks": 200,
+    "chunk_timeout_ticks": 1200,
     "unsafe_blocks": [
       "minecraft:lava",
       "minecraft:magma_block",
