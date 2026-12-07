@@ -19,6 +19,8 @@ pub struct PistonBlockEntity {
     pub last_progress: AtomicCell<f32>,
     pub extending: bool,
     pub source: bool,
+    /// Vanilla `lastTicked`: the game time of the last tick.
+    pub last_ticked: AtomicCell<i64>,
 }
 
 impl PistonBlockEntity {
@@ -216,7 +218,7 @@ impl PistonBlockEntity {
                     world.update_from_neighbor_shapes(self.pushed_block_state.id, &pos)
                 };
                 world.set_block_state(&pos, state, BlockFlags::NOTIFY_ALL);
-                world.update_neighbors(&pos, None);
+                world.update_neighbor(&pos, Block::from_state_id(state));
             }
         }
     }
@@ -237,27 +239,37 @@ impl BlockEntity for PistonBlockEntity {
     }
 
     fn tick(&self, world: &Arc<World>) {
+        self.last_ticked.store(world.get_world_age());
         let current_progress = self.current_progress.load();
         self.last_progress.store(current_progress);
         if current_progress >= 1.0 {
             let pos = self.position;
             world.remove_block_entity(&pos);
             if world.get_block(&pos) == &Block::MOVING_PISTON {
-                if self.pushed_block_state.is_air() {
+                let moved = self.pushed_block_state;
+                let mut new_state = world.update_from_neighbor_shapes(moved.id, &pos);
+                if new_state.to_state().is_air() {
+                    // Vanilla places the moved block and then `updateOrDestroy` breaks it,
+                    // dropping it, because it can't stay where it ended up.
                     world.set_block_state(
                         &pos,
-                        self.pushed_block_state.id,
-                        BlockFlags::FORCE_STATE | BlockFlags::MOVED,
+                        moved.id,
+                        BlockFlags::FORCE_STATE
+                            | BlockFlags::MOVED
+                            | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
                     );
+                    world.break_block(&pos, None, BlockFlags::NOTIFY_ALL);
                 } else {
-                    let updated_state =
-                        world.update_from_neighbor_shapes(self.pushed_block_state.id, &pos);
+                    // Moved blocks lose their water, like vanilla.
+                    if let Some(dry) = new_state.to_state().set_waterlogged(false) {
+                        new_state = dry.id;
+                    }
                     world.set_block_state(
                         &pos,
-                        updated_state,
+                        new_state,
                         BlockFlags::NOTIFY_ALL | BlockFlags::MOVED,
                     );
-                    world.update_neighbors(&pos, None);
+                    world.update_neighbor(&pos, Block::from_state_id(new_state));
                 }
             }
             return;
@@ -287,6 +299,7 @@ impl BlockEntity for PistonBlockEntity {
             last_progress: last_progress.into(),
             extending,
             source,
+            last_ticked: AtomicCell::new(0),
         }
     }
 
