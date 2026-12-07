@@ -1585,6 +1585,35 @@ impl World {
         self.broadcast_packet_all(&packet);
     }
 
+    /// Spawns one `minecraft:trail` particle that moves from `position` to `target`.
+    pub fn spawn_trail_particle(
+        &self,
+        position: Vector3<f64>,
+        target: Vector3<f64>,
+        color: i32,
+        duration: i32,
+    ) {
+        let mut data = Vec::with_capacity(29);
+        data.extend_from_slice(&target.x.to_be_bytes());
+        data.extend_from_slice(&target.y.to_be_bytes());
+        data.extend_from_slice(&target.z.to_be_bytes());
+        data.extend_from_slice(&color.to_be_bytes());
+        if VarInt(duration).encode(&mut data).is_err() {
+            return;
+        }
+        let packet = CParticle::new(
+            false,
+            false,
+            position,
+            Vector3::new(0.0, 0.0, 0.0),
+            0.0,
+            1,
+            (pumpkin_data::particle::Particle::Trail.to_id() as i32).into(),
+            &data,
+        );
+        self.broadcast_packet_all(&packet);
+    }
+
     /// Spawns `minecraft:item` particles textured like `stack`.
     pub fn spawn_item_particle(
         &self,

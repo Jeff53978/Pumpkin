@@ -102,8 +102,12 @@ target/
 plugins/*
 !plugins/voxy-vss-plugin/
 !plugins/rtp-homes-plugin/
+!plugins/appleskin-plugin/
+!plugins/roles-plugin/
 plugins/voxy-vss-plugin/target/
 plugins/rtp-homes-plugin/target/
+plugins/appleskin-plugin/target/
+plugins/roles-plugin/target/
 world/*
 logs/
 crash-reports/

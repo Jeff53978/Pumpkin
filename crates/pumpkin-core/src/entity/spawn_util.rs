@@ -53,7 +53,8 @@ impl SpawnStrategy {
     }
 }
 
-fn is_face_full_up(state: &BlockState) -> bool {
+/// `Block.isFaceFull(collisionShape, Direction.UP)`.
+pub(crate) fn is_face_full_up(state: &BlockState) -> bool {
     state.is_full_cube()
         || state.get_block_collision_shapes().any(|shape| {
             shape.max.y >= 1.0

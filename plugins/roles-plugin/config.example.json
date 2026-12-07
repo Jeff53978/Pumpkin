@@ -1,0 +1,13 @@
+{
+  "chat_format": "{prefix}{name_color}{name}&8 » {chat_color}{message}",
+  "tab_name_format": "{tab_prefix}{name_color}{name}",
+  "tab_header": "\n&5&l✦ &d&lSERVER &5&l✦\n&7Welkom, &d{player}&7!\n",
+  "tab_footer": "\n&7Online: &d{online}&8/&d{max} &8| &7Ping: &d{ping}ms &8| &7TPS: &d{tps}\n",
+  "tab_update_ticks": 20,
+  "chat_color_permission": "pumpkin-roles:chat.color",
+  "message_prefix": "&5&l✦ &dRollen &8» &7",
+  "glyphs": {
+    "admin": "",
+    "owner": ""
+  }
+}

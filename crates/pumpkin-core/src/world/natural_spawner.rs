@@ -1250,14 +1250,22 @@ pub fn is_valid_empty_spawn_block(
     state: &'static BlockState,
     entity_type: &'static EntityType,
 ) -> bool {
+    !state.is_liquid() && is_valid_empty_spawn_block_ignoring_fluid(level, state, entity_type)
+}
+
+/// `isValidEmptySpawnBlock` called with `Fluids.EMPTY`, as `IronGolem.checkSpawnObstruction`
+/// does for the block the golem stands in.
+#[must_use]
+pub fn is_valid_empty_spawn_block_ignoring_fluid(
+    level: &dyn SpawnRuleLevel,
+    state: &'static BlockState,
+    entity_type: &'static EntityType,
+) -> bool {
     if state.is_full_cube() {
         return false;
     }
     let block = Block::from_state_id(state.id);
     if level.world().block_registry.is_signal_source(block, state) {
-        return false;
-    }
-    if state.is_liquid() {
         return false;
     }
     if block.has_tag(&MINECRAFT_PREVENT_MOB_SPAWNING_INSIDE) {

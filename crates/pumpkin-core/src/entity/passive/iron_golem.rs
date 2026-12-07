@@ -3,13 +3,13 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
 };
 
+use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::{EntityStatus, EntityType};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
-use pumpkin_data::{BlockDirection, BlockState};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::bedrock::server::ActorEventID;
 use pumpkin_util::math::position::BlockPos;
@@ -21,6 +21,7 @@ use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::crackiness::{Crackiness, CrackinessLevel};
 use crate::entity::mob::spawn::SpawnRuleLevel;
+use crate::entity::spawn_util::is_face_full_up;
 use crate::entity::{
     Entity, EntityBase,
     ai::behavior::neutral::apply_targets,
@@ -39,7 +40,9 @@ use crate::entity::{
     player::Player,
 };
 use crate::plugin::api::events::entity::entity_target::TargetReason;
-use crate::world::natural_spawner::is_valid_empty_spawn_block;
+use crate::world::natural_spawner::{
+    is_valid_empty_spawn_block, is_valid_empty_spawn_block_ignoring_fluid,
+};
 
 use super::water_animal;
 
@@ -308,16 +311,21 @@ impl Mob for IronGolemEntity {
 
     fn check_spawn_obstruction(&self, level: &dyn SpawnRuleLevel) -> bool {
         let pos = self.get_entity().block_pos.load();
-        if !level
-            .get_block_state(&pos.down())
-            .is_side_solid(BlockDirection::Up)
-        {
+        // entityCanStandOn: a full top face of the collision shape below.
+        if !is_face_full_up(level.get_block_state(&pos.down())) {
             return false;
         }
         let entity_type = &EntityType::IRON_GOLEM;
-        [pos, pos.up(), pos.up().up()]
+        // The block the golem stands in is checked without its fluid, so water there is
+        // allowed, as iron farms rely on.
+        [pos.up(), pos.up().up()]
             .iter()
             .all(|pos| is_valid_empty_spawn_block(level, level.get_block_state(pos), entity_type))
+            && is_valid_empty_spawn_block_ignoring_fluid(
+                level,
+                level.get_block_state(&pos),
+                entity_type,
+            )
             && water_animal::check_spawn_obstruction(self, level)
     }
 
