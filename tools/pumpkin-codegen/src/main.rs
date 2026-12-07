@@ -66,6 +66,7 @@ mod instrument;
 mod item;
 mod jukebox_song;
 pub mod loot_table;
+mod light_occlusion;
 mod map_color;
 mod map_decoration;
 mod material_rule;
@@ -227,6 +228,7 @@ pub fn main() {
         ),
         (carver::build, "carver.rs"),
         (loot_table::build, "loot_table.rs"),
+        (light_occlusion::build, "light_occlusion.rs"),
         (map_color::build, "map_color.rs"),
         (map_decoration::build, "map_decoration.rs"),
         (dye_color::build, "dye_color.rs"),
