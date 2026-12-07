@@ -128,8 +128,14 @@ fn reconcile_action(
     }
 }
 
+/// Vanilla schedules the tick for the block that is there, water or bubble column, and
+/// `ServerLevel.tickBlock` drops it if that block changed.
 fn schedule_reconcile(world: &Arc<World>, position: BlockPos, delay: u8) {
-    world.schedule_block_tick(&Block::BUBBLE_COLUMN, position, delay, TickPriority::Normal);
+    let block = match world.get_block(&position) {
+        block if block == &Block::WATER => &Block::WATER,
+        _ => &Block::BUBBLE_COLUMN,
+    };
+    world.schedule_block_tick(block, position, delay, TickPriority::Normal);
 }
 
 fn bubble_column_vertical_velocity(
