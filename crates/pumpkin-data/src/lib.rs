@@ -16,6 +16,10 @@
 pub mod chunk_view_lut;
 
 #[rustfmt::skip]
+#[path = "generated/light_occlusion.rs"]
+pub mod light_occlusion;
+
+#[rustfmt::skip]
 #[path = "generated/loot_table.rs"]
 pub mod loot_table;
 pub use loot_table as chest_loot_table;
