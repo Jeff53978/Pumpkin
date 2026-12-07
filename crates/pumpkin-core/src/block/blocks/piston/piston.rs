@@ -201,10 +201,11 @@ impl PistonBlock {
             PistonType::Normal
         };
 
+        // Vanilla flags 276: clients build the moving piston themselves from the block event.
         world.set_block_state(
             pos,
             props.to_state_id(&Block::MOVING_PISTON),
-            BlockFlags::NOTIFY_ALL | BlockFlags::FORCE_STATE,
+            BlockFlags::FORCE_STATE | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
         );
 
         let mut props = PistonProps::default(block);
@@ -220,6 +221,7 @@ impl PistonBlock {
             last_progress: 0.0.into(),
             extending: false,
             source: true,
+            last_ticked: 0.into(),
         }));
 
         world.update_neighbors(pos, None);
@@ -233,9 +235,8 @@ impl PistonBlock {
                 && piston.facing == dir
                 && piston.extending
             {
-                if piston.last_progress.load() < 0.5 {
-                    dropped = true;
-                }
+                // Vanilla never pulls when it had to finish a block still being pushed.
+                dropped = true;
                 piston.finish(world);
             }
             if !dropped {
@@ -329,8 +330,10 @@ pub fn try_move(world: &Arc<World>, _block: &Block, block_pos: &BlockPos) {
                 let Some(piston) = entity.as_any().downcast_ref::<PistonBlockEntity>() else {
                     return;
                 };
-                if piston.extending && piston.current_progress.load() < 0.5
-                // TODO: more stuff...
+                if piston.extending
+                    && (piston.last_progress.load() < 0.5
+                        || piston.last_ticked.load() == world.get_world_age()
+                        || world.is_handling_tick())
                 {
                     // Piston reduced too quickly, if its a stick piston no blocks will be dragged
                     r#type = 2;
@@ -354,7 +357,7 @@ fn move_piston(
         world.set_block_state(
             &extended_pos,
             Block::AIR.default_state.id,
-            BlockFlags::FORCE_STATE,
+            BlockFlags::FORCE_STATE | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
         );
     }
     let mut handler = PistonHandler::new(world, *block_pos, dir, extend);
@@ -397,10 +400,11 @@ fn move_piston(
         props.facing = dir.to_facing();
         let state = props.to_state_id(&Block::MOVING_PISTON);
 
+        // Vanilla flags 324: clients animate the move themselves from the block event.
         world.set_block_state(
             &target_pos,
             state,
-            BlockFlags::NOTIFY_LISTENERS | BlockFlags::MOVED,
+            BlockFlags::MOVED | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
         );
 
         if let Some(moved_state) = moved_block_states.get(moved_blocks.len() - 1 - index) {
@@ -412,6 +416,7 @@ fn move_piston(
                 last_progress: 0.0.into(),
                 extending: extend,
                 source: false,
+                last_ticked: 0.into(),
             }));
         }
         affected_block_states.push(block_state);
@@ -430,7 +435,7 @@ fn move_piston(
         world.set_block_state(
             &extended_pos,
             props.to_state_id(&Block::MOVING_PISTON),
-            BlockFlags::NOTIFY_LISTENERS | BlockFlags::MOVED,
+            BlockFlags::MOVED | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
         );
         let mut props = PistonHeadLikeProperties::default(&Block::PISTON_HEAD);
         props.facing = dir.to_facing();
@@ -443,6 +448,7 @@ fn move_piston(
             last_progress: 0.0.into(),
             extending: true,
             source: true,
+            last_ticked: 0.into(),
         }));
     }
 
