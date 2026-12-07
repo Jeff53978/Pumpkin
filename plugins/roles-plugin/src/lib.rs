@@ -409,7 +409,9 @@ fn apply(server: &Server, state: &mut State, player: &Player) {
     for node in state.applied.remove(&id).unwrap_or_default() {
         player.unset_permission(&node);
     }
-    let nodes = state.data.permissions(&role_name);
+    let mut nodes = state.data.permissions(&role_name);
+    // Lets other plugins (the hub sidebar) see the role.
+    nodes.insert(format!("{PLUGIN_NAME}:role.{role_name}"), true);
     for (node, value) in &nodes {
         player.set_permission(node, *value);
     }
