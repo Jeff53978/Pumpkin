@@ -140,7 +140,7 @@ use pumpkin_protocol::{
                 CreativeItemEntryPayload,
             },
             level_sound_event::CLevelSoundEvent,
-            player_list::{CPlayerList, PlayerListEntry, Skin},
+            player_list::{CPlayerList, PlayerListEntry},
             remove_actor::CRemoveActor,
             start_game::{Experiments, GamePublishSetting, LevelSettings},
             update_attributes::{AttributeData, CUpdateAttributes},
@@ -4225,64 +4225,21 @@ impl World {
         // tab list before `level.addNewPlayer`.
         // Java drops a player spawn whose info entry is missing and never retries,
         // so this must precede entity tracking and the first chunks.
-        let gameprofile = &player.gameprofile;
-        let bedrock_player_list = CPlayerList {
-            action: CPlayerList::ACTION_ADD,
-            entries: vec![PlayerListEntry {
-                uuid: gameprofile.id,
-                entity_unique_id: VarLong(entity_id as i64),
-                username: gameprofile.name.clone(),
-                xuid: String::new(),
-                platform_chat_id: String::new(),
-                build_platform: BuildPlatform::Unknown,
-                skin: (**player.bedrock_skin.load()).clone(),
-                is_teacher: false,
-                is_host: false,
-                is_sub_client: false,
-                player_color: [0, 0, 0, 0],
-            }],
-        };
-
-        let player_actions = [
-            PlayerAction::AddPlayer {
-                name: &gameprofile.name,
-                properties: &gameprofile.properties.load(),
-            },
-            PlayerAction::UpdateGameMode(VarInt(gamemode as i32)),
-            PlayerAction::UpdateListed(true),
-            PlayerAction::UpdateLatency(VarInt(0)),
-            PlayerAction::UpdateListOrder(VarInt(0)),
-            PlayerAction::UpdateHat(true),
-        ];
-        let java_player = [pumpkin_protocol::java::client::play::Player {
-            uuid: gameprofile.id,
-            actions: &player_actions,
-        }];
-        let player_info_update = CPlayerInfoUpdate::new(Self::TAB_LIST_ADD_FLAGS, &java_player);
-
-        self.broadcast_editioned(&player_info_update, &bedrock_player_list);
-
-        // If the player has a custom tab_list_name, send an update for it
-        if let Some(tab_list_name) = player.get_tab_list_name() {
-            let actions = [PlayerAction::UpdateDisplayName(Some(&tab_list_name))];
-            let java_player = [pumpkin_protocol::java::client::play::Player {
-                uuid: gameprofile.id,
-                actions: &actions,
-            }];
-            self.broadcast_packet_all(&CPlayerInfoUpdate::new(
-                PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
-                &java_player,
-            ));
-        }
+        // The tab list is server-wide, as in vanilla `PlayerList.placeNewPlayer`.
+        server.for_each_player(|viewer| {
+            if viewer.can_see(&player.gameprofile.id) {
+                Self::send_player_list_entry(player, viewer);
+            }
+        });
 
         // Here, we send all the infos of players who already joined.
         let mut players_tab_list_names = Vec::new();
         {
-            let players = self.players.load();
+            let players = server.get_all_players();
             let mut data_to_process = Vec::new();
-            for p in players
-                .iter()
-                .filter(|p| p.gameprofile.id != player.gameprofile.id)
+            for p in players.iter().filter(|p| {
+                p.gameprofile.id != player.gameprofile.id && player.can_see(&p.gameprofile.id)
+            })
             {
                 let props_guard = p.gameprofile.properties.load();
                 data_to_process.push((props_guard, p));
@@ -4453,7 +4410,7 @@ impl World {
         let skin_parts = player.config.load().skin_parts;
 
         self.broadcast_skin_parts(
-            &[gameprofile.id],
+            &[player.gameprofile.id],
             entity_id,
             skin_parts,
             &CSetActorData {
@@ -5709,21 +5666,36 @@ impl World {
         )
     }
 
+    /// Sends `player`'s full tab-list entry, display name included, to `viewer`.
+    pub fn send_player_list_entry(player: &Player, viewer: &Player) {
+        Self::with_player_list_entry(player, |java, bedrock| {
+            viewer.client.try_enqueue_packet_editioned(java, bedrock);
+        });
+        if let Some(tab_list_name) = player.get_tab_list_name() {
+            let actions = [PlayerAction::UpdateDisplayName(Some(&tab_list_name))];
+            let entry = [pumpkin_protocol::java::client::play::Player {
+                uuid: player.gameprofile.id,
+                actions: &actions,
+            }];
+            if let Some(java) = viewer.client.java() {
+                Self::broadcast_java_clients(
+                    &CPlayerInfoUpdate::new(PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(), &entry),
+                    std::iter::once(java),
+                );
+            }
+        }
+    }
+
     /// Publishes a player from another world -> tab list first, Java drops spawns without it.
     pub fn add_arriving_player(&self, player: &Arc<Player>) {
         let id = player.gameprofile.id;
-        Self::with_player_list_entry(player, |java, bedrock| {
-            self.broadcast_packet_except_editioned(&[id], java, bedrock);
-        });
-        for existing in self
-            .players
-            .load()
-            .iter()
-            .filter(|p| p.gameprofile.id != id)
-        {
-            Self::with_player_list_entry(existing, |java, bedrock| {
-                player.client.try_enqueue_packet_editioned(java, bedrock);
-            });
+        for existing in self.players.load().iter().filter(|p| p.gameprofile.id != id) {
+            if existing.can_see(&id) {
+                Self::send_player_list_entry(player, existing);
+            }
+            if player.can_see(&existing.gameprofile.id) {
+                Self::send_player_list_entry(existing, player);
+            }
         }
 
         self.entity_tracker
@@ -5827,24 +5799,20 @@ impl World {
             let uuid = player.gameprofile.id;
             let entity_id = player.entity_id();
 
-            let bedrock_remove_player = CPlayerList {
-                action: CPlayerList::ACTION_REMOVE,
-                entries: vec![PlayerListEntry {
-                    uuid,
-                    entity_unique_id: VarLong(entity_id as i64),
-                    username: player.gameprofile.name.clone(),
-                    xuid: String::new(),
-                    platform_chat_id: String::new(),
-                    build_platform: BuildPlatform::Unknown,
-                    skin: Skin::steve(),
-                    is_teacher: false,
-                    is_host: false,
-                    is_sub_client: player.client.bedrock().is_some_and(|c| c.is_sub_client()),
-                    player_color: [0, 0, 0, 0],
-                }],
-            };
-
-            self.broadcast_editioned(&CRemovePlayerInfo::new(&[uuid]), &bedrock_remove_player);
+            // The tab list is server-wide: a world change keeps the entry, a disconnect drops it.
+            if fire_event {
+                let removed = [uuid];
+                let java_remove = CRemovePlayerInfo::new(&removed);
+                let bedrock_remove = player.bedrock_player_list_removal();
+                match self.server.upgrade() {
+                    Some(server) => server.for_each_player(|viewer| {
+                        viewer
+                            .client
+                            .try_enqueue_packet_editioned(&java_remove, &bedrock_remove);
+                    }),
+                    None => self.broadcast_editioned(&java_remove, &bedrock_remove),
+                }
+            }
 
             self.broadcast_editioned(
                 &CRemoveEntities::new(&[entity_id.into()]),
