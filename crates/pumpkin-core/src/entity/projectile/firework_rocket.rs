@@ -317,6 +317,46 @@ impl EntityBase for FireworkRocketEntity {
         self
     }
 
+    /// Vanilla `FireworkRocketEntity.addAdditionalSaveData`.
+    fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
+        nbt.put_int("Life", self.life.load(Ordering::Relaxed) as i32);
+        nbt.put_int("LifeTime", self.life_time.load(Ordering::Relaxed) as i32);
+        let stack = self
+            .item_stack
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(item) = stack.to_nbt() {
+            nbt.put_compound("FireworksItem", item);
+        }
+        nbt.put_bool("ShotAtAngle", self.shot_at_angle.load(Ordering::Relaxed));
+    }
+
+    /// Vanilla `FireworkRocketEntity.readAdditionalSaveData`.
+    fn read_custom_nbt(&self, nbt: &NbtCompound) {
+        let int = |key| nbt.get_int(key).map_or(0, |value| value.max(0) as u32);
+        self.life.store(int("Life"), Ordering::Relaxed);
+        self.life_time.store(int("LifeTime"), Ordering::Relaxed);
+        let stack = nbt
+            .get_compound("FireworksItem")
+            .and_then(ItemStack::read_item_stack)
+            .unwrap_or_else(|| ItemStack::new(1, &Item::FIREWORK_ROCKET));
+        *self
+            .item_stack
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = stack.clone();
+        let entity = self.get_entity();
+        entity.set_synced_data(
+            pumpkin_data::tracked_data::firework_rocket::ID_FIREWORKS_ITEM,
+            ItemStackSerializer::from(stack),
+        );
+        let shot_at_angle = nbt.get_bool("ShotAtAngle").unwrap_or(false);
+        self.shot_at_angle.store(shot_at_angle, Ordering::Relaxed);
+        entity.set_synced_data(
+            pumpkin_data::tracked_data::firework_rocket::SHOT_AT_ANGLE,
+            shot_at_angle,
+        );
+    }
+
     fn on_hit(&self, _hit: crate::entity::projectile::ProjectileHit) {
         let world = self.get_entity().world.load();
         self.explode_and_remove(&world);
