@@ -101,7 +101,9 @@ target/
 !plugins/
 plugins/*
 !plugins/voxy-vss-plugin/
+!plugins/rtp-homes-plugin/
 plugins/voxy-vss-plugin/target/
+plugins/rtp-homes-plugin/target/
 world/*
 logs/
 crash-reports/
