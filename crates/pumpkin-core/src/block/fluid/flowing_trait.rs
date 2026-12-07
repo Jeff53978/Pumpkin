@@ -2,29 +2,34 @@ use super::{pathfinder, physics};
 use crate::world::World;
 pub use pumpkin_data::fluid::FlowingFluidProperties;
 use pumpkin_data::{
-    Block, BlockDirection, BlockStateId,
+    Block, BlockDirection, BlockState, BlockStateId,
     fluid::{Falling, Fluid, FluidFlow, Level},
 };
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::{tick::TickPriority, world::BlockFlags};
 use std::sync::Arc;
 
-pub(crate) fn can_be_replaced_with(
-    fluid: &'static Fluid,
-    target: &pumpkin_data::BlockState,
-    direction: BlockDirection,
-) -> bool {
-    match Fluid::from_state_id(target.id) {
-        Some(target_fluid) if target_fluid.matches_type(&Fluid::WATER) => {
-            direction == BlockDirection::Down && !fluid.matches_type(&Fluid::WATER)
-        }
-        Some(target_fluid) if target_fluid.matches_type(&Fluid::LAVA) => {
-            direction == BlockDirection::Down
-                && fluid.matches_type(&Fluid::WATER)
-                && Fluid::fluid_state_of(target.id).1.height >= 4.0 / 9.0
-        }
-        Some(_) => false,
-        None => physics::can_be_replaced(target, Block::from_state_id(target.id), fluid),
+/// Vanilla `Direction.Plane.HORIZONTAL` order.
+pub(crate) const HORIZONTAL: [BlockDirection; 4] = [
+    BlockDirection::North,
+    BlockDirection::East,
+    BlockDirection::South,
+    BlockDirection::West,
+];
+
+/// Vanilla `FluidState.isSource`.
+#[must_use]
+pub const fn is_source(props: FlowingFluidProperties) -> bool {
+    matches!(props.level, Level::L8) && matches!(props.falling, Falling::False)
+}
+
+/// Vanilla `FluidState.getAmount`. `LiquidBlock` gives every falling state amount 8.
+#[must_use]
+pub fn amount(props: FlowingFluidProperties) -> i32 {
+    if props.falling == Falling::True {
+        8
+    } else {
+        i32::from(props.level.to_index()) + 1
     }
 }
 
@@ -37,12 +42,25 @@ pub trait FlowingFluid: Send + Sync {
         self.fluid().flow_in(world.dimension.fast_lava)
     }
 
+    /// Vanilla `getDropOff`.
     fn get_level_decrease_per_block(&self, world: &World) -> i32 {
         self.flow(world).drop_off.into()
     }
 
+    /// Vanilla `getTickDelay`.
     fn get_flow_speed(&self, world: &World) -> u8 {
         self.flow(world).tick_delay
+    }
+
+    /// Vanilla `getSpreadDelay`.
+    fn get_spread_delay(
+        &self,
+        world: &Arc<World>,
+        _pos: &BlockPos,
+        _old: FlowingFluidProperties,
+        _new: Option<FlowingFluidProperties>,
+    ) -> u8 {
+        self.get_flow_speed(world)
     }
 
     fn get_source(&self, falling: bool) -> FlowingFluidProperties {
@@ -60,21 +78,25 @@ pub trait FlowingFluid: Send + Sync {
         }
     }
 
-    /// Hole search reach, matching the deepest recursive slope search in vanilla.
+    /// Vanilla `getSlopeFindDistance`.
     fn get_max_flow_distance(&self, world: &World) -> i32 {
         i32::from(self.flow(world).slope_find_distance)
     }
 
     fn can_convert_to_source(&self, world: &Arc<World>) -> bool;
 
-    /// Returns true if `state_id` represents the given fluid — either as a direct fluid state
-    /// or as a waterlogged block (when the fluid is water-type).
+    /// Vanilla `beforeDestroyingBlock`: water drops the block it washes away.
+    fn before_destroying_block(&self, world: &Arc<World>, pos: &BlockPos) {
+        world.break_block(pos, None, BlockFlags::NOTIFY_ALL);
+    }
+
+    /// Returns true if `state_id` holds this fluid, also as a waterlogged block.
     fn has_fluid_at(&self, fluid: &'static Fluid, state_id: BlockStateId) -> bool {
         self.get_effective_props(fluid, state_id).is_some()
     }
 
-    /// Returns correct fluid properties for a state, treating waterlogged blocks as water sources
-    /// (level 8, non-falling). Returns `None` if the state doesn't contain this fluid.
+    /// Vanilla `getFluidState()` restricted to this fluid. Waterlogged blocks, kelp, seagrass
+    /// and bubble columns hold a water source.
     fn get_effective_props(
         &self,
         fluid: &'static Fluid,
@@ -83,7 +105,6 @@ pub trait FlowingFluid: Send + Sync {
         if let Some(props) = FlowingFluidProperties::from_state_id(state_id, fluid) {
             return Some(props);
         }
-        // Vanilla reads `getFluidState()`, so kelp, seagrass and bubble columns are water sources too.
         if fluid.matches_type(&Fluid::WATER) {
             let block = Block::from_state_id(state_id);
             if block.is_waterlogged(state_id) || physics::is_always_water_filled(block) {
@@ -93,332 +114,268 @@ pub trait FlowingFluid: Send + Sync {
         None
     }
 
-    /// Core fluid tick handler that updates fluid state and triggers spreading.
-    ///
-    /// Processes scheduled fluid ticks by:
-    /// 1. Validating the block contains fluid
-    /// 2. Updating non-source fluid levels based on neighbors
-    /// 3. Triggering fluid spread to adjacent positions
-    ///
-    /// Sources (level 8, non-falling) always spread without state changes.
+    /// Vanilla `isSourceBlockOfThisType`.
+    fn is_source_of_this_type(&self, fluid: &'static Fluid, state_id: BlockStateId) -> bool {
+        self.get_effective_props(fluid, state_id)
+            .is_some_and(is_source)
+    }
+
+    /// Whether `new` is `Fluids.WATER`, the only fluid a waterloggable block accepts.
+    fn is_water_source(&self, fluid: &'static Fluid, new: Option<FlowingFluidProperties>) -> bool {
+        fluid.matches_type(&Fluid::WATER) && new.is_some_and(is_source)
+    }
+
+    /// Vanilla `FluidState.canBeReplacedWith` for the fluid in `target`, replaced by this fluid
+    /// (or by nothing when `new_is_fluid` is false).
+    fn can_be_replaced_with(
+        &self,
+        world: &Arc<World>,
+        fluid: &'static Fluid,
+        pos: &BlockPos,
+        target: &BlockState,
+        new_is_fluid: bool,
+        direction: BlockDirection,
+    ) -> bool {
+        let (target_fluid, target_state) = Fluid::fluid_state_of(target.id);
+        if target_state.is_empty {
+            return true;
+        }
+        let new_is_water = new_is_fluid && fluid.matches_type(&Fluid::WATER);
+        if target_fluid.matches_type(&Fluid::WATER) {
+            // WaterFluid
+            return direction == BlockDirection::Down && !new_is_water;
+        }
+        if target_fluid.matches_type(&Fluid::LAVA) {
+            // LavaFluid: getHeight is 1 below more lava
+            let height = if world.get_fluid(&pos.up()).matches_type(&Fluid::LAVA) {
+                1.0
+            } else {
+                target_state.height
+            };
+            return height >= 0.444_444_45 && new_is_water;
+        }
+        false
+    }
+
+    /// Vanilla `canMaybePassThrough`.
+    fn can_maybe_pass_through(
+        &self,
+        fluid: &'static Fluid,
+        pos: &BlockPos,
+        state: &BlockState,
+        direction: BlockDirection,
+        target_pos: &BlockPos,
+        target: &BlockState,
+    ) -> bool {
+        !self.is_source_of_this_type(fluid, target.id)
+            && physics::can_hold_any_fluid(target)
+            && physics::can_pass_through_wall(direction, state, pos, target, target_pos)
+    }
+
+    /// Vanilla `isWaterHole`.
+    fn is_water_hole(
+        &self,
+        fluid: &'static Fluid,
+        pos: &BlockPos,
+        state: &BlockState,
+        below_pos: &BlockPos,
+        below: &BlockState,
+    ) -> bool {
+        physics::can_pass_through_wall(BlockDirection::Down, state, pos, below, below_pos)
+            && (self.has_fluid_at(fluid, below.id)
+                || (physics::can_hold_any_fluid(below)
+                    && physics::can_hold_specific_fluid(below, false)))
+    }
+
+    /// Vanilla `FlowingFluid.tick`.
     fn on_scheduled_tick_internal(
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
         block_pos: &BlockPos,
     ) {
-        let current_block_state_id = world.get_block_state_id(block_pos);
-        let block = Block::from_state_id(current_block_state_id);
-
-        if !self.has_fluid_at(fluid, current_block_state_id) {
-            return;
-        }
-
-        let waterlogged = block.is_waterlogged(current_block_state_id);
-        let Some(current_fluid_state) = self.get_effective_props(fluid, current_block_state_id)
-        else {
+        let state_id = world.get_block_state_id(block_pos);
+        let Some(current) = self.get_effective_props(fluid, state_id) else {
             return;
         };
-        let is_source =
-            current_fluid_state.level == Level::L8 && current_fluid_state.falling != Falling::True;
-        let state_for_spreading: FlowingFluidProperties;
+        let mut state = state_id.to_state();
+        let mut props = current;
 
-        // Update state if non-source
-        if !is_source && !waterlogged {
-            let new_fluid_state = self.get_new_liquid(world, fluid, block_pos);
-
-            if let Some(new_state) = new_fluid_state {
-                let new_state_id = new_state.to_state_id(fluid);
-
-                if new_state_id != current_block_state_id {
-                    world.set_block_state(block_pos, new_state_id, BlockFlags::NOTIFY_ALL);
-
-                    // Schedule next tick for this position
-                    let tick_delay = self.get_flow_speed(world);
-                    world.schedule_fluid_tick(fluid, *block_pos, tick_delay, TickPriority::Normal);
-                }
-
-                // Use the new state for spreading
-                state_for_spreading = new_state;
-            } else {
-                if !waterlogged {
+        if !is_source(current) {
+            let new = self.get_new_liquid(world, fluid, block_pos);
+            let delay = self.get_spread_delay(world, block_pos, current, new);
+            match new {
+                None => {
                     world.set_block_state(
                         block_pos,
                         Block::AIR.default_state.id,
                         BlockFlags::NOTIFY_ALL,
                     );
+                    return;
                 }
-                return; // Don't spread if fluid is gone
+                Some(new) if new != current => {
+                    let new_id = new.to_state_id(fluid);
+                    world.set_block_state(block_pos, new_id, BlockFlags::NOTIFY_ALL);
+                    world.schedule_fluid_tick(
+                        Fluid::of_block_state(new_id),
+                        *block_pos,
+                        delay,
+                        TickPriority::Normal,
+                    );
+                    state = new_id.to_state();
+                    props = new;
+                }
+                Some(_) => {}
             }
-        } else {
-            // Sources use their current state
-            state_for_spreading = current_fluid_state;
         }
 
-        // Then, spread using the appropriate state
-        self.try_flow(world, fluid, block_pos, &state_for_spreading);
+        self.spread(world, fluid, block_pos, state, props);
     }
 
-    /// Attempts to flow fluid from a position, prioritizing downward flow.
-    ///
-    /// Flow priority:
-    /// 1. Down - if space below, create falling fluid (level 8)
-    /// 2. Sides - spread horizontally using pathfinding
-    ///
-    /// Sources with 3+ adjacent sources also spread to sides when flowing down.
-    fn try_flow(
+    /// Vanilla `spread`: down first, then to the sides.
+    fn spread(
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
-        block_pos: &BlockPos,
-        props: &FlowingFluidProperties,
+        pos: &BlockPos,
+        state: &BlockState,
+        props: FlowingFluidProperties,
     ) {
-        let below_pos = block_pos.down();
-        let below_state = world.get_block_state(&below_pos);
-        let below_block = Block::from_state_id(below_state.id);
-        let source_state = world.get_block_state(block_pos);
-        let below_fluid = self.get_effective_props(fluid, below_state.id);
-        let below_is_source = below_fluid
-            .is_some_and(|below| below.level == Level::L8 && below.falling == Falling::False);
-        let can_pass_down = !below_is_source
-            && physics::can_hold_fluid(below_state, below_block, fluid)
-            && physics::can_pass_through_wall(
-                BlockDirection::Down,
-                source_state,
-                block_pos,
-                below_state,
+        let below_pos = pos.down();
+        let below = world.get_block_state(&below_pos);
+        if self.can_maybe_pass_through(fluid, pos, state, BlockDirection::Down, &below_pos, below) {
+            let new_below = self.get_new_liquid(world, fluid, &below_pos);
+            if self.can_be_replaced_with(
+                world,
+                fluid,
                 &below_pos,
-            );
-
-        // Try to flow down first
-        if can_pass_down
-            && let Some(new_below) = self.get_new_liquid(world, fluid, &below_pos)
-            && can_be_replaced_with(fluid, below_state, BlockDirection::Down)
-        {
-            self.spread_to(world, fluid, &below_pos, new_below);
-
-            // Check if we should also spread to sides
-            if props.level == Level::L8 && props.falling == Falling::False {
-                let source_count = self.count_source_neighbors(world, fluid, block_pos);
-                if source_count >= 3 {
-                    self.flow_to_sides(world, fluid, block_pos, props);
+                below,
+                new_below.is_some(),
+                BlockDirection::Down,
+            ) && physics::can_hold_specific_fluid(below, self.is_water_source(fluid, new_below))
+            {
+                self.spread_to(world, fluid, &below_pos, BlockDirection::Down, new_below);
+                if self.source_neighbor_count(world, fluid, pos) >= 3 {
+                    self.spread_to_sides(world, fluid, pos, state, props);
                 }
+                return;
             }
+        }
+
+        if is_source(props) || !self.is_water_hole(fluid, pos, state, &below_pos, below) {
+            self.spread_to_sides(world, fluid, pos, state, props);
+        }
+    }
+
+    /// Vanilla `spreadToSides`.
+    fn spread_to_sides(
+        &self,
+        world: &Arc<World>,
+        fluid: &'static Fluid,
+        pos: &BlockPos,
+        state: &BlockState,
+        props: FlowingFluidProperties,
+    ) {
+        let neighbor = if props.falling == Falling::True {
+            7
+        } else {
+            amount(props) - self.get_level_decrease_per_block(world)
+        };
+        if neighbor <= 0 {
             return;
         }
-
-        // Vanilla does not spread a source sideways when the block below already
-        // contains this fluid or can hold it, even when that block cannot be replaced.
-        let is_water_hole = physics::can_pass_through_wall(
-            BlockDirection::Down,
-            source_state,
-            block_pos,
-            below_state,
-            &below_pos,
-        ) && (below_fluid.is_some()
-            || physics::can_hold_fluid(below_state, below_block, fluid));
-        if (props.level == Level::L8 && props.falling == Falling::False) || !is_water_hole {
-            self.flow_to_sides(world, fluid, block_pos, props);
+        for (direction, new) in pathfinder::get_spread(self, world, fluid, pos, state)
+            .into_iter()
+            .flatten()
+        {
+            let side_pos = pos.offset(direction.to_offset());
+            self.spread_to(world, fluid, &side_pos, direction, new);
         }
     }
 
-    fn count_source_neighbors(
+    /// Vanilla `sourceNeighborCount`.
+    fn source_neighbor_count(
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
-        block_pos: &BlockPos,
+        pos: &BlockPos,
     ) -> i32 {
         let mut count = 0;
-        for direction in [
-            BlockDirection::North,
-            BlockDirection::South,
-            BlockDirection::West,
-            BlockDirection::East,
-        ] {
-            let neighbor_pos = block_pos.offset(direction.to_offset());
-            let neighbor_id = world.get_block_state_id(&neighbor_pos);
-            if self
-                .get_effective_props(fluid, neighbor_id)
-                .is_some_and(|p| p.level == Level::L8 && p.falling == Falling::False)
-            {
+        for direction in HORIZONTAL {
+            let neighbor = world.get_block_state_id(&pos.offset(direction.to_offset()));
+            if self.is_source_of_this_type(fluid, neighbor) {
                 count += 1;
             }
         }
         count
     }
 
-    /// Calculates the new fluid state for a position based on neighbors and environment.
-    ///
-    /// Priority order:
-    /// 1. Sources remain unchanged
-    /// 2. Infinite source formation (2+ adjacent sources + solid/source below)
-    /// 3. Fluid above forces falling state (level 8, falling)
-    /// 4. Standard flow calculation from highest neighbor minus dropoff
-    ///
-    /// # Returns
-    /// New fluid properties, or None if fluid should drain
+    /// Vanilla `getNewLiquid`: the fluid this position gets from its neighbors, `None` for
+    /// empty.
     fn get_new_liquid(
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
-        block_pos: &BlockPos,
+        pos: &BlockPos,
     ) -> Option<FlowingFluidProperties> {
-        let current_state_id = world.get_block_state_id(block_pos);
-        // Sources never change
-        if let Some(current_props) = FlowingFluidProperties::from_state_id(current_state_id, fluid)
-            && current_props.level == Level::L8
-            && current_props.falling != Falling::True
-        {
-            return Some(current_props);
-        }
-
-        // First: check horizontal neighbors for infinite source formation
+        let state = world.get_block_state(pos);
         let mut highest_neighbor = 0;
-        let mut neighbor_source_count = 0;
-        for direction in [
-            BlockDirection::North,
-            BlockDirection::South,
-            BlockDirection::West,
-            BlockDirection::East,
-        ] {
-            let neighbor_pos = block_pos.offset(direction.to_offset());
-            let current_state = world.get_block_state(block_pos);
-            let neighbor_state = world.get_block_state(&neighbor_pos);
-            if !physics::can_pass_through_wall(
-                direction,
-                current_state,
-                block_pos,
-                neighbor_state,
-                &neighbor_pos,
-            ) {
-                continue;
-            }
-            let neighbor_state_id = neighbor_state.id;
-            let Some(neighbor_props) = self.get_effective_props(fluid, neighbor_state_id) else {
+        let mut neighbour_sources = 0;
+        for direction in HORIZONTAL {
+            let neighbor_pos = pos.offset(direction.to_offset());
+            let neighbor = world.get_block_state(&neighbor_pos);
+            let Some(neighbor_props) = self.get_effective_props(fluid, neighbor.id) else {
                 continue;
             };
-
-            // Count horizontal non-falling sources for infinite source formation
-            if neighbor_props.level == Level::L8 && neighbor_props.falling == Falling::False {
-                neighbor_source_count += 1;
+            if !physics::can_pass_through_wall(direction, state, pos, neighbor, &neighbor_pos) {
+                continue;
             }
-
-            // Falling water from the side counts as level 8
-            let neighbor_level = if neighbor_props.falling == Falling::True {
-                8
-            } else {
-                i32::from(neighbor_props.level.to_index()) + 1
-            };
-
-            highest_neighbor = highest_neighbor.max(neighbor_level);
+            if is_source(neighbor_props) {
+                neighbour_sources += 1;
+            }
+            highest_neighbor = highest_neighbor.max(amount(neighbor_props));
         }
 
-        // Attempt infinite source formation first
-        if self.can_convert_to_source(world) && neighbor_source_count >= 2 {
-            let below_pos = block_pos.down();
-            let below_state = world.get_block_state(&below_pos);
-            let below_state_id = below_state.id;
-
-            // Check if block below is a stable source of the same fluid
-            let below_is_same_source = self
-                .get_effective_props(fluid, below_state_id)
-                .is_some_and(|p| p.level == Level::L8 && p.falling == Falling::False);
-
-            // If the block below is solid (solid block) or a source of same fluid, form a source here.
-            if below_is_same_source || below_state.is_solid_block() {
+        if neighbour_sources >= 2 && self.can_convert_to_source(world) {
+            let below = world.get_block_state(&pos.down());
+            if below.is_solid() || self.is_source_of_this_type(fluid, below.id) {
                 return Some(self.get_source(false));
             }
-            // Otherwise continue to standard falling/flowing logic
         }
 
-        // Then: if there's water above, this block is ALWAYS level 8, falling=true
-        let above_pos = block_pos.up();
-        let current_state = world.get_block_state(block_pos);
-        let above_state = world.get_block_state(&above_pos);
-        let above_state_id = above_state.id;
-
-        if self.has_fluid_at(fluid, above_state_id)
-            && physics::can_pass_through_wall(
-                BlockDirection::Up,
-                current_state,
-                block_pos,
-                above_state,
-                &above_pos,
-            )
+        let above_pos = pos.up();
+        let above = world.get_block_state(&above_pos);
+        if self.has_fluid_at(fluid, above.id)
+            && physics::can_pass_through_wall(BlockDirection::Up, state, pos, above, &above_pos)
         {
             return Some(self.get_flowing(Level::L8, true));
         }
 
-        // Standard flowing calculation
-        let drop_off = self.get_level_decrease_per_block(world);
-        Level::from_amount(highest_neighbor - drop_off).map(|level| self.get_flowing(level, false))
+        Level::from_amount(highest_neighbor - self.get_level_decrease_per_block(world))
+            .map(|level| self.get_flowing(level, false))
     }
 
-    /// Core spread logic with quiescence checks and state updates.
-    ///
-    /// Implements:
-    /// - Quiescence: prevents unnecessary updates (e.g., source blocks, lower levels)
-    /// - Infinite source formation checks (before and after placement)
-    /// - Block replacement for non-fluid blocks
-    /// - Fluid tick scheduling for non-source blocks
-    ///
-    /// Called by `spread_to` implementations after fluid-specific pre-checks.
-    fn apply_spread(
+    /// Vanilla `spreadTo`. Lava overrides it to turn water below into stone.
+    fn spread_to(
         &self,
         world: &Arc<World>,
         fluid: &'static Fluid,
         pos: &BlockPos,
-        new_props: FlowingFluidProperties,
+        _direction: BlockDirection,
+        target: Option<FlowingFluidProperties>,
     ) {
-        let state_id = new_props.to_state_id(fluid);
-        let current_state_id = world.get_block_state_id(pos);
-        let current_block_state = current_state_id.to_state();
-        let waterlogged_state = (fluid.matches_type(&Fluid::WATER)
-            && !current_block_state.is_waterlogged())
-        .then(|| current_block_state.set_waterlogged(true))
-        .flatten();
-        if let Some(current_props) = self.get_effective_props(fluid, current_state_id) {
-            let current_level = i32::from(current_props.level.to_index()) + 1;
-            let new_level = i32::from(new_props.level.to_index()) + 1;
-            let current_is_source =
-                current_props.level == Level::L8 && current_props.falling == Falling::False;
-            let new_is_source = new_props.level == Level::L8 && new_props.falling == Falling::False;
+        self.place_fluid(world, fluid, pos, target);
+    }
 
-            // Never overwrite a source with anything
-            if current_is_source {
-                return;
-            }
-
-            // Check for infinite source formation before quiescence checks
-            if !current_is_source && self.can_convert_to_source(world) {
-                let should_convert = self.check_infinite_source_formation(world, fluid, pos);
-
-                if should_convert {
-                    let source_props = self.get_source(false);
-                    let source_state_id = source_props.to_state_id(fluid);
-                    world.set_block_state(pos, source_state_id, BlockFlags::NOTIFY_ALL);
-
-                    // Sources don't need ticks
-                    return;
-                }
-            }
-
-            // If new is a source, always accept it
-            if new_is_source {
-                // Continue to set state below
-            } else if current_props.falling == new_props.falling {
-                // Same falling state - check level
-                if new_level <= current_level {
-                    return;
-                }
-            }
-        } else {
-            // Replace non-fluid blocks
-            let block = world.get_block(pos);
-            if block.id != Block::AIR.id && waterlogged_state.is_none() {
-                world.break_block(pos, None, BlockFlags::NOTIFY_ALL);
-            }
-        }
+    /// The shared part of vanilla `FlowingFluid.spreadTo`.
+    fn place_fluid(
+        &self,
+        world: &Arc<World>,
+        fluid: &'static Fluid,
+        pos: &BlockPos,
+        target: Option<FlowingFluidProperties>,
+    ) {
+        let state = world.get_block_state(pos);
 
         let mut event = crate::plugin::api::events::block::block_from_to::BlockFromToEvent::new(
             *pos,
@@ -436,128 +393,29 @@ pub trait FlowingFluid: Send + Sync {
             return;
         }
 
-        let placed_state_id = waterlogged_state.map_or(state_id, |state| state.id);
-        world.set_block_state(pos, placed_state_id, BlockFlags::NOTIFY_ALL);
-
-        // Check for infinite source formation after placing new fluid
-        if self.can_convert_to_source(world) {
-            let should_convert = self.check_infinite_source_formation(world, fluid, pos);
-
-            if should_convert {
-                let source_props = self.get_source(false);
-                let source_state_id = source_props.to_state_id(fluid);
-                world.set_block_state(pos, source_state_id, BlockFlags::NOTIFY_ALL);
-
-                // Sources don't need ticks
-                return;
-            }
-        }
-
-        // Only schedule tick if not a source
-        let is_source = new_props.level == Level::L8 && new_props.falling == Falling::False;
-
-        if !is_source || waterlogged_state.is_some() {
-            let tick_delay = self.get_flow_speed(world);
-            world.schedule_fluid_tick(fluid, *pos, tick_delay, TickPriority::Normal);
-        }
-    }
-
-    /// Checks if infinite source formation conditions are met.
-    ///
-    /// Requirements:
-    /// - 2+ horizontally adjacent source blocks (level 8, non-falling)
-    /// - Block below is either solid OR a source of the same fluid
-    ///
-    /// # Returns
-    /// `true` if position should convert to a source block
-    fn check_infinite_source_formation(
-        &self,
-        world: &Arc<World>,
-        fluid: &'static Fluid,
-        pos: &BlockPos,
-    ) -> bool {
-        // Count adjacent horizontal source blocks
-        let mut source_count = 0;
-        for direction in [
-            BlockDirection::North,
-            BlockDirection::South,
-            BlockDirection::West,
-            BlockDirection::East,
-        ] {
-            let neighbor_pos = pos.offset(direction.to_offset());
-            let neighbor_state_id = world.get_block_state_id(&neighbor_pos);
-
-            if self
-                .get_effective_props(fluid, neighbor_state_id)
-                .is_some_and(|p| p.level == Level::L8 && p.falling == Falling::False)
+        if physics::is_liquid_container(state) {
+            // `SimpleWaterloggedBlock.placeLiquid`; kelp, seagrass and bubble columns refuse.
+            if !state.is_waterlogged()
+                && self.is_water_source(fluid, target)
+                && let Some(waterlogged) = state.set_waterlogged(true)
             {
-                source_count += 1;
+                world.set_block_state(pos, waterlogged.id, BlockFlags::NOTIFY_ALL);
+                world.schedule_fluid_tick(
+                    &Fluid::WATER,
+                    *pos,
+                    Fluid::WATER.flow_in(world.dimension.fast_lava).tick_delay,
+                    TickPriority::Normal,
+                );
             }
-        }
-
-        // Need at least 2 source neighbors
-        if source_count < 2 {
-            return false;
-        }
-
-        // Check the block below
-        let below_pos = pos.down();
-        let below_state = world.get_block_state(&below_pos);
-        let below_state_id = below_state.id;
-
-        // Check if block below is a stable source of the same fluid
-        let below_is_same_source = self
-            .get_effective_props(fluid, below_state_id)
-            .is_some_and(|p| p.level == Level::L8 && p.falling == Falling::False);
-
-        // Convert to source if below is solid or a source of same fluid
-        below_is_same_source || below_state.is_solid_block()
-    }
-
-    /// Spreads fluid to a target position with the given state.
-    ///
-    /// Default implementation delegates to `apply_spread`. Implementations like
-    /// lava can override to add fluid-specific logic (e.g., water -> stone conversion).
-    fn spread_to(
-        &self,
-        world: &Arc<World>,
-        fluid: &'static Fluid,
-        pos: &BlockPos,
-        props: FlowingFluidProperties,
-    ) {
-        self.apply_spread(world, fluid, pos, props);
-    }
-
-    /// Spreads fluid horizontally to adjacent positions using pathfinding.
-    ///
-    /// Uses `get_spread` to find optimal flow directions (shortest distance to holes)
-    /// and the computed fluid state for each target position.
-    fn flow_to_sides(
-        &self,
-        world: &Arc<World>,
-        fluid: &'static Fluid,
-        block_pos: &BlockPos,
-        props: &FlowingFluidProperties,
-    ) {
-        let drop_off = self.get_level_decrease_per_block(world);
-        let current_level = i32::from(props.level.to_index()) + 1;
-        let effective_level = if props.falling == Falling::True {
-            7
-        } else {
-            current_level - drop_off
-        };
-
-        if effective_level <= 0 {
             return;
         }
 
-        for (direction, props) in pathfinder::get_spread(self, world, fluid, block_pos)
-            .into_iter()
-            .flatten()
-        {
-            let side_pos = block_pos.offset(direction.to_offset());
-
-            self.spread_to(world, fluid, &side_pos, props);
+        if !state.is_air() {
+            self.before_destroying_block(world, pos);
         }
+        let new_id = target.map_or(Block::AIR.default_state.id, |props| {
+            props.to_state_id(fluid)
+        });
+        world.set_block_state(pos, new_id, BlockFlags::NOTIFY_ALL);
     }
 }
