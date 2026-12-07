@@ -1253,6 +1253,15 @@ impl Player {
         false
     }
 
+    /// Sends a tab-list update to every player on the server, as vanilla's `PlayerList` does.
+    fn broadcast_tab_update(&self, packet: &CPlayerInfoUpdate<'_>) {
+        let world = self.world();
+        match world.server.upgrade() {
+            Some(server) => server.broadcast_packet_all(packet),
+            None => world.broadcast_packet_all(packet),
+        }
+    }
+
     pub fn set_display_name(&self, display_name: Option<TextComponent>) {
         let mut guard = self
             .display_name
@@ -1260,8 +1269,7 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = display_name;
         // Update the tab list for everyone
-        let world = self.world();
-        world.broadcast_packet_all(&CPlayerInfoUpdate::new(
+        self.broadcast_tab_update(&CPlayerInfoUpdate::new(
             PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
             &[pumpkin_protocol::java::client::play::Player {
                 uuid: self.gameprofile.id,
@@ -1283,8 +1291,7 @@ impl Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = name;
-        let world = self.world();
-        world.broadcast_packet_all(&CPlayerInfoUpdate::new(
+        self.broadcast_tab_update(&CPlayerInfoUpdate::new(
             PlayerInfoFlags::UPDATE_DISPLAY_NAME.bits(),
             &[pumpkin_protocol::java::client::play::Player {
                 uuid: self.gameprofile.id,
@@ -1295,8 +1302,7 @@ impl Player {
 
     pub fn set_tab_list_order(&self, order: i32) {
         self.tab_list_order.store(order, Ordering::Relaxed);
-        let world = self.world();
-        world.broadcast_packet_all(&CPlayerInfoUpdate::new(
+        self.broadcast_tab_update(&CPlayerInfoUpdate::new(
             PlayerInfoFlags::UPDATE_LIST_PRIORITY.bits(),
             &[pumpkin_protocol::java::client::play::Player {
                 uuid: self.gameprofile.id,
@@ -1307,8 +1313,7 @@ impl Player {
 
     pub fn set_tab_list_latency(&self, latency: i32) {
         self.tab_list_latency.store(latency, Ordering::Relaxed);
-        let world = self.world();
-        world.broadcast_packet_all(&CPlayerInfoUpdate::new(
+        self.broadcast_tab_update(&CPlayerInfoUpdate::new(
             PlayerInfoFlags::UPDATE_LATENCY.bits(),
             &[pumpkin_protocol::java::client::play::Player {
                 uuid: self.gameprofile.id,
@@ -1319,8 +1324,7 @@ impl Player {
 
     pub fn set_tab_list_listed(&self, listed: bool) {
         self.tab_list_listed.store(listed, Ordering::Relaxed);
-        let world = self.world();
-        world.broadcast_packet_all(&CPlayerInfoUpdate::new(
+        self.broadcast_tab_update(&CPlayerInfoUpdate::new(
             PlayerInfoFlags::UPDATE_LISTED.bits(),
             &[pumpkin_protocol::java::client::play::Player {
                 uuid: self.gameprofile.id,
@@ -1328,7 +1332,7 @@ impl Player {
             }],
         ));
         if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
-            world.broadcast_simulated_player_tab_list_visibility(self);
+            self.world().broadcast_simulated_player_tab_list_visibility(self);
         }
     }
 
@@ -1392,14 +1396,22 @@ impl Player {
         }
     }
 
+    /// Returns the Bedrock player-list removal for this player.
+    #[must_use]
+    pub fn bedrock_player_list_removal(&self) -> CPlayerList {
+        let mut packet = self.bedrock_player_list();
+        packet.action = CPlayerList::ACTION_REMOVE;
+        packet
+    }
+
     /// Returns a Bedrock player-list update matching this player's tab visibility.
     #[must_use]
     pub fn bedrock_tab_list_update(&self) -> CPlayerList {
-        let mut packet = self.bedrock_player_list();
-        if !self.tab_list_listed.load(Ordering::Relaxed) {
-            packet.action = CPlayerList::ACTION_REMOVE;
+        if self.tab_list_listed.load(Ordering::Relaxed) {
+            self.bedrock_player_list()
+        } else {
+            self.bedrock_player_list_removal()
         }
-        packet
     }
 
     /// Bedrock remote-player spawn -> the `PlayerList` entry must precede `AddPlayer`.
@@ -4911,18 +4923,49 @@ impl Player {
         self.respawn_location.load()
     }
 
-    pub fn hide_player(&self, other_id: uuid::Uuid) {
-        self.hidden_players
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(other_id);
+    /// Hides `other` from this player's world view and tab list, like Bukkit's `hidePlayer`.
+    pub fn hide_player(self: &Arc<Self>, other: &Arc<Self>) {
+        let other_id = other.gameprofile.id;
+        if other_id == self.gameprofile.id
+            || !self
+                .hidden_players
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(other_id)
+        {
+            return;
+        }
+        self.refresh_tracking_of(other);
+        self.client.try_enqueue_packet_editioned(
+            &CRemovePlayerInfo::new(&[other_id]),
+            &other.bedrock_player_list_removal(),
+        );
     }
 
-    pub fn show_player(&self, other_id: uuid::Uuid) {
-        self.hidden_players
+    /// Shows a player hidden by [`Self::hide_player`] again.
+    pub fn show_player(self: &Arc<Self>, other: &Arc<Self>) {
+        let other_id = other.gameprofile.id;
+        if !self
+            .hidden_players
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&other_id);
+            .remove(&other_id)
+        {
+            return;
+        }
+        // Java drops a player spawn without its tab entry, so the entry goes first.
+        World::send_player_list_entry(other, self);
+        self.refresh_tracking_of(other);
+    }
+
+    fn refresh_tracking_of(self: &Arc<Self>, other: &Arc<Self>) {
+        let world = other.world();
+        if !Arc::ptr_eq(&world, &self.world()) {
+            return;
+        }
+        if let Some(tracked) = world.entity_tracker.get_tracked_entity(other.entity_id()) {
+            tracked.update_player(self, &world);
+        }
     }
 
     pub fn can_see(&self, other_id: &uuid::Uuid) -> bool {
@@ -6221,11 +6264,7 @@ impl Player {
             .entity
             .no_physics
             .store(gamemode == GameMode::Spectator, Ordering::Relaxed);
-        self.living_entity
-            .entity
-            .world
-            .load()
-            .broadcast_packet_all(&CPlayerInfoUpdate::new(
+        self.broadcast_tab_update(&CPlayerInfoUpdate::new(
                 PlayerInfoFlags::UPDATE_GAME_MODE.bits(),
                 &[pumpkin_protocol::java::client::play::Player {
                     uuid: self.gameprofile.id,
