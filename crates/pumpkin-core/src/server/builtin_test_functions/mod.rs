@@ -150,6 +150,7 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:snow_golem_snow_trail_support", golems::test_snow_golem_snow_trail_support);
         register_test_function("pumpkin:snow_golem_shearing_leash_and_snow_formation", snow_golem_interaction::test_snow_golem_shearing_leash_and_snow_formation);
         register_test_function("pumpkin:iron_golem_pattern_spawns", golems::test_iron_golem_pattern_spawns);
+        register_test_function("pumpkin:villagers_scared_by_zombie_spawn_iron_golem", golems::test_villagers_scared_by_zombie_spawn_iron_golem);
         register_test_function("pumpkin:wither_pattern_spawns", golems::test_wither_pattern_spawns);
         register_test_function("pumpkin:item_entities_merge", entities_and_ai::test_item_entities_merge);
         register_test_function("pumpkin:zombie_pathfinds_to_villager", entities_and_ai::test_zombie_pathfinds_to_villager);
@@ -243,6 +244,7 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:sticky_piston_leaves_obsidian_behind", pistons_extended::test_sticky_piston_leaves_obsidian_unmoved);
         register_test_function("pumpkin:sticky_piston_redstone_block_powers_lamp", pistons_extended::test_piston_pushes_redstone_block_powers_lamp);
         register_test_function("pumpkin:sticky_piston_pulls_redstone_block_cuts_power", pistons_extended::test_sticky_piston_pulls_redstone_block_cuts_power);
+        register_test_function("pumpkin:observer_sees_piston_pushed_block", pistons_extended::test_observer_sees_piston_pushed_block);
 
         // dispensers_and_droppers_extended
         register_test_function("pumpkin:dispenser_lava_bucket_places_and_picks_up", dispensers_and_droppers_extended::test_dispenser_lava_bucket_place_and_pickup);

@@ -24,35 +24,11 @@ pub enum RecvChunk {
     },
 }
 
-/// Checks if a chunk needs relighting based on the current lighting configuration
-/// Returns true if the chunk has uniform lighting (from full/dark mode) but the server
-/// is now running in default mode (which needs proper lighting calculation)
+/// Vanilla relights a chunk saved with `isLightOn` false. Under the default engine that is
+/// every chunk whose saved light is not known to be correct: lit by the full or dark mode, or
+/// saved by a version that dropped part of its light.
 fn needs_relighting(chunk: &crate::chunk::ChunkData, config: LightingEngineConfig) -> bool {
-    if config != LightingEngineConfig::Default {
-        return false;
-    }
-
-    // If the chunk says it's already lit, believe it.
-    if chunk.light_populated.load(Relaxed) {
-        return false;
-    }
-
-    let engine = chunk
-        .light_engine
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    // Scan for any complex lighting data
-    let has_complex_light = engine.sky_light.iter().any(|lc| match lc {
-        LightContainer::Full(data) => data.iter().any(|&b| b != 0x00 && b != 0xFF),
-        LightContainer::Empty(val) => *val != 0 && *val != 15,
-    }) || engine.block_light.iter().any(|lc| match lc {
-        LightContainer::Full(data) => data.iter().any(|&b| b != 0x00 && b != 0xFF),
-        LightContainer::Empty(val) => *val != 0 && *val != 15,
-    });
-
-    // If it has complex light, we don't need to relight.
-    !has_complex_light
+    config == LightingEngineConfig::Default && !chunk.light_populated.load(Relaxed)
 }
 
 fn load_proto_chunk(chunk: &crate::chunk::ChunkData, level: &Level) -> ProtoChunk {
@@ -61,32 +37,39 @@ fn load_proto_chunk(chunk: &crate::chunk::ChunkData, level: &Level) -> ProtoChun
 
 fn process_loaded_chunk(chunk: Arc<crate::chunk::ChunkData>, level: &Level) -> Chunk {
     let pos = ChunkPos::new(chunk.x, chunk.z);
-    if chunk.status == ChunkStatus::Full {
-        let needs_relight = needs_relighting(&chunk, level.lighting_config);
-        if needs_relight {
-            debug!(
-                "Chunk {pos:?} has uniform lighting, downgrading to Features stage for relighting"
-            );
-
-            let mut proto = load_proto_chunk(&chunk, level);
-
-            // Clear all lighting data
-            let section_count = proto.light.sky_light.len();
-            proto.light.sky_light = (0..section_count)
-                .map(|_| LightContainer::new_empty(15))
-                .collect();
-            proto.light.block_light = (0..section_count)
-                .map(|_| LightContainer::new_empty(0))
-                .collect();
-            proto.stage = StagedChunkEnum::Features;
-            Chunk::Proto(Box::new(proto))
-        } else {
-            Chunk::Level(chunk)
-        }
-    } else {
-        let proto = load_proto_chunk(&chunk, level);
-        Chunk::Proto(Box::new(proto))
+    let needs_relight = needs_relighting(&chunk, level.lighting_config);
+    if chunk.status == ChunkStatus::Full && !needs_relight {
+        return Chunk::Level(chunk);
     }
+
+    // Saves from before this check could also hold heightmaps that no longer match the blocks;
+    // vanilla keeps them in step, so they are worked out again along with the light.
+    if needs_relight && StagedChunkEnum::from(chunk.status) >= StagedChunkEnum::Features {
+        let heightmaps = chunk.calculate_heightmap();
+        *chunk
+            .heightmap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = heightmaps;
+    }
+
+    let mut proto = load_proto_chunk(&chunk, level);
+    // A chunk saved after its lighting step can still carry light that is not known to be
+    // correct, so it goes back to just before that step.
+    if needs_relight && proto.stage >= StagedChunkEnum::Lighting {
+        debug!(
+            "Chunk {pos:?} has untrusted lighting, downgrading to Features stage for relighting"
+        );
+        let section_count = proto.light.sky_light.len();
+        proto.light.sky_light = (0..section_count)
+            .map(|_| LightContainer::new_empty(15))
+            .collect();
+        proto.light.block_light = (0..section_count)
+            .map(|_| LightContainer::new_empty(0))
+            .collect();
+        proto.stage = StagedChunkEnum::Features;
+    }
+    proto.saved_chunk = Some(chunk);
+    Chunk::Proto(Box::new(proto))
 }
 
 pub async fn io_read_work(

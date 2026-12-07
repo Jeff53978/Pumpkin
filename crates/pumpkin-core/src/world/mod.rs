@@ -6355,7 +6355,9 @@ impl World {
                 }
             }
 
-            if !flags.intersects(BlockFlags::MOVED | BlockFlags::UPDATE_KNOWN_SHAPE) {
+            // Only `UPDATE_KNOWN_SHAPE` skips these. Blocks moved by a piston still update
+            // their neighbours' shapes, which is how observers see them arrive.
+            if !flags.contains(BlockFlags::UPDATE_KNOWN_SHAPE) {
                 let mut neighbour_update_flags = flags;
                 neighbour_update_flags.remove(BlockFlags::NOTIFY_NEIGHBORS);
                 neighbour_update_flags.remove(BlockFlags::SKIP_DROPS);

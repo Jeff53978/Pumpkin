@@ -1,6 +1,10 @@
 use pumpkin_data::{Block, block_properties::OakLeavesLikeProperties};
-use pumpkin_gametest::{GameTestContext, GameTestResult};
-use pumpkin_util::math::position::BlockPos;
+use pumpkin_gametest::{GameTestContext, GameTestError, GameTestResult};
+use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
+
+use crate::entity::ai::brain::memory::types;
+use crate::entity::passive::villager::VillagerEntity;
+use crate::server::server_test_manager::server_world;
 
 pub(super) async fn test_snow_golem_snow_trail_support(
     test: GameTestContext,
@@ -126,4 +130,47 @@ pub(super) async fn test_wither_pattern_spawns(test: GameTestContext) -> GameTes
 
     test.succeed();
     Ok(())
+}
+
+/// Three villagers that slept recently and see a zombie agree on an iron golem, like an iron farm.
+pub(super) async fn test_villagers_scared_by_zombie_spawn_iron_golem(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(15, 10, 15).await?;
+    test.build_floor(15, 15, &Block::STONE).await?;
+    // A pen two blocks high keeps the villagers in place while they can still see over it.
+    for x in 4..=8 {
+        for z in 6..=8 {
+            if z == 7 && (5..=7).contains(&x) {
+                continue;
+            }
+            for y in 1..=2 {
+                test.set_block_default(&BlockPos::new(x, y, z), &Block::GLASS)
+                    .await?;
+            }
+        }
+    }
+    test.set_block_default(&BlockPos::new(6, 6, 11), &Block::STONE)
+        .await?;
+    let world = server_world(&test)?;
+    let now = world.get_world_age();
+    for x in [5.5, 6.5, 7.5] {
+        let handle = test
+            .spawn_entity("minecraft:villager", Vector3::new(x, 1.0, 7.5))
+            .await?;
+        let entity = world
+            .get_entity_by_id(handle.entity_id())
+            .ok_or_else(|| GameTestError::World("Villager is missing".to_string()))?;
+        let villager = entity
+            .cast_any()
+            .downcast_ref::<VillagerEntity>()
+            .ok_or_else(|| GameTestError::World("Spawned entity is not a villager".to_string()))?;
+        villager.mob_entity.with_brain(villager, |brain| {
+            brain.set(types::LAST_SLEPT, now);
+        });
+    }
+    test.spawn_entity("minecraft:zombie", Vector3::new(6.5, 7.0, 11.5))
+        .await?
+        .set_no_ai(true)?;
+    test.succeed_when(|test| async move { test.assert_entity_present("minecraft:iron_golem").await })
 }

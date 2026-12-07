@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:villagers_scared_by_zombie_spawn_iron_golem",
+  "max_ticks": 400,
+  "setup_ticks": 0
+}

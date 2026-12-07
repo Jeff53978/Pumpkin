@@ -9,7 +9,7 @@ use pumpkin_data::BlockStateId;
 use pumpkin_data::dimension::Dimension;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::ProtoChunk;
 use crate::level::SyncChunk;
@@ -265,6 +265,31 @@ impl Chunk {
         heightmaps
     }
 
+    /// `chunk`, finished from a saved chunk, with what the save had that generation does not
+    /// produce: scheduled ticks, inhabited time, plugin data and unmodeled tags.
+    fn saved_level_chunk(saved: &ChunkData, chunk: ChunkData) -> ChunkData {
+        let clone = |m: &Mutex<NbtCompound>| {
+            m.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        let mut fluid_ticks = saved.fluid_ticks.to_vec();
+        fluid_ticks.extend(chunk.fluid_ticks.to_vec());
+        ChunkData {
+            block_ticks: ChunkTickScheduler::from_iter(saved.block_ticks.to_vec()),
+            fluid_ticks: ChunkTickScheduler::from_iter(fluid_ticks),
+            inhabited_time: AtomicU64::new(saved.inhabited_time.load(Ordering::Relaxed)),
+            custom_data: Mutex::new(clone(&saved.custom_data)),
+            preserved_tags: Mutex::new(clone(&saved.preserved_tags)),
+            structure_spawn_bounds: saved
+                .structure_spawn_bounds
+                .get()
+                .cloned()
+                .map_or(chunk.structure_spawn_bounds, std::sync::OnceLock::from),
+            ..chunk
+        }
+    }
+
     pub fn upgrade_to_level_chunk(
         &mut self,
         dimension: &Dimension,
@@ -372,6 +397,10 @@ impl Chunk {
             structure_spawn_bounds,
         };
 
+        let chunk = match &proto_chunk.saved_chunk {
+            Some(saved) => Self::saved_level_chunk(saved, chunk),
+            None => chunk,
+        };
         *self = Self::Level(Arc::new(chunk));
     }
 }

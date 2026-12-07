@@ -38,6 +38,9 @@ mod zstd;
 /// Root tags `internal_from_bytes` consumes or `internal_to_bytes` regenerates.
 /// Everything else a chunk carries is data this server does not model, and it
 /// rides through a load/save cycle untouched rather than being dropped.
+/// Pump chunk flag: sections of uniform light are saved too. Chunks saved before lost them.
+const PUMP_FLAG_UNIFORM_LIGHT_SAVED: u8 = 1 << 6;
+
 const MODELLED_ROOT_TAGS: &[&str] = &[
     "DataVersion",
     "xPos",
@@ -68,7 +71,10 @@ fn preserved_root_tags(root_tag: &NbtCompound) -> NbtCompound {
 impl SingleChunkDataSerializer for ChunkData {
     #[inline]
     fn from_bytes(bytes: &Bytes, pos: Vector2<i32>) -> Result<Self, ChunkReadingError> {
-        Self::internal_from_bytes(bytes, pos).map_err(ChunkReadingError::ParsingError)
+        let chunk =
+            Self::internal_from_bytes(bytes, pos).map_err(ChunkReadingError::ParsingError)?;
+        chunk.prime_missing_heightmaps();
+        Ok(chunk)
     }
 
     #[inline]
@@ -318,6 +324,7 @@ impl ChunkData {
             (i32::from(max_y_section) - i32::from(min_y_section) + 1).max(0) as usize;
         let mut block_lights = vec![LightContainer::Empty(0); section_count];
         let mut sky_lights = vec![LightContainer::Empty(0); section_count];
+        let mut saved_sky_light = vec![false; section_count];
         let mut block_palettes = vec![BlockPalette::default(); section_count];
         let mut biome_palettes = vec![BiomePalette::default(); section_count];
 
@@ -365,9 +372,12 @@ impl ChunkData {
                     block_lights[index] = block_light
                         .filter(|data| data.len() == LightContainer::ARRAY_SIZE)
                         .map_or(LightContainer::Empty(0), LightContainer::Full);
-                    sky_lights[index] = sky_light
-                        .filter(|data| data.len() == LightContainer::ARRAY_SIZE)
-                        .map_or(LightContainer::Empty(0), LightContainer::Full);
+                    if let Some(data) =
+                        sky_light.filter(|data| data.len() == LightContainer::ARRAY_SIZE)
+                    {
+                        sky_lights[index] = LightContainer::Full(data);
+                        saved_sky_light[index] = true;
+                    }
 
                     if let Some(bs_compound) = section_compound.get_compound("block_states") {
                         let data = bs_compound
@@ -400,6 +410,11 @@ impl ChunkData {
                     }
                 }
             }
+        }
+
+        // Dimensions without sky light save none at all; leave those dark.
+        if saved_sky_light.contains(&true) {
+            LightContainer::fill_missing_sky_light(&mut sky_lights, &saved_sky_light);
         }
 
         // Assemble the LightEngine
@@ -527,13 +542,6 @@ impl ChunkData {
     #[allow(clippy::too_many_lines)]
     pub fn internal_to_bytes(&self) -> Bytes {
         use pumpkin_nbt::tag::NbtTag;
-
-        fn extract_light_ref(light: Option<&LightContainer>) -> Option<&[u8]> {
-            match light {
-                Some(LightContainer::Full(data)) => Some(data.as_ref()),
-                _ => None,
-            }
-        }
 
         let is_light_correct = self
             .light_populated
@@ -676,13 +684,21 @@ impl ChunkData {
             section_comp.put_compound("biomes", b_comp);
 
             // block_light
-            if let Some(light_data) = extract_light_ref(light_lock.block_light.get(i)) {
+            if let Some(light_data) = light_lock
+                .block_light
+                .get(i)
+                .and_then(LightContainer::saved_bytes)
+            {
                 let bytes: Box<[i8]> = light_data.iter().map(|&x| x as i8).collect();
                 section_comp.put("BlockLight", NbtTag::ByteArray(bytes));
             }
 
             // sky_light
-            if let Some(light_data) = extract_light_ref(light_lock.sky_light.get(i)) {
+            if let Some(light_data) = light_lock
+                .sky_light
+                .get(i)
+                .and_then(LightContainer::saved_bytes)
+            {
                 let bytes: Box<[i8]> = light_data.iter().map(|&x| x as i8).collect();
                 section_comp.put("SkyLight", NbtTag::ByteArray(bytes));
             }
@@ -813,6 +829,7 @@ impl ChunkData {
         if has_preserved {
             flags |= 1 << 5;
         }
+        flags |= PUMP_FLAG_UNIFORM_LIGHT_SAVED;
 
         let status_u8 = match self.status {
             ChunkStatus::Empty => 0,
@@ -849,18 +866,14 @@ impl ChunkData {
             block_lock[i].write_pump_binary(&mut out);
             biome_lock[i].write_pump_binary(&mut out);
 
-            let bl = match light_lock.block_light.get(i) {
-                Some(LightContainer::Full(data)) if data.len() == LightContainer::ARRAY_SIZE => {
-                    Some(data.as_ref())
-                }
-                _ => None,
-            };
-            let sl = match light_lock.sky_light.get(i) {
-                Some(LightContainer::Full(data)) if data.len() == LightContainer::ARRAY_SIZE => {
-                    Some(data.as_ref())
-                }
-                _ => None,
-            };
+            let bl = light_lock
+                .block_light
+                .get(i)
+                .and_then(LightContainer::saved_bytes);
+            let sl = light_lock
+                .sky_light
+                .get(i)
+                .and_then(LightContainer::saved_bytes);
             let mut light_flags = 0u8;
             if bl.is_some() {
                 light_flags |= 1;
@@ -870,10 +883,10 @@ impl ChunkData {
             }
             out.put_u8(light_flags);
             if let Some(data) = bl {
-                out.extend_from_slice(data);
+                out.extend_from_slice(&data);
             }
             if let Some(data) = sl {
-                out.extend_from_slice(data);
+                out.extend_from_slice(&data);
             }
         }
 
@@ -973,7 +986,8 @@ impl ChunkData {
             9 => ChunkStatus::Full,
             _ => ChunkStatus::Empty,
         };
-        let light_correct = (flags & 1) != 0;
+        // Older saves dropped sections of uniform light, so their light can't be trusted.
+        let light_correct = (flags & 1) != 0 && (flags & PUMP_FLAG_UNIFORM_LIGHT_SAVED) != 0;
 
         let read_heightmap =
             |buf: &mut &[u8], present: bool| -> Result<Option<Box<[i64]>>, ChunkParsingError> {
@@ -1421,6 +1435,7 @@ pub enum LightContainer {
 
 impl LightContainer {
     pub const DIM: usize = 16;
+    const MAX_LIGHT: u8 = 15;
     pub const ARRAY_SIZE: usize = Self::DIM * Self::DIM * Self::DIM / 2;
 
     #[must_use]
@@ -1521,6 +1536,51 @@ impl LightContainer {
     #[inline]
     pub fn fill(&mut self, value: u8) {
         *self = Self::new_filled(value);
+    }
+
+    /// The nibble array to save, `None` for a section that is all dark. A uniform section is
+    /// written out in full so its level survives a reload.
+    #[must_use]
+    pub fn saved_bytes(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Self::Full(data) if data.len() == Self::ARRAY_SIZE => {
+                Some(std::borrow::Cow::Borrowed(data.as_ref()))
+            }
+            Self::Full(_) | Self::Empty(0) => None,
+            Self::Empty(value) => Some(std::borrow::Cow::Owned(vec![
+                value << 4 | value;
+                Self::ARRAY_SIZE
+            ])),
+        }
+    }
+
+    /// Vanilla `SkyLightSectionStorage.getLightValue` for sections saved without sky light:
+    /// a column takes the level at the bottom of the nearest saved section above it, or full
+    /// sky light when there is none.
+    pub fn fill_missing_sky_light(sky_light: &mut [Self], saved: &[bool]) {
+        let mut above: Option<Self> = None;
+        for index in (0..sky_light.len()).rev() {
+            if saved.get(index).copied().unwrap_or(false) {
+                above = Some(sky_light[index].clone());
+                continue;
+            }
+            let filled = above
+                .as_ref()
+                .map_or(Self::Empty(Self::MAX_LIGHT), |section| {
+                    let mut filled = Self::Empty(0);
+                    for z in 0..Self::DIM {
+                        for x in 0..Self::DIM {
+                            let level = section.get(x, 0, z);
+                            for y in 0..Self::DIM {
+                                filled.set(x, y, z, level);
+                            }
+                        }
+                    }
+                    filled
+                });
+            sky_light[index] = filled.clone();
+            above = Some(filled);
+        }
     }
 }
 
@@ -1828,5 +1888,99 @@ mod tests {
             reloaded.root_tag.get_int("DataVersion"),
             Some(WORLD_DATA_VERSION)
         );
+    }
+
+    /// Open sky and a uniformly lit section are stored as `Empty`; a reload used to read
+    /// them back as darkness.
+    #[test]
+    fn uniform_light_sections_survive_pump_round_trip() {
+        use crate::chunk::ChunkData;
+        use pumpkin_util::math::vector2::Vector2;
+
+        let chunk = ChunkData::empty(0, 0);
+        chunk.light_populated.store(true, Ordering::Relaxed);
+        let mut light = chunk.light_engine.lock().unwrap();
+        let sections = chunk.section.count;
+        light.sky_light = (0..sections).map(|_| LightContainer::Empty(15)).collect();
+        light.block_light = (0..sections).map(|_| LightContainer::Empty(7)).collect();
+        drop(light);
+        let loaded = ChunkData::internal_from_pump_bytes(
+            &chunk.internal_to_pump_bytes(),
+            Vector2::new(0, 0),
+        )
+        .expect("pump chunk parses");
+
+        let light = loaded.light_engine.lock().unwrap();
+        assert!(
+            light
+                .sky_light
+                .iter()
+                .all(|section| section.get(3, 4, 5) == 15)
+        );
+        assert!(
+            light
+                .block_light
+                .iter()
+                .all(|section| section.get(3, 4, 5) == 7)
+        );
+        assert!(loaded.light_populated.load(Ordering::Relaxed));
+    }
+
+    /// Vanilla `primeHeightmaps`: a chunk saved without heightmaps gets them from its blocks.
+    #[test]
+    fn missing_heightmaps_are_primed_on_load() {
+        use crate::chunk::{ChunkData, ChunkHeightmapType};
+        use bytes::Bytes;
+        use pumpkin_util::math::vector2::Vector2;
+
+        let bytes = test_chunk(vec![
+            test_section(-4, "minecraft:stone", true),
+            test_section(0, "minecraft:dirt", true),
+        ])
+        .write();
+        let chunk = <ChunkData as SingleChunkDataSerializer>::from_bytes(
+            &Bytes::from(bytes.to_vec()),
+            Vector2::new(0, 0),
+        )
+        .expect("chunk parses");
+
+        let heightmaps = chunk.heightmap.lock().unwrap();
+        for heightmap in [
+            ChunkHeightmapType::WorldSurface,
+            ChunkHeightmapType::MotionBlocking,
+            ChunkHeightmapType::MotionBlockingNoLeaves,
+        ] {
+            // The test sections fill column x = 0; its top block is dirt at Y 15.
+            assert_eq!(heightmaps.get(heightmap, 0, 9, -64), 15);
+        }
+    }
+
+    /// Vanilla leaves sky light out of sections above the lit ones and of uniform ones below;
+    /// their level comes from the nearest saved section above, or full sky above all of them.
+    #[test]
+    fn anvil_sections_without_sky_light_follow_vanilla() {
+        use crate::chunk::ChunkData;
+        use pumpkin_util::math::vector2::Vector2;
+
+        let mut lit = test_section(0, "minecraft:stone", true);
+        let mut sky = vec![0i8; LightContainer::ARRAY_SIZE];
+        // Level 9 in the bottom layer of section 0, level 2 above it.
+        for (index, byte) in sky.iter_mut().enumerate() {
+            *byte = if index < 128 { 0x99u8 as i8 } else { 0x22 };
+        }
+        lit.put("SkyLight", NbtTag::ByteArray(sky.into_boxed_slice()));
+        let bytes = test_chunk(vec![
+            test_section(-4, "minecraft:stone", true),
+            lit,
+            test_section(4, "minecraft:air", true),
+        ])
+        .write();
+        let chunk = ChunkData::from_bytes(&bytes, Vector2::new(0, 0)).expect("chunk parses");
+
+        let light = chunk.light_engine.lock().unwrap();
+        // Sections are -4..=4; index 4 is section 0.
+        assert_eq!(light.sky_light[8].get(0, 0, 0), 15);
+        assert_eq!(light.sky_light[4].get(0, 5, 0), 2);
+        assert_eq!(light.sky_light[0].get(0, 15, 0), 9);
     }
 }

@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:observer_sees_piston_pushed_block",
+  "max_ticks": 30,
+  "setup_ticks": 0
+}

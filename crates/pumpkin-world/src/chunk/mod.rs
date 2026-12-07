@@ -963,6 +963,40 @@ impl ChunkData {
             .set_relative_block(relative_x, relative_y, relative_z, block_state_id);
     }
 
+    /// Vanilla `Heightmap.primeHeightmaps` on load: heightmaps the save left out are worked out
+    /// from the blocks, once the chunk's blocks are final.
+    pub fn prime_missing_heightmaps(&self) {
+        use crate::chunk_system::chunk_state::StagedChunkEnum;
+
+        if StagedChunkEnum::from(self.status) < StagedChunkEnum::Features {
+            return;
+        }
+        let missing = {
+            let heightmaps = self
+                .heightmap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            heightmaps.world_surface.is_none()
+                || heightmaps.motion_blocking.is_none()
+                || heightmaps.motion_blocking_no_leaves.is_none()
+        };
+        if !missing {
+            return;
+        }
+        let primed = self.calculate_heightmap();
+        let mut heightmaps = self
+            .heightmap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        heightmaps.world_surface = heightmaps.world_surface.take().or(primed.world_surface);
+        heightmaps.motion_blocking = heightmaps.motion_blocking.take().or(primed.motion_blocking);
+        heightmaps.motion_blocking_no_leaves = heightmaps
+            .motion_blocking_no_leaves
+            .take()
+            .or(primed.motion_blocking_no_leaves);
+        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     //TODO: Tracking heightmaps update.
     pub fn calculate_heightmap(&self) -> ChunkHeightmaps {
         let highest_non_empty_subchunk = self.get_highest_non_empty_subchunk();

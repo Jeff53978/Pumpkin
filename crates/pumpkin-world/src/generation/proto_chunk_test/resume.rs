@@ -344,3 +344,72 @@ fn blocks_and_ocean_floor_survive_chunk_data_resume() {
     );
     assert_eq!(resumed.flat_ocean_floor_height_map, expected_ocean_floor);
 }
+
+/// Relighting a saved chunk goes through a proto chunk; only its light may change.
+#[test]
+fn relit_chunk_keeps_saved_data() {
+    use crate::chunk_system::chunk_state::Chunk;
+    use crate::tick::{ScheduledTick, TickPriority};
+    use pumpkin_config::lighting::LightingEngineConfig;
+    use pumpkin_data::Block;
+    use pumpkin_util::math::position::BlockPos;
+    use std::sync::atomic::Ordering;
+
+    let world_gen = get_world_gen(
+        Seed(7),
+        Dimension::OVERWORLD,
+        false,
+        Vec::new(),
+        String::new(),
+    );
+    let mut staged = Chunk::Proto(Box::new(ProtoChunk::new(0, 0, &world_gen)));
+    staged.upgrade_to_level_chunk(&Dimension::OVERWORLD, &LightingEngineConfig::Default);
+    let Chunk::Level(saved) = staged else {
+        unreachable!()
+    };
+    saved.inhabited_time.store(1234, Ordering::Relaxed);
+    saved.custom_data.lock().unwrap().put_int("plugin_value", 5);
+    saved
+        .preserved_tags
+        .lock()
+        .unwrap()
+        .put_int("PostProcessing", 1);
+    saved.block_ticks.schedule_tick(
+        &ScheduledTick {
+            delay: 3,
+            priority: TickPriority::Normal,
+            position: BlockPos::new(1, 64, 1),
+            value: &Block::SAND,
+        },
+        0,
+    );
+
+    let mut proto = ProtoChunk::from_chunk_data(&saved, &world_gen);
+    proto.stage = StagedChunkEnum::Full;
+    proto.saved_chunk = Some(saved);
+    let mut relit = Chunk::Proto(Box::new(proto));
+    relit.upgrade_to_level_chunk(&Dimension::OVERWORLD, &LightingEngineConfig::Default);
+    let Chunk::Level(relit) = relit else {
+        unreachable!()
+    };
+
+    assert_eq!(relit.inhabited_time.load(Ordering::Relaxed), 1234);
+    assert_eq!(
+        relit.custom_data.lock().unwrap().get_int("plugin_value"),
+        Some(5)
+    );
+    assert_eq!(
+        relit
+            .preserved_tags
+            .lock()
+            .unwrap()
+            .get_int("PostProcessing"),
+        Some(1)
+    );
+    assert!(
+        relit
+            .block_ticks
+            .is_scheduled(BlockPos::new(1, 64, 1), &Block::SAND)
+    );
+    assert!(relit.light_populated.load(Ordering::Relaxed));
+}

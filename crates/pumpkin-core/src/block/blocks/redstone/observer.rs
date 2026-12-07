@@ -82,7 +82,7 @@ impl BlockBehaviour for ObserverBlock {
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
-        if args.old_state_id != args.state_id {
+        if Block::from_state_id(args.old_state_id) != args.block {
             let mut props = ObserverLikeProperties::from_state_id(args.state_id);
             if props.powered
                 && !args
@@ -93,7 +93,10 @@ impl BlockBehaviour for ObserverBlock {
                 args.world.set_block_state(
                     args.position,
                     props.to_state_id(args.block),
-                    BlockFlags::NOTIFY_LISTENERS | BlockFlags::FORCE_STATE,
+                    // Vanilla flags 18.
+                    BlockFlags::NOTIFY_LISTENERS
+                        | BlockFlags::FORCE_STATE
+                        | BlockFlags::UPDATE_KNOWN_SHAPE,
                 );
                 Self::update_neighbors(args.world, args.block, args.position, props);
             }

@@ -1,6 +1,8 @@
 use pumpkin_data::{
     Block, BlockStateId,
-    block_properties::{Facing, RedstoneOreLikeProperties, StickyPistonLikeProperties},
+    block_properties::{
+        Facing, ObserverLikeProperties, RedstoneOreLikeProperties, StickyPistonLikeProperties,
+    },
 };
 use pumpkin_gametest::{GameTestContext, GameTestResult};
 use pumpkin_util::math::position::BlockPos;
@@ -365,6 +367,45 @@ pub(super) async fn test_sticky_piston_pulls_redstone_block_cuts_power(
                 !lit,
                 "Expected lamp to turn off after sticky piston retracted redstone_block",
             )
+        })
+        .then_succeed();
+    Ok(())
+}
+
+/// Flying machines rely on this: a block moved by a piston updates the shapes around where it
+/// lands, so an observer facing that spot fires.
+pub(super) async fn test_observer_sees_piston_pushed_block(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(7, 5, 3).await?;
+    test.build_floor(7, 3, &Block::STONE).await?;
+    let piston = BlockPos::new(1, 1, 1);
+    let observer = BlockPos::new(3, 2, 1);
+    let output_piston = BlockPos::new(3, 3, 1);
+    let diamond = BlockPos::new(4, 3, 1);
+
+    test.set_block(&piston, piston_state(&Block::PISTON, Facing::East))
+        .await?;
+    test.set_block_default(&BlockPos::new(2, 1, 1), &Block::GOLD_BLOCK)
+        .await?;
+    let mut observer_props = ObserverLikeProperties::default(&Block::OBSERVER);
+    observer_props.facing = Facing::Down;
+    test.set_block(&observer, observer_props.to_state_id(&Block::OBSERVER))
+        .await?;
+    test.set_block(&output_piston, piston_state(&Block::PISTON, Facing::East))
+        .await?;
+    test.set_block_default(&diamond, &Block::DIAMOND_BLOCK)
+        .await?;
+    test.set_block_default(&BlockPos::new(0, 1, 1), &Block::REDSTONE_BLOCK)
+        .await?;
+
+    test.start_sequence()
+        .then_idle(16)
+        .then_execute(move |test| async move {
+            test.assert_block_present(&BlockPos::new(3, 1, 1), &Block::GOLD_BLOCK)
+                .await?;
+            test.assert_block_present(&BlockPos::new(5, 3, 1), &Block::DIAMOND_BLOCK)
+                .await
         })
         .then_succeed();
     Ok(())

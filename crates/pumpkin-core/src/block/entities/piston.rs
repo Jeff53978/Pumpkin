@@ -254,9 +254,11 @@ impl BlockEntity for PistonBlockEntity {
                     world.set_block_state(
                         &pos,
                         moved.id,
+                        // Vanilla flags 340.
                         BlockFlags::FORCE_STATE
                             | BlockFlags::MOVED
-                            | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
+                            | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
+                            | BlockFlags::UPDATE_KNOWN_SHAPE,
                     );
                     world.break_block(&pos, None, BlockFlags::NOTIFY_ALL);
                 } else {

@@ -171,6 +171,9 @@ pub struct ProtoChunk {
     pub(crate) surface_height_cache: FxHashMap<u64, i32>,
     pub(crate) aquifer_sampler:
         Option<Box<crate::generation::noise::aquifer_sampler::WorldAquiferSampler>>,
+    /// The saved chunk this proto chunk was loaded from. Finishing the chunk keeps the saved
+    /// ticks and map data, and does not spawn its mobs a second time.
+    pub(crate) saved_chunk: Option<Arc<ChunkData>>,
 }
 
 pub struct TerrainCache {
@@ -291,6 +294,7 @@ impl ProtoChunk {
             fluid_ticks: Vec::new(),
             surface_height_cache: FxHashMap::default(),
             aquifer_sampler: None,
+            saved_chunk: None,
         }
     }
 
@@ -1172,6 +1176,16 @@ impl ProtoChunk {
         );
         let x = chunk.x;
         let z = chunk.z;
+
+        // A saved chunk that is only being lit again already had its mobs.
+        if chunk
+            .saved_chunk
+            .as_ref()
+            .is_some_and(|saved| StagedChunkEnum::from(saved.status) >= StagedChunkEnum::Spawn)
+        {
+            cache.get_center_chunk_mut().stage = StagedChunkEnum::Spawn;
+            return;
+        }
 
         block_registry.spawn_mobs_for_chunk_generation(cache, biome, x, z);
 

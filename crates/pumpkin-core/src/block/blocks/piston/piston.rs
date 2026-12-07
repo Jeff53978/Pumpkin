@@ -205,7 +205,9 @@ impl PistonBlock {
         world.set_block_state(
             pos,
             props.to_state_id(&Block::MOVING_PISTON),
-            BlockFlags::FORCE_STATE | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
+            BlockFlags::FORCE_STATE
+                | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
+                | BlockFlags::UPDATE_KNOWN_SHAPE,
         );
 
         let mut props = PistonProps::default(block);
@@ -354,10 +356,13 @@ fn move_piston(
 ) -> bool {
     let extended_pos = block_pos.offset(dir.to_offset());
     if !extend && world.get_block(&extended_pos) == &Block::PISTON_HEAD {
+        // Vanilla flags 276.
         world.set_block_state(
             &extended_pos,
             Block::AIR.default_state.id,
-            BlockFlags::FORCE_STATE | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK,
+            BlockFlags::FORCE_STATE
+                | BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK
+                | BlockFlags::UPDATE_KNOWN_SHAPE,
         );
     }
     let mut handler = PistonHandler::new(world, *block_pos, dir, extend);
@@ -457,7 +462,11 @@ fn move_piston(
         world.set_block_state(
             &pos,
             air_state,
-            BlockFlags::NOTIFY_LISTENERS | BlockFlags::FORCE_STATE | BlockFlags::MOVED,
+            // Vanilla flags 82: the shape updates follow below, once every block is gone.
+            BlockFlags::NOTIFY_LISTENERS
+                | BlockFlags::FORCE_STATE
+                | BlockFlags::MOVED
+                | BlockFlags::UPDATE_KNOWN_SHAPE,
         );
     }
 

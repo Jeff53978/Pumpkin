@@ -51,6 +51,7 @@ impl Behavior for VillagerPanicTrigger {
     }
 
     fn tick(&mut self, tick: &mut BrainTick<'_>) {
+        tracing::warn!("DBG panic tick time={}", tick.time);
         if tick.time % 100 == 0
             && let Some(villager) = tick.mob.cast_any().downcast_ref::<VillagerEntity>()
         {
