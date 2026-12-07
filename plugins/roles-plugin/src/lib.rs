@@ -58,6 +58,8 @@ struct Config {
     chat_color_permission: String,
     /// Chat prefix of messages from this plugin.
     message_prefix: String,
+    /// World of the hub. Chat stays on its own side, hub or survival, like the old per-server chat.
+    hub_world: String,
     /// Resource pack characters usable as `:name:` in every prefix and format.
     glyphs: BTreeMap<String, String>,
 }
@@ -74,6 +76,7 @@ impl Default for Config {
             tab_update_ticks: 20,
             chat_color_permission: format!("{PLUGIN_NAME}:chat.color"),
             message_prefix: "&5&l✦ &dRollen &8» &7".into(),
+            hub_world: "hub".into(),
             // The OWNER and ADMIN badges of the Flamex SMP panels pack.
             glyphs: BTreeMap::from([
                 ("owner".into(), "\u{E004}".into()),
@@ -634,7 +637,13 @@ impl EventHandler<PlayerChatEvent> for ChatHandler {
             .add_child(fill(after));
         info!("<{}> {}", name, event.message);
         let json = line.to_json();
-        for recipient in server.get_all_players() {
+        let in_hub = |other: &Player| other.get_world().get_name() == config.hub_world;
+        let sender_in_hub = in_hub(player);
+        for recipient in server
+            .get_all_players()
+            .into_iter()
+            .filter(|recipient| in_hub(recipient) == sender_in_hub)
+        {
             match TextComponent::from_json(&json) {
                 Ok(line) => recipient.send_system_message(line, false),
                 Err(error) => warn!(%error, "Could not build a chat line"),
