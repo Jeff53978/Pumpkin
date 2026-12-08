@@ -755,7 +755,11 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
     ) -> wasmtime::Result<bool> {
         let world_ref = self.get(&world)?;
         let pos = pumpkin_util::math::vector2::Vector2::new(x, z);
-        Ok(world_ref.forced_chunks.lock_ignore_poison().contains(&pos))
+        Ok(world_ref.forced_chunks.lock_ignore_poison().contains(&pos)
+            || world_ref
+                .plugin_chunk_tickets
+                .lock_ignore_poison()
+                .contains(&pos))
     }
 
     fn set_chunk_force_loaded(
@@ -766,26 +770,7 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
         forced: bool,
     ) -> wasmtime::Result<()> {
         let world_ref = self.get(&world)?.clone();
-        let pos = pumpkin_util::math::vector2::Vector2::new(x, z);
-        let changed = {
-            let mut forced_chunks = world_ref.forced_chunks.lock_ignore_poison();
-            if forced {
-                forced_chunks.insert(pos)
-            } else {
-                forced_chunks.remove(&pos)
-            }
-        };
-        if changed {
-            let mut loading = world_ref.level.chunk_loading.lock_ignore_poison();
-            if forced {
-                loading.add_force_ticket(pos);
-            } else {
-                loading.remove_force_ticket(pos);
-            }
-            loading.send_change();
-            // `World::tick` rebuilds the active chunk set at the start of every tick. Doing it
-            // here too made each call clone the whole forced set, so bulk forcing was quadratic.
-        }
+        world_ref.set_plugin_chunk_ticket(pumpkin_util::math::vector2::Vector2::new(x, z), forced);
         Ok(())
     }
 
@@ -794,7 +779,14 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
         world: Resource<World>,
     ) -> wasmtime::Result<Vec<(i32, i32)>> {
         let world_ref = self.get(&world)?;
-        let forced = world_ref.forced_chunks.lock_ignore_poison();
+        let mut forced = world_ref.forced_chunks.lock_ignore_poison().clone();
+        forced.extend(
+            world_ref
+                .plugin_chunk_tickets
+                .lock_ignore_poison()
+                .iter()
+                .copied(),
+        );
         Ok(forced.iter().map(|pos| (pos.x, pos.y)).collect())
     }
 
@@ -2248,7 +2240,11 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
             return Ok(false);
         };
         let pos = pumpkin_util::math::vector2::Vector2::new(chunk_data.x, chunk_data.z);
-        Ok(world.forced_chunks.lock_ignore_poison().contains(&pos))
+        Ok(world.forced_chunks.lock_ignore_poison().contains(&pos)
+            || world
+                .plugin_chunk_tickets
+                .lock_ignore_poison()
+                .contains(&pos))
     }
 
     fn set_force_loaded(
@@ -2260,26 +2256,10 @@ impl pumpkin::plugin::world::HostChunk for PluginHostState {
         let Some(chunk_data) = chunk_data.upgrade() else {
             return Err(wasmtime::Error::msg("Chunk unloaded"));
         };
-        let pos = pumpkin_util::math::vector2::Vector2::new(chunk_data.x, chunk_data.z);
-        let changed = {
-            let mut forced_chunks = world.forced_chunks.lock_ignore_poison();
-            if forced {
-                forced_chunks.insert(pos)
-            } else {
-                forced_chunks.remove(&pos)
-            }
-        };
-        if changed {
-            let mut loading = world.level.chunk_loading.lock_ignore_poison();
-            if forced {
-                loading.add_force_ticket(pos);
-            } else {
-                loading.remove_force_ticket(pos);
-            }
-            loading.send_change();
-            // `World::tick` rebuilds the active chunk set at the start of every tick. Doing it
-            // here too made each call clone the whole forced set, so bulk forcing was quadratic.
-        }
+        world.set_plugin_chunk_ticket(
+            pumpkin_util::math::vector2::Vector2::new(chunk_data.x, chunk_data.z),
+            forced,
+        );
         Ok(())
     }
 

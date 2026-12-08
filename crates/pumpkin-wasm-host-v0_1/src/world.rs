@@ -639,33 +639,7 @@ impl pumpkin::plugin::world::HostWorld for PluginHostState {
         forced: bool,
     ) -> wasmtime::Result<()> {
         let world_ref = self.get(&world)?.clone();
-        let pos = pumpkin_util::math::vector2::Vector2::new(x, z);
-        let changed = {
-            let mut forced_chunks = world_ref
-                .forced_chunks
-                .lock()
-                .map_err(|_| wasmtime::Error::msg("Forced chunk lock poisoned"))?;
-            if forced {
-                forced_chunks.insert(pos)
-            } else {
-                forced_chunks.remove(&pos)
-            }
-        };
-        if changed {
-            let mut loading = world_ref
-                .level
-                .chunk_loading
-                .lock()
-                .map_err(|_| wasmtime::Error::msg("Chunk loading lock poisoned"))?;
-            if forced {
-                loading.add_force_ticket(pos);
-            } else {
-                loading.remove_force_ticket(pos);
-            }
-            loading.send_change();
-            // `World::tick` rebuilds the active chunk set at the start of every tick. Doing it
-            // here too made each call clone the whole forced set, so bulk forcing was quadratic.
-        }
+        world_ref.set_plugin_chunk_ticket(pumpkin_util::math::vector2::Vector2::new(x, z), forced);
         Ok(())
     }
 

@@ -366,6 +366,9 @@ pub struct World {
     pub forced_chunks: std::sync::Mutex<FxHashSet<Vector2<i32>>>,
     /// `GameTest` force leases, separate from persistent `/forceload` chunks.
     pub(crate) game_test_forced_chunks: std::sync::Mutex<FxHashMap<Vector2<i32>, usize>>,
+    /// Plugin load tickets: they keep a chunk loaded but, unlike `/forceload`, neither make it
+    /// ticking nor get saved.
+    pub plugin_chunk_tickets: std::sync::Mutex<FxHashSet<Vector2<i32>>>,
     /// Block entities indexed by chunk, so ticking only visits the currently
     /// active chunks instead of scanning every loaded block entity each tick.
     pub block_entities: DashMap<Vector2<i32>, FxHashMap<BlockPos, Arc<dyn BlockEntity>>>,
@@ -567,6 +570,7 @@ impl World {
             pending_forced_entity_chunks: std::sync::Mutex::new(FxHashSet::default()),
             forced_chunks: std::sync::Mutex::new(forced_chunks),
             game_test_forced_chunks: std::sync::Mutex::new(FxHashMap::default()),
+            plugin_chunk_tickets: std::sync::Mutex::new(FxHashSet::default()),
             server,
             block_entities: DashMap::new(),
             block_entity_order: DashMap::new(),
@@ -8671,6 +8675,34 @@ impl World {
             crate::plugin::api::events::world::world_load::WorldUnloadEvent::new(self.clone());
         if let Some(server) = self.server.upgrade() {
             server.plugin_manager.fire(&server, event).await;
+        }
+    }
+
+    /// Adds or removes a plugin's load ticket for a chunk.
+    pub fn set_plugin_chunk_ticket(&self, pos: Vector2<i32>, loaded: bool) {
+        let changed = {
+            let mut tickets = self
+                .plugin_chunk_tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if loaded {
+                tickets.insert(pos)
+            } else {
+                tickets.remove(&pos)
+            }
+        };
+        if changed {
+            let mut loading = self
+                .level
+                .chunk_loading
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if loaded {
+                loading.add_force_ticket(pos);
+            } else {
+                loading.remove_force_ticket(pos);
+            }
+            loading.send_change();
         }
     }
 
