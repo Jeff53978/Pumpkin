@@ -24,6 +24,42 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
 
+/// How far below the tick thread the generation threads run (Linux `nice` steps).
+#[cfg(target_os = "linux")]
+const GENERATION_THREAD_NICE: libc::c_int = 5;
+
+/// One generation pool for all worlds. A pool per world put several times the CPU count
+/// of generation threads next to the tick thread once more than one world was generating.
+fn shared_generation_pool() -> (Arc<rayon::ThreadPool>, usize) {
+    static POOL: std::sync::OnceLock<(Arc<rayon::ThreadPool>, usize)> = std::sync::OnceLock::new();
+    let (pool, threads) = POOL.get_or_init(|| {
+        let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let gen_threads = cpus.saturating_sub(1).clamp(2, 32);
+        info!("Chunk generation pool using {gen_threads} of {cpus} available CPUs");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(gen_threads)
+            .thread_name(|i| format!("ChunkGen-{i}"))
+            .start_handler(|_| {
+                #[cfg(target_os = "linux")]
+                lower_generation_thread_priority();
+            })
+            .build()
+            .expect("Failed to build Chunk Generation ThreadPool");
+        (Arc::new(pool), gen_threads)
+    });
+    (pool.clone(), *threads)
+}
+
+/// Lets the tick thread win the CPU over world generation when they compete.
+#[cfg(target_os = "linux")]
+fn lower_generation_thread_priority() {
+    // SAFETY: `setpriority` takes no pointers; on Linux `PRIO_PROCESS` with id 0 targets the
+    // calling thread only.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, GENERATION_THREAD_NICE);
+    }
+}
+
 /// Minimum time between the dependency garbage collections that level changes cause. Level
 /// changes arrive per ticket change, so this batches them to one tick.
 const DEPENDENCY_GC_INTERVAL: Duration = Duration::from_millis(50);
@@ -222,16 +258,7 @@ impl GenerationSchedule {
             io_lock.clone(),
         ));
 
-        let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let gen_threads = cpus.saturating_sub(1).clamp(2, 32);
-        info!("Chunk generation pool using {gen_threads} of {cpus} available CPUs");
-        let generation_pool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(gen_threads)
-                .thread_name(|i| format!("ChunkGen-{i}"))
-                .build()
-                .expect("Failed to build Chunk Generation ThreadPool"),
-        );
+        let (generation_pool, gen_threads) = shared_generation_pool();
         let max_in_flight = (gen_threads * 2) as u16;
 
         let level_sched = level;
