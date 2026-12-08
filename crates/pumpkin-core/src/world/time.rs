@@ -125,9 +125,10 @@ impl LevelTime {
         };
 
         let (total_ticks, partial_tick, rate) = self.pack_network_state(advance_time);
+        let game_time = world.client_game_time();
 
         world.broadcast_editioned(
-            &CUpdateTime::new_clock(self.world_age, 0, total_ticks, partial_tick, rate),
+            &CUpdateTime::new_clock(game_time, 0, total_ticks, partial_tick, rate),
             &CSetTime::new(self.time_of_day as _), // TODO do we need to tell bedrock that time is frozen?
         );
     }

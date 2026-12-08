@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crossbeam::atomic::AtomicCell;
+use pumpkin_data::block_properties::{PistonHeadLikeProperties, PistonType};
 use pumpkin_data::{Block, BlockDirection, BlockState};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
@@ -98,36 +99,64 @@ impl PistonBlockEntity {
         )
     }
 
-    /// Ports vanilla `PistonBlockEntity.pushEntities`: pushes entities whose
-    /// bounding box intersects the moving block's swept volume during this tick.
+    /// Vanilla `getCollisionRelatedBlockState`: a retracting piston base pushes with its
+    /// head's shape, everything else with the moved block's own collision shape.
+    fn collision_related_state(&self) -> &'static BlockState {
+        let moved_block = Block::from_state_id(self.pushed_block_state.id);
+        if !self.extending
+            && self.source
+            && (moved_block == &Block::PISTON || moved_block == &Block::STICKY_PISTON)
+        {
+            let mut head = PistonHeadLikeProperties::default(&Block::PISTON_HEAD);
+            head.short = self.last_progress.load() > 0.25;
+            head.r#type = if moved_block == &Block::STICKY_PISTON {
+                PistonType::Sticky
+            } else {
+                PistonType::Normal
+            };
+            head.facing = PistonProps::from_state_id(self.pushed_block_state.id).facing;
+            return BlockState::from_id(head.to_state_id(&Block::PISTON_HEAD));
+        }
+        self.pushed_block_state
+    }
+
+    /// Vanilla `PistonMath.getMovementArea`: the slab the leading face sweeps this tick.
+    fn movement_area(aabb: BoundingBox, dir: BlockDirection, delta: f64) -> BoundingBox {
+        let (mut min, mut max) = (aabb.min, aabb.max);
+        match dir {
+            BlockDirection::West => (min.x, max.x) = (aabb.min.x - delta, aabb.min.x),
+            BlockDirection::East => (min.x, max.x) = (aabb.max.x, aabb.max.x + delta),
+            BlockDirection::Down => (min.y, max.y) = (aabb.min.y - delta, aabb.min.y),
+            BlockDirection::Up => (min.y, max.y) = (aabb.max.y, aabb.max.y + delta),
+            BlockDirection::North => (min.z, max.z) = (aabb.min.z - delta, aabb.min.z),
+            BlockDirection::South => (min.z, max.z) = (aabb.max.z, aabb.max.z + delta),
+        }
+        BoundingBox::new(min, max)
+    }
+
+    /// Vanilla `PistonMovingBlockEntity.moveCollidedEntities`.
     fn push_entities(&self, world: &Arc<World>, new_progress: f32) {
         let last = self.last_progress.load();
         let delta = f64::from(new_progress - last);
         if delta <= 0.0 {
             return;
         }
+        let pos = self.position;
+        let offset = Self::dir_vec(self.facing, f64::from(self.amount_extended(last)));
+        // Blocks without a collision shape, such as rails, push nothing.
+        let shapes: Vec<BoundingBox> = self
+            .collision_related_state()
+            .get_block_collision_shapes_at(&pos)
+            .map(|shape| shape.at_pos(pos).shift(offset))
+            .collect();
+        let Some(bounds) = shapes.iter().copied().reduce(|a, b| a.minmax(&b)) else {
+            return;
+        };
 
         let motion_dir = self.movement_direction();
-        let amount = f64::from(self.amount_extended(last));
-
-        // Block AABB at the current visual position (start of this tick).
-        // For source=true (the piston head BE), vanilla uses the piston-head
-        // collision shape — a 4-pixel-thick slab at the front face — rather than
-        // the full cube. Without this, the head "sweeps" too much volume and
-        // drags entities (e.g. end crystals) back with it during retraction.
-        let raw_block_aabb = BoundingBox::from_block(&self.position);
-        let block_aabb = if self.source {
-            Self::head_shape_aabb(raw_block_aabb, self.facing)
-        } else {
-            raw_block_aabb
-        }
-        .shift(Self::dir_vec(self.facing, amount));
-
-        // Stretch by motion to get the swept volume (one tick of animation).
-        let motion = Self::dir_vec(motion_dir, delta);
-        let swept = block_aabb.stretch(motion);
-
-        for entity in world.get_entities_at_box(&swept) {
+        let query = Self::movement_area(bounds, motion_dir, delta).minmax(&bounds);
+        let cause_bounce = Block::from_state_id(self.pushed_block_state.id) == &Block::SLIME_BLOCK;
+        for entity in world.get_entities_at_box(&query) {
             let e = entity.get_entity();
             if e.no_physics.load(Ordering::Relaxed) {
                 continue;
@@ -138,7 +167,7 @@ impl PistonBlockEntity {
                 continue;
             }
 
-            if Block::from_state_id(self.pushed_block_state.id) == &Block::SLIME_BLOCK {
+            if cause_bounce {
                 let mut velocity = e.velocity.load();
                 match motion_dir {
                     BlockDirection::East => velocity.x = 1.0,
@@ -152,21 +181,23 @@ impl PistonBlockEntity {
                 e.velocity_dirty.store(true, Ordering::Relaxed);
             }
 
-            let entity_aabb = e.bounding_box.load();
-            let intersection = Self::intersection_size(swept, motion_dir, entity_aabb);
-            if intersection <= 0.0 {
+            let mut push = 0.0f64;
+            for shape in &shapes {
+                let area = Self::movement_area(*shape, motion_dir, delta);
+                let entity_aabb = e.bounding_box.load();
+                if area.intersects(&entity_aabb) {
+                    push = push.max(Self::intersection_size(area, motion_dir, entity_aabb));
+                    if push >= delta {
+                        break;
+                    }
+                }
+            }
+            if push <= 0.0 {
                 continue;
             }
-            let push_amount = intersection.min(delta) + 0.01;
-            Self::move_entity(e, motion_dir, push_amount);
-
-            // For a retracting head, vanilla also shoves the entity OUT of the
-            // piston body cube. Without this, entities get pulled into the
-            // piston and "stick" to it (looks like a sticky-piston drag).
-            // For a retract-head BE, `self.position` already IS the piston
-            // block position (it replaces the piston during animation).
+            Self::move_entity(e, motion_dir, push.min(delta) + 0.01);
             if !self.extending && self.source {
-                Self::push_out_of_piston_body(e, &self.position, motion_dir, delta);
+                Self::push_out_of_piston_body(e, &pos, motion_dir, delta);
             }
         }
     }

@@ -1,7 +1,7 @@
-use pumpkin_data::BlockStateId;
 use pumpkin_data::block_properties::HorizontalFacing;
 use pumpkin_data::block_properties::RailShape;
 use pumpkin_data::fluid::Fluid;
+use pumpkin_data::{Block, BlockStateId};
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_world::tick::TickPriority;
@@ -159,7 +159,25 @@ impl BlockBehaviour for RailBlock {
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
-        update_flanking_rails_shape(args.world, args.block, args.state_id, args.position);
+        // Vanilla `BaseRailBlock.onPlace`: a rail set by a command or a piston connects too.
+        let mut state_id = args.state_id;
+        if Block::from_state_id(args.old_state_id) != args.block {
+            let mut rail_props = RailProperties::new(state_id, args.block);
+            let has_signal = block_receives_redstone_power(args.world, args.position);
+            let shape = compute_curved_rail_shape(
+                args.world,
+                args.position,
+                rail_props.shape(),
+                has_signal,
+            );
+            if shape != rail_props.shape() {
+                rail_props.set_shape(shape);
+                state_id = rail_props.to_state_id(args.block);
+                args.world
+                    .set_block_state(args.position, state_id, BlockFlags::NOTIFY_ALL);
+            }
+        }
+        update_flanking_rails_shape(args.world, args.block, state_id, args.position);
     }
 
     fn get_state_for_neighbor_update(

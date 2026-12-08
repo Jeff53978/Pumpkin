@@ -8,7 +8,20 @@ impl JavaClient {
         player.update_last_action_time();
         match client_status.action_id.0 {
             SClientCommand::PERFORM_RESPAWN => {
-                // Perform respawn
+                // Coming back from the End keeps everything, like vanilla `respawn(player, true)`.
+                match player.won_game.compare_exchange(
+                    Player::WON_GAME_CREDITS,
+                    Player::WON_GAME_RESPAWNING,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        player.respawn_from_end();
+                        return;
+                    }
+                    Err(Player::WON_GAME_RESPAWNING) => return,
+                    Err(_) => {}
+                }
                 if player.living_entity.health.load() > 0.0 {
                     return;
                 }

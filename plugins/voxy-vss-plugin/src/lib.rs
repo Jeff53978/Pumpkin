@@ -144,6 +144,62 @@ struct Session {
     queued: HashSet<(i32, i32)>,
     forced: HashSet<(i32, i32)>,
     forced_queue: VecDeque<(i32, i32)>,
+    /// `world_key` of the world the queue and force tickets belong to.
+    world: Option<String>,
+}
+
+/// Identifies a world for caching and job lookup. Plugin-created worlds share a dimension with
+/// the main world, so they also carry their own name; the main world keeps the bare dimension
+/// so its existing cache stays valid.
+fn world_key(server: &Server, world: &pumpkin_plugin_api::world::World) -> String {
+    let dimension = world.get_dimension();
+    let name = world.get_name();
+    let is_main = server
+        .get_all_worlds()
+        .first()
+        .is_some_and(|main| main.get_name() == name);
+    if is_main {
+        dimension
+    } else {
+        format!("{name}/{dimension}")
+    }
+}
+
+/// Only the main worlds keep a LOD cache. Plugin worlds such as the hub and the flat test
+/// world are cheap to regenerate, and caching their whole LOD radius, one file per column,
+/// filled the disk.
+fn caches_world(key: &str) -> bool {
+    !key.contains('/')
+}
+
+/// Moves a session to the world `key`. Requests and force tickets from another world must not
+/// be answered with this world's chunks, so they are dropped; returns the previous world's
+/// tickets for the caller to release.
+fn enter_world(session: &mut Session, key: &str) -> Option<(String, HashSet<(i32, i32)>)> {
+    if session.world.as_deref() == Some(key) {
+        return None;
+    }
+    let previous = session.world.replace(key.to_owned());
+    session.queue.clear();
+    session.queued.clear();
+    session.forced_queue.clear();
+    let forced = std::mem::take(&mut session.forced);
+    previous.map(|previous| (previous, forced))
+}
+
+fn release_tickets(server: &Server, key: &str, tickets: impl IntoIterator<Item = (i32, i32)>) {
+    if let Some(world) = find_world(server, key) {
+        for (cx, cz) in tickets {
+            world.set_chunk_force_loaded(cx, cz, false);
+        }
+    }
+}
+
+fn find_world(server: &Server, key: &str) -> Option<pumpkin_plugin_api::world::World> {
+    server
+        .get_all_worlds()
+        .into_iter()
+        .find(|world| world_key(server, world) == key)
 }
 
 impl Plugin for VoxyVssPlugin {
@@ -286,6 +342,7 @@ fn register_lod_command(
 /// A server-wide pre-generation area, processed on the tick independently of any player.
 struct PregenJob {
     dimension: String,
+    world: String,
     center: (i32, i32),
     radius: i32,
     total: usize,
@@ -348,7 +405,7 @@ impl CommandHandler for LodCommandHandler {
                     let state = if index == 0 { "running" } else { "queued" };
                     sender.send_message(text(&format!(
                         "[{state}] {} around chunk {} {} radius {}: {}/{} chunks ({:.1}%)",
-                        job.dimension,
+                        job.world,
                         job.center.0,
                         job.center.1,
                         job.radius,
@@ -363,7 +420,7 @@ impl CommandHandler for LodCommandHandler {
                 let cancelled = jobs.len();
                 let worlds = server.get_all_worlds();
                 for job in jobs.drain(..) {
-                    if let Some(world) = worlds.iter().find(|w| w.get_dimension() == job.dimension)
+                    if let Some(world) = worlds.iter().find(|w| world_key(&server, w) == job.world)
                     {
                         for (cx, cz) in job.forced {
                             world.set_chunk_force_loaded(cx, cz, false);
@@ -438,8 +495,9 @@ impl CommandHandler for LodCommandHandler {
                 }
                 let total = pending.len();
                 let dimension = world.get_dimension();
+                let key = world_key(&server, &world);
                 info!(
-                    dimension = %dimension,
+                    world = %key,
                     center_chunk_x = center.0,
                     center_chunk_z = center.1,
                     radius_chunks = radius,
@@ -447,10 +505,11 @@ impl CommandHandler for LodCommandHandler {
                     "Queued Voxy LOD pre-generation"
                 );
                 sender.send_message(text(&format!(
-                    "Queued {total} chunks in {dimension} within {radius} chunks of chunk {} {}. Use /lod status to follow progress.",
+                    "Queued {total} chunks in {key} within {radius} chunks of chunk {} {}. Use /lod status to follow progress.",
                     center.0, center.1
                 )));
                 jobs.push_back(PregenJob {
+                    world: key,
                     dimension,
                     center,
                     radius,
@@ -476,7 +535,7 @@ struct CustomPayloadHandler {
 impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
     fn handle(
         &self,
-        _server: Server,
+        server: Server,
         event: EventData<PlayerCustomPayloadEvent>,
     ) -> EventData<PlayerCustomPayloadEvent> {
         match event.channel.as_str() {
@@ -502,6 +561,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
                             queued: HashSet::new(),
                             forced: HashSet::new(),
                             forced_queue: VecDeque::new(),
+                            world: None,
                         },
                     );
                 }
@@ -538,11 +598,15 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
                         (player_x.floor() as i32).div_euclid(16),
                         (player_z.floor() as i32).div_euclid(16),
                     );
+                    let world = event.player.get_world();
+                    let key = world_key(&server, &world);
                     let mut dropped = 0;
                     let mut stale_tickets = Vec::new();
+                    let mut left = None;
                     if let Ok(mut sessions) = self.sessions.lock()
                         && let Some(session) = sessions.get_mut(&player_name)
                     {
+                        left = enter_world(session, &key);
                         let wanted: HashSet<_> = requests.iter().copied().collect();
                         stale_tickets.extend(
                             session
@@ -584,7 +648,9 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
                             "Replaced Voxy VSS request set"
                         );
                     }
-                    let world = event.player.get_world();
+                    if let Some((previous, forced)) = left {
+                        release_tickets(&server, &previous, forced);
+                    }
                     for (cx, cz) in stale_tickets {
                         world.set_chunk_force_loaded(cx, cz, false);
                     }
@@ -724,7 +790,6 @@ struct TickHandler {
     cache_dir: Arc<PathBuf>,
 }
 
-
 impl EventHandler<ServerTickEndEvent> for TickHandler {
     fn handle(
         &self,
@@ -777,14 +842,17 @@ impl TickHandler {
             };
             let world = player.get_world();
             let dimension = world.get_dimension();
-            let protocol = self
-                .sessions
-                .lock()
-                .ok()
-                .and_then(|sessions| sessions.get(&name).map(|session| session.protocol));
-            let Some(protocol) = protocol else {
+            let key = world_key(server, &world);
+            let session_state = self.sessions.lock().ok().and_then(|mut sessions| {
+                let session = sessions.get_mut(&name)?;
+                Some((session.protocol, enter_world(session, &key)))
+            });
+            let Some((protocol, left)) = session_state else {
                 continue;
             };
+            if let Some((previous, forced)) = left {
+                release_tickets(server, &previous, forced);
+            }
             let Some(java_player) = player.as_java() else {
                 continue;
             };
@@ -813,14 +881,18 @@ impl TickHandler {
                 let (cx, cz) = position;
                 let cache_path = lod_cache_path(
                     &self.cache_dir,
-                    &dimension,
+                    &key,
                     protocol,
                     self.config.data_version,
                     cx,
                     cz,
                 );
                 // A cached column needs no chunk, so check it first to avoid loading chunks and their entities.
-                let cached_column = fs::read(&cache_path).ok();
+                let cached_column = if caches_world(&key) {
+                    fs::read(&cache_path).ok()
+                } else {
+                    None
+                };
                 let chunk = if cached_column.is_some() {
                     None
                 } else {
@@ -890,7 +962,7 @@ impl TickHandler {
                     }
                     continue;
                 };
-                if !cache_hit {
+                if !cache_hit && caches_world(&key) {
                     save_column(&cache_path, &column);
                 }
                 let column_bytes = u64::try_from(column.len()).unwrap_or(u64::MAX);
@@ -926,21 +998,18 @@ impl TickHandler {
         tick_started: std::time::Instant,
         limits: &TickLimits,
     ) -> bool {
-        let Some((dimension, forced)) = self.pregen.lock().ok().and_then(|mut jobs| {
+        let Some((key, dimension, forced)) = self.pregen.lock().ok().and_then(|mut jobs| {
             let job = jobs.front_mut()?;
             Some((
+                job.world.clone(),
                 job.dimension.clone(),
                 job.forced.drain(..).collect::<Vec<_>>(),
             ))
         }) else {
             return false;
         };
-        let Some(world) = server
-            .get_all_worlds()
-            .into_iter()
-            .find(|world| world.get_dimension() == dimension)
-        else {
-            warn!(dimension = %dimension, "World for Voxy LOD pre-generation is gone; dropping the job");
+        let Some(world) = find_world(server, &key) else {
+            warn!(world = %key, "World for Voxy LOD pre-generation is gone; dropping the job");
             if let Ok(mut jobs) = self.pregen.lock() {
                 jobs.pop_front();
             }
@@ -972,7 +1041,7 @@ impl TickHandler {
             }
             checks += 1;
             if let Some(chunk) = world.get_chunk(cx, cz) {
-                self.cache_pregen_column(&chunk, &dimension, cx, cz);
+                self.cache_pregen_column(&chunk, &key, &dimension, cx, cz);
                 world.set_chunk_force_loaded(cx, cz, false);
                 processed += 1;
             } else {
@@ -1000,7 +1069,7 @@ impl TickHandler {
             };
             let (cx, cz) = position;
             if let Some(chunk) = world.get_chunk(cx, cz) {
-                self.cache_pregen_column(&chunk, &dimension, cx, cz);
+                self.cache_pregen_column(&chunk, &key, &dimension, cx, cz);
                 processed += 1;
             } else if in_flight < generation_limit {
                 world.set_chunk_force_loaded(cx, cz, true);
@@ -1021,7 +1090,7 @@ impl TickHandler {
         let mut report = None;
         let finished = self.pregen.lock().ok().and_then(|mut jobs| {
             let job = jobs.front_mut()?;
-            if job.dimension != dimension {
+            if job.world != key {
                 return None;
             }
             job.forced = still_forced;
@@ -1076,10 +1145,14 @@ impl TickHandler {
     fn cache_pregen_column(
         &self,
         chunk: &pumpkin_plugin_api::world::Chunk,
+        key: &str,
         dimension: &str,
         cx: i32,
         cz: i32,
     ) {
+        if !caches_world(key) {
+            return;
+        }
         let Some(sections) = read_column(chunk) else {
             warn!(chunk_x = cx, chunk_z = cz, "Could not read Voxy VSS chunk");
             return;
@@ -1103,7 +1176,7 @@ impl TickHandler {
             };
             let path = lod_cache_path(
                 &self.cache_dir,
-                dimension,
+                key,
                 protocol,
                 self.config.data_version,
                 cx,
@@ -1158,8 +1231,10 @@ thread_local! {
 /// Returns false when the caller should fall back to `fs::write`.
 fn write_in_cached_dir(path: &Path, data: &[u8]) -> bool {
     use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|name| name.to_str()))
-    else {
+    let (Some(parent), Some(name)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
         return false;
     };
     CACHE_DIR_HANDLES.with_borrow_mut(|dirs| {
@@ -1229,7 +1304,16 @@ fn save_column(cache_path: &Path, column: &[u8]) {
     if write_in_cached_dir(cache_path, column) {
         return;
     }
-    if let Err(error) = fs::write(cache_path, column) {
+    let mut result = fs::write(cache_path, column);
+    // The cache folder can be removed while the server runs: make it again and retry once.
+    if result.is_err()
+        && let Some(parent) = cache_path.parent()
+    {
+        CREATED_CACHE_DIRS.with_borrow_mut(|dirs| dirs.remove(parent));
+        CACHE_DIR_HANDLES.with_borrow_mut(|dirs| dirs.remove(parent));
+        result = fs::create_dir_all(parent).and_then(|()| fs::write(cache_path, column));
+    }
+    if let Err(error) = result {
         warn!(path = %cache_path.display(), %error, "Could not save Voxy LOD column");
     } else {
         debug!(path = %cache_path.display(), "Saved Voxy LOD column");
@@ -1238,19 +1322,19 @@ fn save_column(cache_path: &Path, column: &[u8]) {
 
 fn lod_cache_path(
     cache_dir: &PathBuf,
-    dimension: &str,
+    world_key: &str,
     protocol: i32,
     data_version: i32,
     cx: i32,
     cz: i32,
 ) -> PathBuf {
-    let dimension = dimension
+    let world_key = world_key
         .replace(':', "_")
         .replace('/', "_")
         .replace('\\', "_");
     cache_dir
         .join(format!("v{protocol}-data{data_version}-r2"))
-        .join(dimension)
+        .join(world_key)
         .join(format!("{cx}_{cz}.vss"))
 }
 
@@ -1655,21 +1739,22 @@ struct LeaveHandler {
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
     fn handle(
         &self,
-        _server: Server,
+        server: Server,
         event: EventData<PlayerLeaveEvent>,
     ) -> EventData<PlayerLeaveEvent> {
-        let forced = self
+        let session = self
             .sessions
             .lock()
             .ok()
-            .and_then(|mut sessions| sessions.remove(&event.player.get_name()))
-            .map(|session| session.forced)
-            .unwrap_or_default();
-        if !forced.is_empty() {
-            let world = event.player.get_world();
-            for (cx, cz) in forced {
-                world.set_chunk_force_loaded(cx, cz, false);
-            }
+            .and_then(|mut sessions| sessions.remove(&event.player.get_name()));
+        if let Some(Session {
+            forced,
+            world: Some(key),
+            ..
+        }) = session
+            && !forced.is_empty()
+        {
+            release_tickets(&server, &key, forced);
         }
         event
     }

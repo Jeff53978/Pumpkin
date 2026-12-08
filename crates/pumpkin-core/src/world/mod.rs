@@ -369,6 +369,9 @@ pub struct World {
     /// Block entities indexed by chunk, so ticking only visits the currently
     /// active chunks instead of scanning every loaded block entity each tick.
     pub block_entities: DashMap<Vector2<i32>, FxHashMap<BlockPos, Arc<dyn BlockEntity>>>,
+    /// Order in which block entities started ticking; vanilla ticks them in that order.
+    block_entity_order: DashMap<BlockPos, u64>,
+    block_entity_seq: std::sync::atomic::AtomicU64,
     pending_block_entity_migrations: crossbeam::queue::SegQueue<Vector2<i32>>,
     /// Persistent custom data for the world (matching Bukkit's `PersistentDataHolder`)
     pub custom_data: std::sync::Mutex<NbtCompound>,
@@ -566,6 +569,8 @@ impl World {
             game_test_forced_chunks: std::sync::Mutex::new(FxHashMap::default()),
             server,
             block_entities: DashMap::new(),
+            block_entity_order: DashMap::new(),
+            block_entity_seq: std::sync::atomic::AtomicU64::new(0),
             pending_block_entity_migrations: crossbeam::queue::SegQueue::new(),
             custom_data: std::sync::Mutex::new(custom_data),
             custom_block_entity_data: DashMap::new(),
@@ -794,6 +799,30 @@ impl World {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("world")
+    }
+
+    /// The hashed seed sent to clients in the login and respawn packets.
+    ///
+    /// Plugin-created worlds share the server seed, while client mods such as Voxy and map
+    /// mods tell worlds apart by this value, so those worlds mix their folder name in.
+    #[must_use]
+    pub fn client_hashed_seed(&self) -> i64 {
+        let name = self.get_world_name();
+        let is_main = self.server.upgrade().is_none_or(|server| {
+            server
+                .worlds
+                .load()
+                .first()
+                .is_none_or(|main| main.get_world_name() == name)
+        });
+        if is_main {
+            return biome::hash_seed(self.level.seed.0);
+        }
+        // FNV-1a, so the value stays the same across restarts.
+        let name_hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        biome::hash_seed(self.level.seed.0 ^ name_hash)
     }
 
     /// Returns the configured shared world spawn block position and rotation.
@@ -1896,6 +1925,8 @@ impl World {
         let start = std::time::Instant::now();
 
         self.flush_block_updates();
+        // Ticks scheduled while handling packets count from the previous game time, like vanilla.
+        self.level.set_game_time(self.get_world_age());
         // Scan newly loaded chunks for POIs before the packets, so `/locate poi` finds them.
         self.process_poi_chunks();
         // Vanilla `processPacketsAndTick` handles every player's queued packets before the level
@@ -1905,9 +1936,17 @@ impl World {
             player.process_inbound_packets();
         });
         let packet_elapsed = t_packets.elapsed();
+        // Vanilla runs scheduled ticks before `ServerChunkCache.tick` applies ticket changes,
+        // so they still see the ticking chunks of the previous tick.
+        let scheduled_tick_chunks = self
+            .active_chunks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         self.update_active_chunks();
         self.handling_tick.store(true, Ordering::Relaxed);
         self.tick_environment();
+        self.level.set_game_time(self.get_world_age());
         let mut raids = {
             let mut guard = self
                 .raids
@@ -1929,7 +1968,7 @@ impl World {
         };
 
         let t_chunks = std::time::Instant::now();
-        self.tick_chunks();
+        self.tick_chunks(&scheduled_tick_chunks);
         let chunk_elapsed = t_chunks.elapsed();
         // Vanilla `ServerChunkCache.tick` ends with `lightEngine.tryScheduleUpdate`.
         pumpkin_world::lighting::DynamicLightEngine::schedule_updates(&self.level);
@@ -2198,11 +2237,24 @@ impl World {
         let block_entity_count = block_entities.len();
 
         let t_be = std::time::Instant::now();
-        block_entities.par_chunks(16).for_each(|batch| {
-            for be in batch {
+        // Vanilla `tickBlockEntities`: one after another, in the order they were added,
+        // skipping any an earlier one removed.
+        let mut ordered: Vec<(u64, &Arc<dyn BlockEntity>)> = block_entities
+            .iter()
+            .map(|be| (self.block_entity_order_of(be.get_position()), be))
+            .collect();
+        ordered.sort_unstable_by_key(|(order, _)| *order);
+        for (_, be) in ordered {
+            let pos = be.get_position();
+            let still_placed = self
+                .block_entities
+                .get(&pos.chunk_position())
+                .and_then(|m| m.get(&pos).map(|current| Arc::ptr_eq(current, be)))
+                .unwrap_or(false);
+            if still_placed {
                 be.tick(self);
             }
-        });
+        }
         // Drained after all ticks, so changes (hopper -> chest) land in the same tick.
         self.flush_comparator_updates(&block_entities);
         let block_entity_elapsed = t_be.elapsed();
@@ -2323,7 +2375,12 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        for (position, block_state_id) in changes {
+        for (position, queued_state_id) in changes {
+            // Vanilla `ChunkHolder` only remembers which positions changed and sends the state
+            // they hold when the updates go out, not the state of each intermediate change.
+            let block_state_id = self
+                .get_block_state_id_if_loaded(&position)
+                .unwrap_or(queued_state_id);
             let chunk_section = chunk_section_from_pos(&position);
             block_state_updates_by_chunk_section
                 .entry(chunk_section)
@@ -2481,7 +2538,8 @@ impl World {
             // Auto-save logic
             if level_time.world_age % 100 == 0 {
                 self.level.should_unload.store(true, Relaxed);
-                let cleaned_chunks = self.level.clean_memory();
+                let mut cleaned_chunks = self.level.clean_memory();
+                cleaned_chunks.extend(self.unretained_entity_chunks(&cleaned_chunks));
                 if !cleaned_chunks.is_empty() {
                     let world_clone = self.clone();
                     if let Some(server) = self.server.upgrade() {
@@ -2548,7 +2606,7 @@ impl World {
         }
     }
 
-    pub fn tick_chunks(self: &Arc<Self>) {
+    pub fn tick_chunks(self: &Arc<Self>, scheduled_tick_chunks: &FxHashSet<Vector2<i32>>) {
         const INHABITED_TIME_BATCH_SIZE: usize = 1024;
         let random_tick_speed = self.level_info.load().game_rules.random_tick_speed;
 
@@ -2557,7 +2615,9 @@ impl World {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let tick_data = self.level.get_tick_data(&active_chunks, random_tick_speed);
+        let tick_data =
+            self.level
+                .get_tick_data(&active_chunks, scheduled_tick_chunks, random_tick_speed);
 
         // Vanilla `ServerLevel.tick` runs block ticks and then fluid ticks one by one, in
         // scheduled order, and skips a tick whose block or fluid was replaced since.
@@ -3425,6 +3485,26 @@ impl World {
         Some(rod.up())
     }
 
+    /// The game time clients get from this world's time packets: vanilla's game time is the
+    /// overworld's for every level, and a plugin world's own age would make the client's
+    /// clock jump at the next global sync.
+    #[must_use]
+    pub fn client_game_time(&self) -> i64 {
+        self.server
+            .upgrade()
+            .and_then(|server| {
+                server
+                    .worlds
+                    .load()
+                    .iter()
+                    .find(|world| {
+                        world.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name
+                    })
+                    .map(|overworld| overworld.get_world_age())
+            })
+            .unwrap_or_else(|| self.get_world_age())
+    }
+
     pub fn get_world_age(&self) -> i64 {
         self.level_time
             .lock()
@@ -4207,7 +4287,7 @@ impl World {
                 false,
                 PlayerSpawnData::new(
                     self.dimension.clone(),
-                    biome::hash_seed(self.level.seed.0), // seed
+                    self.client_hashed_seed(), // seed
                     gamemode as u8,
                     player
                         .previous_gamemode
@@ -4243,8 +4323,7 @@ impl World {
             let mut data_to_process = Vec::new();
             for p in players.iter().filter(|p| {
                 p.gameprofile.id != player.gameprofile.id && player.can_see(&p.gameprofile.id)
-            })
-            {
+            }) {
                 let props_guard = p.gameprofile.properties.load();
                 data_to_process.push((props_guard, p));
             }
@@ -4688,14 +4767,21 @@ impl World {
                 weather.thunder_level.clamp(0.0, 1.0),
             )
         };
-        if is_raining {
-            player.try_send_client_packet(&CGameEvent::new(GameEvent::BeginRaining, 0.0));
-            player.try_send_client_packet(&CGameEvent::new(GameEvent::RainLevelChange, rain_level));
-            player.try_send_client_packet(&CGameEvent::new(
-                GameEvent::ThunderLevelChange,
-                thunder_level,
-            ));
-        }
+        // Worlds made by plugins share a dimension key, so the client keeps its level and with
+        // it the old world's rain: send the clear state too, not only rain like vanilla.
+        player.try_send_client_packet(&CGameEvent::new(
+            if is_raining {
+                GameEvent::BeginRaining
+            } else {
+                GameEvent::EndRaining
+            },
+            0.0,
+        ));
+        player.try_send_client_packet(&CGameEvent::new(GameEvent::RainLevelChange, rain_level));
+        player.try_send_client_packet(&CGameEvent::new(
+            GameEvent::ThunderLevelChange,
+            thunder_level,
+        ));
 
         if let ClientPlatform::Java(client) = player.client.as_ref()
             && client.version.load() >= JavaMinecraftVersion::V_1_20_2
@@ -5059,7 +5145,7 @@ impl World {
             .send_client_packet(&CRespawn::new(
                 PlayerSpawnData::new(
                     target_world.dimension.clone(),
-                    biome::hash_seed(target_world.level.seed.0),
+                    target_world.client_hashed_seed(),
                     player.gamemode.load() as u8,
                     player.gamemode.load() as i8,
                     false,
@@ -5105,7 +5191,8 @@ impl World {
 
         // Vanilla `restartClientLoadTimerAfterRespawn`: invulnerable and still until loaded
         player.set_client_loaded(false);
-        if !keep_inventory {
+        // An `alive` respawn (leaving the End) keeps all player data, like vanilla `restoreFrom(old, true)`.
+        if !alive && !keep_inventory {
             player.set_experience(0, 0.0, 0);
             player.inventory.clear();
         }
@@ -5113,12 +5200,31 @@ impl World {
         player.get_entity().set_pos(position);
         player.get_entity().set_rotation(yaw, pitch);
         player.get_entity().last_pos.store(position);
-        // Restore health last so pickups only resume at the respawn position.
-        player.living_entity.reset_state();
+        if alive {
+            let entity = player.get_entity();
+            entity.fall_distance.store(0.0);
+            entity.portal_cooldown.store(0, Ordering::Relaxed);
+            *entity
+                .portal_manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            player.send_health();
+            let (level, progress, points) = (
+                player.experience_level.load(Ordering::Relaxed),
+                player.experience_progress.load(),
+                player.experience_points.load(Ordering::Relaxed),
+            );
+            player.set_experience(level, progress, points);
+        } else {
+            // Restore health last so pickups only resume at the respawn position.
+            player.living_entity.reset_state();
+        }
 
         player.send_permission_lvl_update();
 
-        player.hunger_manager.restart();
+        if !alive {
+            player.hunger_manager.restart();
+        }
 
         // TODO: difficulty, exp bar, status effect
 
@@ -5717,7 +5823,12 @@ impl World {
     /// Publishes a player from another world -> tab list first, Java drops spawns without it.
     pub fn add_arriving_player(&self, player: &Arc<Player>) {
         let id = player.gameprofile.id;
-        for existing in self.players.load().iter().filter(|p| p.gameprofile.id != id) {
+        for existing in self
+            .players
+            .load()
+            .iter()
+            .filter(|p| p.gameprofile.id != id)
+        {
             if existing.can_see(&id) {
                 Self::send_player_list_entry(player, existing);
             }
@@ -6098,6 +6209,25 @@ impl World {
         true
     }
 
+    /// Chunks holding live entities that nothing keeps loaded, other than `skip`.
+    ///
+    /// Mobs spawned during world generation join the world without a loaded entity chunk, so
+    /// `Level::clean_memory` never lists their chunk; without this they would stay loaded and
+    /// ticking forever once a force ticket (such as a LOD pre-generator's) is released.
+    fn unretained_entity_chunks(&self, skip: &[Vector2<i32>]) -> Vec<Vector2<i32>> {
+        let mut chunks: FxHashSet<_> = self
+            .entities
+            .load()
+            .iter()
+            .map(|entity| saved_chunk_pos(entity.as_ref()))
+            .collect();
+        for pos in skip {
+            chunks.remove(pos);
+        }
+        chunks.retain(|pos| !self.level.is_chunk_retained(pos));
+        chunks.into_iter().collect()
+    }
+
     pub async fn remove_entities_in_chunks(
         &self,
         chunks: impl IntoIterator<Item = impl std::borrow::Borrow<Vector2<i32>>>,
@@ -6148,7 +6278,11 @@ impl World {
 
         for chunk_pos in &chunks_set {
             self.save_block_entities(*chunk_pos);
-            self.block_entities.remove(chunk_pos);
+            if let Some((_, removed)) = self.block_entities.remove(chunk_pos) {
+                for pos in removed.keys() {
+                    self.block_entity_order.remove(pos);
+                }
+            }
         }
     }
 
@@ -7736,6 +7870,7 @@ impl World {
             .entry(chunk_pos)
             .or_default()
             .insert(*block_pos, entity.clone());
+        self.block_entity_order_of(*block_pos);
         Some(entity)
     }
 
@@ -7797,6 +7932,14 @@ impl World {
             .collect()
     }
 
+    /// A block entity's place in the tick order, given on first sight to ones loaded from disk.
+    fn block_entity_order_of(&self, pos: BlockPos) -> u64 {
+        *self
+            .block_entity_order
+            .entry(pos)
+            .or_insert_with(|| self.block_entity_seq.fetch_add(1, Relaxed))
+    }
+
     pub fn add_block_entity(&self, block_entity: Arc<dyn BlockEntity>) {
         if let Some(weak) = self.weak_self() {
             block_entity.set_world(weak);
@@ -7829,6 +7972,8 @@ impl World {
             .entry(chunk_pos)
             .or_default()
             .insert(block_pos, block_entity);
+        self.block_entity_order
+            .insert(block_pos, self.block_entity_seq.fetch_add(1, Relaxed));
 
         if let Some(nbt) = block_entity_nbt {
             let mut full_nbt = nbt;
@@ -7887,6 +8032,7 @@ impl World {
                     chunk_block_entities.remove(block_pos).is_some()
                 });
         if removed || removed_pending {
+            self.block_entity_order.remove(block_pos);
             self.custom_block_entity_data.remove(block_pos);
             // Drop the chunk's map once its last block entity is gone.
             self.block_entities

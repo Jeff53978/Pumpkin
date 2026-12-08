@@ -334,7 +334,6 @@ pub struct VillagerEntity {
     pub offers: std::sync::Mutex<Vec<pumpkin_protocol::java::client::play::MerchantOffer>>,
     pub unhappy_counter: AtomicI32,
     pub trade_sound_cooldown: AtomicI32,
-    pub increase_profession_level_on_update: AtomicBool,
     pub last_traded_player: std::sync::Mutex<Option<Uuid>>,
     pub trading_player: std::sync::Mutex<Option<(Uuid, u8)>>,
     pub is_trading: AtomicBool,
@@ -409,7 +408,6 @@ impl VillagerEntity {
             offers: std::sync::Mutex::new(Vec::new()),
             unhappy_counter: AtomicI32::new(0),
             trade_sound_cooldown: AtomicI32::new(0),
-            increase_profession_level_on_update: AtomicBool::new(false),
             last_traded_player: std::sync::Mutex::new(None),
             trading_player: std::sync::Mutex::new(None),
             is_trading: AtomicBool::new(false),
@@ -803,15 +801,19 @@ impl VillagerEntity {
                 < range * range
     }
 
-    fn complete_trade(&self, offer_index: usize, world: &Arc<World>, player_uuid: Uuid) {
+    /// Vanilla `notifyTrade` + `rewardTradeXp`. Returns the new offers after a level up.
+    fn complete_trade(
+        &self,
+        offer_index: usize,
+        world: &Arc<World>,
+        player_uuid: Uuid,
+    ) -> Option<Vec<pumpkin_protocol::java::client::play::MerchantOffer>> {
         let (xp_gain, reward_exp) = {
             let mut offers = self
                 .offers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(offer) = offers.get_mut(offer_index) else {
-                return;
-            };
+            let offer = offers.get_mut(offer_index)?;
             offer.uses += 1;
             (offer.xp, offer.reward_exp)
         };
@@ -832,11 +834,11 @@ impl VillagerEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(player_uuid);
 
-        if can_level_up(villager_data.level.0)
-            && current_xp >= get_max_xp_per_level(villager_data.level.0)
-        {
-            self.increase_profession_level_on_update
-                .store(true, Ordering::Relaxed);
+        // 26.x levels up right away; the trade screen gets the new offers at once.
+        let leveled_up = can_level_up(villager_data.level.0)
+            && current_xp >= get_max_xp_per_level(villager_data.level.0);
+        if leveled_up {
+            self.level_up_while_trading(world.get_player_by_uuid(player_uuid).as_deref());
             pop_xp += 5;
         }
 
@@ -848,9 +850,43 @@ impl VillagerEntity {
             );
         }
 
-        if let Some(player) = world.get_player_by_uuid(player_uuid) {
+        // Vanilla only resends from `updateSpecialPrices` after a level-up; the client counts
+        // uses itself for an ordinary trade.
+        if leveled_up && let Some(player) = world.get_player_by_uuid(player_uuid) {
             self.resend_offers_to_player(&player);
         }
+        leveled_up.then(|| {
+            self.offers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    /// Vanilla `increaseMerchantCareer` from inside a trade, where the screen is already locked.
+    fn level_up_while_trading(&self, player: Option<&Player>) {
+        let data = *self
+            .villager_data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.set_villager_data(VillagerData::new(
+            data.type_enum(),
+            data.profession_enum(),
+            data.level.0 + 1,
+        ));
+        self.add_trades(data.profession_enum(), data.level.0 + 1);
+        if let Some(player) = player {
+            self.update_special_prices(player);
+        }
+        self.mob_entity.living_entity.add_effect(Effect {
+            effect_type: &StatusEffect::REGENERATION,
+            duration: 200,
+            amplifier: 0,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+            blend: false,
+        });
     }
 
     fn resend_offers_to_player(&self, player: &Arc<Player>) {
@@ -1055,28 +1091,6 @@ impl VillagerEntity {
         restocks_today == 0
             || (restocks_today < 2
                 && game_time > self.last_restock_time.load(Ordering::Relaxed) + 2_400)
-    }
-
-    fn increase_merchant_career(&self) {
-        let data = *self
-            .villager_data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.set_villager_data(VillagerData::new(
-            data.type_enum(),
-            data.profession_enum(),
-            data.level.0 + 1,
-        ));
-        self.update_trades();
-    }
-
-    fn update_trades(&self) {
-        let data = *self
-            .villager_data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.add_trades(data.profession_enum(), data.level.0);
-        self.refresh_trading_player_prices(None);
     }
 
     pub fn set_unhappy(&self) {
@@ -1317,9 +1331,9 @@ impl ScreenHandlerFactory for VillagerEntity {
         }));
 
         handler.on_trade = Some(Box::new(move |offer_index| {
-            if let Some(villager) = self_weak.upgrade() {
-                villager.complete_trade(offer_index, &world, player_uuid);
-            }
+            self_weak
+                .upgrade()
+                .and_then(|villager| villager.complete_trade(offer_index, &world, player_uuid))
         }));
 
         Some(Arc::new(std::sync::Mutex::new(handler)) as SharedScreenHandler)
@@ -1368,22 +1382,6 @@ impl VillagerEntity {
 
     fn villager_ai_step(&self) {
         let world = self.get_entity().world.load();
-
-        if self
-            .increase_profession_level_on_update
-            .swap(false, Ordering::Relaxed)
-        {
-            self.increase_merchant_career();
-            self.mob_entity.living_entity.add_effect(Effect {
-                effect_type: &StatusEffect::REGENERATION,
-                duration: 200,
-                amplifier: 0,
-                ambient: false,
-                show_particles: true,
-                show_icon: true,
-                blend: false,
-            });
-        }
 
         let last_traded_player = self
             .last_traded_player
@@ -1785,7 +1783,19 @@ impl Mob for VillagerEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 GossipContainer::from_entries(entries);
         }
-        self.mob_entity.request_refresh_brain();
+        // Vanilla refreshes the brain right here. A villager just loaded has nothing
+        // running, so rebuilding now keeps its first tick on the saved profession.
+        let rebuilt = self.mob_entity.with_brain(self, |brain| {
+            if brain.has_running_behaviors() {
+                return false;
+            }
+            let packed = brain.pack();
+            *brain = self.make_brain(&packed);
+            true
+        });
+        if !rebuilt {
+            self.mob_entity.request_refresh_brain();
+        }
     }
 
     fn get_mob_entity(&self) -> &MobEntity {

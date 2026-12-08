@@ -24,12 +24,12 @@ use crate::block::PlacedArgs;
 use crate::entity::EntityBase;
 use crate::world::World;
 
-use super::RailProperties;
 use super::StraightRailShapeExt;
 use super::common::{
     can_place_rail_at, compute_placed_rail_shape, rail_placement_is_valid,
-    update_flanking_rails_shape,
+    update_flanking_rails_shape, update_placed_straight_rail,
 };
+use super::{HorizontalFacingRailExt, RailProperties};
 use crate::entity::vehicle::minecart::{AbstractMinecart, is_minecart};
 use pumpkin_data::block_properties::DetectorRailProperties;
 
@@ -106,14 +106,21 @@ impl BlockBehaviour for DetectorRailBlock {
         rail_props.set_straight_shape(compute_placed_rail_shape(
             args.world,
             args.position,
-            player_facing,
+            player_facing.to_rail_shape_flat(),
         ));
 
         rail_props.to_state_id(args.block)
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
-        update_flanking_rails_shape(args.world, args.block, args.state_id, args.position);
+        let state_id = update_placed_straight_rail(
+            args.world,
+            args.block,
+            args.state_id,
+            args.old_state_id,
+            args.position,
+        );
+        update_flanking_rails_shape(args.world, args.block, state_id, args.position);
         self.check_pressed(args.world, args.position, args.block, args.state_id);
     }
 

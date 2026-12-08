@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     thread,
 };
 use tokio::time::timeout;
@@ -77,6 +77,8 @@ pub struct Level {
 
     /// Counts the number of ticks that have been scheduled for this world
     schedule_tick_counts: AtomicU64,
+    /// The world's game time, kept current by the server; scheduled ticks fire by it.
+    game_time: AtomicI64,
 
     // Chunks that are paired with chunk watchers. When a chunk is no longer watched, it is removed
     // from the loaded chunks map and sent to the underlying ChunkIO
@@ -316,6 +318,7 @@ impl Level {
             chunk_saver,
             entity_saver,
             schedule_tick_counts: AtomicU64::new(0),
+            game_time: AtomicI64::new(0),
             loaded_chunks: Arc::default(),
             loaded_chunk_changes: Arc::new(SegQueue::new()),
             loaded_entity_chunks: Arc::default(),
@@ -604,9 +607,18 @@ impl Level {
         });
     }
 
+    pub fn game_time(&self) -> i64 {
+        self.game_time.load(Ordering::Relaxed)
+    }
+
+    pub fn set_game_time(&self, game_time: i64) {
+        self.game_time.store(game_time, Ordering::Relaxed);
+    }
+
     pub fn get_tick_data(
         &self,
         active_chunks: &FxHashSet<Vector2<i32>>,
+        scheduled_tick_chunks: &FxHashSet<Vector2<i32>>,
         random_tick_speed: i64,
     ) -> TickData {
         let samples_per_section = random_tick_speed.max(0);
@@ -677,6 +689,7 @@ impl Level {
         ticks.random_ticks = per_chunk.into_iter().flatten().collect();
 
         // 2. Process chunks with scheduled ticks
+        let game_time = self.game_time();
         // We collect keys first to avoid holding DashSet shard lock while accessing loaded_chunks (deadlock risk)
         let scheduled_chunk_pos: Vec<_> = self
             .chunks_with_scheduled_ticks
@@ -684,10 +697,22 @@ impl Level {
             .map(|p| *p)
             .collect();
         for pos in scheduled_chunk_pos {
+            // Vanilla's LevelTicks only runs ticks in ticking chunks, the same check block
+            // entities use; others stay queued until the chunk ticks again.
+            if !scheduled_tick_chunks.contains(&pos) {
+                if !self.loaded_chunks.contains_key(&pos) {
+                    self.chunks_with_scheduled_ticks.remove(&pos);
+                }
+                continue;
+            }
             if let Some(chunk) = self.loaded_chunks.get(&pos) {
                 let chunk = chunk.value();
-                ticks.block_ticks.append(&mut chunk.block_ticks.step_tick());
-                ticks.fluid_ticks.append(&mut chunk.fluid_ticks.step_tick());
+                ticks
+                    .block_ticks
+                    .append(&mut chunk.block_ticks.step_tick(game_time));
+                ticks
+                    .fluid_ticks
+                    .append(&mut chunk.fluid_ticks.step_tick(game_time));
 
                 // Remove from set if it no longer has ticks
                 if !chunk.block_ticks.has_ticks() && !chunk.fluid_ticks.has_ticks() {
@@ -1156,7 +1181,9 @@ impl Level {
         let chunk_pos = block_pos.chunk_position();
         if self
             .read_chunk_sync(&chunk_pos, |chunk| {
-                chunk.block_ticks.schedule_tick(&scheduled_tick, tick_order);
+                chunk
+                    .block_ticks
+                    .schedule_tick(&scheduled_tick, tick_order, self.game_time());
             })
             .is_some()
         {
@@ -1183,7 +1210,9 @@ impl Level {
         let chunk_pos = block_pos.chunk_position();
         if self
             .read_chunk_sync(&chunk_pos, |chunk| {
-                chunk.fluid_ticks.schedule_tick(&scheduled_tick, tick_order);
+                chunk
+                    .fluid_ticks
+                    .schedule_tick(&scheduled_tick, tick_order, self.game_time());
             })
             .is_some()
         {

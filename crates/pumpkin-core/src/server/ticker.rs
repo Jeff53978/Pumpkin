@@ -56,8 +56,6 @@ impl Ticker {
             park_thread.unpark();
         });
 
-        let mut mvdbg = [0_i64; 5];
-        let mut mvdbg_n = 0_u32;
         'ticker: loop {
             // Doubles as the tick-duration start, so the loop reads the clock twice.
             let tick_start_nanos = elapsed_nanos(base);
@@ -87,13 +85,11 @@ impl Ticker {
             manager.tick();
 
             let tick_number = server.tick_count.load(Ordering::Relaxed);
-            let mvdbg_start = elapsed_nanos(base);
             if server.plugin_manager.has_handlers::<ServerTickStartEvent>() {
                 server
                     .plugin_manager
                     .fire_blocking(server, ServerTickStartEvent::new(tick_number));
             }
-            mvdbg[0] += elapsed_nanos(base) - mvdbg_start;
 
             let should_tick_game_tests = server.game_test_driver.has_work(server);
 
@@ -117,16 +113,12 @@ impl Ticker {
             let tick_duration_nanos = elapsed_nanos(base) - tick_start_nanos;
 
             let tick_number = server.tick_count.load(Ordering::Relaxed);
-            let mvdbg_end_start = elapsed_nanos(base);
             if server.plugin_manager.has_handlers::<ServerTickEndEvent>() {
                 server.plugin_manager.fire_blocking(
                     server,
                     ServerTickEndEvent::new(tick_number, tick_duration_nanos),
                 );
             }
-            // MVDBG temporary: average per phase over 200 ticks to find where the time goes.
-            mvdbg[1] += tick_duration_nanos;
-            mvdbg[2] += elapsed_nanos(base) - mvdbg_end_start;
 
             server.update_tick_times(tick_duration_nanos);
 
@@ -135,28 +127,6 @@ impl Ticker {
             }
 
             wait_until_next_tick(server, base, schedule.next_tick_nanos);
-            mvdbg[3] += elapsed_nanos(base) - schedule.next_tick_nanos;
-            mvdbg_n += 1;
-            if mvdbg_n == 200 {
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("mvdbg_tick.txt")
-                {
-                    use std::io::Write as _;
-                    let _ = writeln!(
-                        file,
-                        "avg/tick over 200: start_event={:.2}ms game_incl_start={:.2}ms end_event={:.2}ms wake_late={:.2}ms behind_now={:.0}ms",
-                        mvdbg[0] as f64 / 200e6,
-                        mvdbg[1] as f64 / 200e6,
-                        mvdbg[2] as f64 / 200e6,
-                        mvdbg[3] as f64 / 200e6,
-                        (elapsed_nanos(base) - schedule.next_tick_nanos) as f64 / 1e6
-                    );
-                }
-                mvdbg = [0; 5];
-                mvdbg_n = 0;
-            }
 
             if server.stop_token.is_cancelled() {
                 break 'ticker;

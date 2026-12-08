@@ -7151,9 +7151,8 @@ pub(crate) fn text_component_to_nbt(component: &TextComponent) -> NbtTag {
 /// by version; [`text_component_to_nbt`] never writes a literal starting with '{'.
 pub(crate) fn text_component_from_nbt(tag: &NbtTag) -> TextComponent {
     match tag {
-        NbtTag::String(json) if json.starts_with('{') => {
-            pumpkin_util::serde_json::from_str(json).unwrap_or_else(|_| TextComponent::from_nbt(tag))
-        }
+        NbtTag::String(json) if json.starts_with('{') => pumpkin_util::serde_json::from_str(json)
+            .unwrap_or_else(|_| TextComponent::from_nbt(tag)),
         _ => TextComponent::from_nbt(tag),
     }
 }

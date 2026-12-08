@@ -87,33 +87,13 @@ impl ClientPacket for CSetEquipment {
                 &self.equipment
             };
             let size = equipment_list.len();
-            // MVDBG temporary: print what is sent so the failing item can be identified.
-            let mut body: Vec<u8> = Vec::new();
             for (i, equipment) in equipment_list.iter().enumerate() {
                 let slot = equipment.0;
                 let last = i == size - 1;
                 let slot_byte = if last { slot } else { slot | -128 };
-                body.write_i8(slot_byte)?;
-                equipment.1.write_with_version(&mut body, version)?;
+                write.write_i8(slot_byte)?;
+                equipment.1.write_with_version(&mut write, version)?;
             }
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("mvdbg_equipment.txt")
-            {
-                let _ = writeln!(
-                    file,
-                    "entity={} version={:?} items={:?} body={:02x?}",
-                    self.entity_id.0,
-                    version,
-                    equipment_list
-                        .iter()
-                        .map(|(s, i)| (*s, i.0.item.id, i.0.item_count))
-                        .collect::<Vec<_>>(),
-                    body
-                );
-            }
-            write.write_all(&body)?;
         } else if let Some(equipment) = self.equipment.first() {
             let slot = slot_to_version(equipment.0, version);
             if *version >= JavaMinecraftVersion::V_1_9 {

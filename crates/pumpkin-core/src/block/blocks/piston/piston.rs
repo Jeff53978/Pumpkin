@@ -227,6 +227,10 @@ impl PistonBlock {
         }));
 
         world.update_neighbors(pos, None);
+        // Vanilla `movingPistonState.updateNeighbourShapes(level, pos, 2)`: observers see it.
+        world
+            .block_registry
+            .update_neighbors(world, pos, BlockFlags::NOTIFY_LISTENERS);
         if sticky {
             let pull_pos = pos.offset_dir(dir.to_offset(), 2);
             let (block, _) = world.get_block_and_state(&pull_pos);

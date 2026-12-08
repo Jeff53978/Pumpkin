@@ -490,6 +490,14 @@ impl Brain {
         self.tick_sensors(world, mob, time, 0)
     }
 
+    pub(crate) fn has_running_behaviors(&self) -> bool {
+        self.behaviors
+            .values()
+            .flatten()
+            .flat_map(|group| &group.behaviors)
+            .any(|behavior| behavior.status() == Status::Running)
+    }
+
     pub(crate) fn begin_stop(
         &mut self,
         world: &Arc<World>,

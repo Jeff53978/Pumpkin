@@ -86,7 +86,7 @@ fn is_up_face_rigid(state: &BlockState) -> bool {
 pub(super) fn compute_placed_rail_shape(
     world: &World,
     block_pos: &BlockPos,
-    player_facing: HorizontalFacing,
+    default_shape: RailShapeStraight,
 ) -> RailShapeStraight {
     let north = Rail::find_if_unlocked(world, block_pos, HorizontalFacing::North);
     let south = Rail::find_if_unlocked(world, block_pos, HorizontalFacing::South);
@@ -101,7 +101,7 @@ pub(super) fn compute_placed_rail_shape(
     } else if has_east_or_west && !has_north_or_south {
         RailShapeStraight::EastWest
     } else {
-        player_facing.to_rail_shape_flat()
+        default_shape
     };
 
     if shape == RailShapeStraight::NorthSouth {
@@ -121,6 +121,31 @@ pub(super) fn compute_placed_rail_shape(
     }
 
     shape
+}
+
+/// Vanilla `BaseRailBlock.onPlace`: a straight rail set by a command or a piston connects to
+/// its neighbours too, keeping its own shape when that is ambiguous.
+pub(super) fn update_placed_straight_rail(
+    world: &Arc<World>,
+    block: &Block,
+    state_id: BlockStateId,
+    old_state_id: BlockStateId,
+    block_pos: &BlockPos,
+) -> BlockStateId {
+    if Block::from_state_id(old_state_id) == block {
+        return state_id;
+    }
+    let RailProperties::StraightRail(mut props) = RailProperties::new(state_id, block) else {
+        return state_id;
+    };
+    let shape = compute_placed_rail_shape(world, block_pos, props.shape);
+    if shape == props.shape {
+        return state_id;
+    }
+    props.shape = shape;
+    let new_state_id = props.to_state_id(block);
+    world.set_block_state(block_pos, new_state_id, BlockFlags::NOTIFY_ALL);
+    new_state_id
 }
 
 pub(super) fn update_flanking_rails_shape(

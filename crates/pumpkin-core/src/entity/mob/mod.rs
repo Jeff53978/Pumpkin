@@ -833,7 +833,7 @@ impl MobEntity {
                 .brain
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let brain = slot.get_or_insert_with(|| { tracing::warn!("DBGVIL fresh brain {:?}", self.living_entity.entity.entity_type.resource_name); mob.make_brain(&PackedMemories::empty()) });
+            let brain = slot.get_or_insert_with(|| mob.make_brain(&PackedMemories::empty()));
             if self.take_brain_memory_clear_request() {
                 brain.clear_memories();
             }
@@ -859,7 +859,6 @@ impl MobEntity {
             BrainCallbackResult::Complete => {
                 self.with_brain(mob, |brain| {
                     let packed = brain.pack();
-                    tracing::warn!("DBGVIL refresh_brain");
                     *brain = mob.make_brain(&packed);
                 });
             }

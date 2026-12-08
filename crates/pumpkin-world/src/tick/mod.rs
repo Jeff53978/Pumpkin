@@ -67,6 +67,8 @@ pub struct ScheduledTick<T> {
 
 #[derive(Clone)]
 pub struct OrderedTick<T> {
+    /// Game time the tick is due at; vanilla sorts by it first.
+    pub trigger: i64,
     pub priority: TickPriority,
     pub sub_tick_order: u64,
 
@@ -77,6 +79,7 @@ pub struct OrderedTick<T> {
 impl<T> OrderedTick<T> {
     pub const fn new(position: BlockPos, value: T) -> Self {
         Self {
+            trigger: 0,
             priority: TickPriority::Normal,
             sub_tick_order: 0,
             position,
@@ -87,7 +90,9 @@ impl<T> OrderedTick<T> {
 
 impl<T> PartialEq for OrderedTick<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority && self.sub_tick_order == other.sub_tick_order
+        self.trigger == other.trigger
+            && self.priority == other.priority
+            && self.sub_tick_order == other.sub_tick_order
     }
 }
 
@@ -101,8 +106,9 @@ impl<T> PartialOrd for OrderedTick<T> {
 
 impl<T> Ord for OrderedTick<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.priority
-            .cmp(&other.priority)
+        self.trigger
+            .cmp(&other.trigger)
+            .then_with(|| self.priority.cmp(&other.priority))
             .then_with(|| self.sub_tick_order.cmp(&other.sub_tick_order))
     }
 }

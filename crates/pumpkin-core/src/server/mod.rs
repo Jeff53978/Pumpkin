@@ -516,7 +516,10 @@ impl Server {
                 .level_time
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .set_time(server.level_info.load().day_time);
+                .load_from(
+                    server.level_info.load().day_time,
+                    server.level_info.load().game_time,
+                );
             let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
             level.world_portal.store(Arc::new(Some(portal)));
             worlds_vec.push(world);
@@ -659,6 +662,7 @@ impl Server {
             .find(|world| world.dimension.minecraft_name == Dimension::OVERWORLD.minecraft_name)
         {
             level_data.day_time = overworld.get_time_of_day();
+            level_data.game_time = overworld.get_world_age();
         }
         level_data
     }
@@ -1516,8 +1520,8 @@ impl Server {
         let worlds = self.worlds.load();
 
         for world in worlds.iter() {
+            // Vanilla keeps block events queued while frozen.
             world.flush_block_updates();
-            world.flush_synced_block_events();
 
             let players = world.players.load();
             players.par_iter().for_each(|player| {

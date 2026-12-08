@@ -382,6 +382,7 @@ fn relit_chunk_keeps_saved_data() {
             value: &Block::SAND,
         },
         0,
+        0,
     );
 
     let mut proto = ProtoChunk::from_chunk_data(&saved, &world_gen);

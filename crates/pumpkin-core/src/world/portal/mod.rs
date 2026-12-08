@@ -99,19 +99,28 @@ impl PortalType {
                             .get_or_fetch_chunk(center_chunk, |_| ())
                             .await;
 
-                        // Generate/regenerate the obsidian platform (5x5 obsidian at Y=48, and 5x5x3 air above it)
-                        for dx in -2..=2 {
-                            for dz in -2..=2 {
+                        // Vanilla `EndPlatformFeature.createEndPlatform(level, pos, true)`.
+                        for dz in -2..=2 {
+                            for dx in -2..=2 {
                                 for dy in -1..3 {
                                     let block = if dy == -1 {
-                                        Block::OBSIDIAN
+                                        &Block::OBSIDIAN
                                     } else {
-                                        Block::AIR
+                                        &Block::AIR
                                     };
                                     let target_pos = BlockPos::new(
                                         platform_pos.0.x + dx,
                                         platform_pos.0.y + dy,
                                         platform_pos.0.z + dz,
+                                    );
+                                    if dest_world.get_block(&target_pos) == block {
+                                        continue;
+                                    }
+                                    dest_world.break_block_naturally(
+                                        &target_pos,
+                                        None,
+                                        true,
+                                        BlockFlags::NOTIFY_ALL,
                                     );
                                     dest_world.set_block_state(
                                         &target_pos,
@@ -129,35 +138,7 @@ impl PortalType {
                             pitch: None,
                         })
                     } else {
-                        // Leaving the End through the exit portal: return to overworld spawn
-                        if let Some(player) =
-                            current_level.get_player_by_id(caller.get_entity().entity_id)
-                        {
-                            match player.client.as_ref() {
-                                crate::net::ClientPlatform::Java(client) => {
-                                    if let Ok(data) = client.serialize_packet(&pumpkin_protocol::java::client::play::CGameEvent::new(
-                                        pumpkin_protocol::java::client::play::GameEvent::WinGame,
-                                        1.0,
-                                    )) {
-                                        client.try_enqueue_packet(data);
-                                    }
-                                }
-                                crate::net::ClientPlatform::Bedrock(client) => {
-                                    if let Ok(data) = client.serialize_packet(
-                                        &pumpkin_protocol::bedrock::client::CShowCredits {
-                                            player_runtime_id: (caller.get_entity().entity_id
-                                                as u64)
-                                                .into(),
-                                            credits_state: 0.into(),
-                                        },
-                                    ) {
-                                        client.try_enqueue_packet(data);
-                                    }
-                                }
-                                crate::net::ClientPlatform::SimulatedPlayer(_) => {},
-                            }
-                        }
-
+                        // Players leave the End through a respawn (see `EndPortalBlock`).
                         let info = dest_world.level_info.load();
                         Some(TeleportTransition {
                             new_world: dest_world,
@@ -203,12 +184,16 @@ impl PortalType {
                 if exit_portal.is_none() {
                     let center_chunk =
                         Vector2::new(approximate_exit_pos.0.x >> 4, approximate_exit_pos.0.z >> 4);
-                    for dx in -1..=1 {
-                        for dz in -1..=1 {
-                            let chunk_pos = Vector2::new(center_chunk.x + dx, center_chunk.y + dz);
-                            dest_world.level.get_or_fetch_chunk(chunk_pos, |_| ()).await;
-                        }
-                    }
+                    let level = &dest_world.level;
+                    futures::future::join_all((-1..=1).flat_map(|dx| {
+                        (-1..=1).map(move |dz| {
+                            level.get_or_fetch_chunk(
+                                Vector2::new(center_chunk.x + dx, center_chunk.y + dz),
+                                |_| (),
+                            )
+                        })
+                    }))
+                    .await;
 
                     if let Some((build_pos, axis, is_fallback)) = NetherPortal::find_safe_location(
                         &dest_world,

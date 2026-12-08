@@ -525,16 +525,23 @@ impl NetherPortal {
                 candidate_chunks.push(chunk);
             }
         }
+        let mut needed: Vec<Vector2<i32>> = Vec::new();
         for chunk in &candidate_chunks {
             for dx in -1..=1 {
                 for dz in -1..=1 {
-                    world
-                        .level
-                        .get_or_fetch_chunk(Vector2::new(chunk.x + dx, chunk.y + dz), |_| ())
-                        .await;
+                    let pos = Vector2::new(chunk.x + dx, chunk.y + dz);
+                    if !needed.contains(&pos) {
+                        needed.push(pos);
+                    }
                 }
             }
         }
+        futures::future::join_all(
+            needed
+                .into_iter()
+                .map(|pos| world.level.get_or_fetch_chunk(pos, |_| ())),
+        )
+        .await;
 
         let worldborder = world
             .worldborder

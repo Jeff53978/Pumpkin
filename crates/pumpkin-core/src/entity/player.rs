@@ -284,11 +284,11 @@ use pumpkin_protocol::java::client::play::{
     CChangeDifficulty, CCloseContainer, CCombatDeath, CCustomPayload, CDisguisedChatMessage,
     CEntityAnimation, CEntityPositionSync, CEntityVelocity, CGameEvent, CHurtAnimation,
     CItemCooldown, CMapItemData, COpenBook, COpenMountScreen, COpenScreen, COpenSignEditor,
-    CParticle, CPlayServerLinks, CPlayerAbilities, CPlayerInfoUpdate, CPlayerPosition, CRemovePlayerInfo,
-    CPlayerSpawnPosition, CRespawn, CSetCamera, CSetContainerContent, CSetContainerProperty,
-    CSetContainerSlot, CSetCursorItem, CSetExperience, CSetHealth, CSetPlayerInventory,
-    CSetSelectedSlot, CSoundEffect, CStopSound, CSubtitle, CSystemChatMessage, CTabList,
-    CTitleAnimation, CTitleText, CUnloadChunk, CUpdateTime, GameEvent, MapIcon, MapPatch,
+    CParticle, CPlayServerLinks, CPlayerAbilities, CPlayerInfoUpdate, CPlayerPosition,
+    CPlayerSpawnPosition, CRemovePlayerInfo, CRespawn, CSetCamera, CSetContainerContent,
+    CSetContainerProperty, CSetContainerSlot, CSetCursorItem, CSetExperience, CSetHealth,
+    CSetPlayerInventory, CSetSelectedSlot, CSoundEffect, CStopSound, CSubtitle, CSystemChatMessage,
+    CTabList, CTitleAnimation, CTitleText, CUnloadChunk, CUpdateTime, GameEvent, MapIcon, MapPatch,
     PlayerAction, PlayerInfoFlags, PlayerSpawnData, PreviousMessage, Statistic,
 };
 use pumpkin_protocol::java::server::play::{
@@ -305,7 +305,6 @@ use pumpkin_util::text::click::ClickEvent;
 use pumpkin_util::text::color::NamedColor;
 use pumpkin_util::text::hover::HoverEvent;
 use pumpkin_util::{Difficulty, GameMode, Hand};
-use pumpkin_world::biome;
 use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
 
 use crate::block;
@@ -743,6 +742,8 @@ pub struct Player {
     pub fishing_bobber: AtomicI32,
     pub bedrock_skin: arc_swap::ArcSwap<pumpkin_protocol::bedrock::client::Skin>,
     pub seen_credits: AtomicBool,
+    /// Vanilla `wonGame`, see [`Self::WON_GAME_CREDITS`].
+    pub won_game: AtomicU8,
     pub warden_spawn_tracker: std::sync::Mutex<WardenSpawnTracker>,
     pub score: AtomicI32,
     pub spawn_extra_particles_on_fall: AtomicBool,
@@ -1087,6 +1088,7 @@ impl Player {
             fishing_bobber: AtomicI32::new(-1),
             bedrock_skin: ArcSwap::new(Arc::new(bedrock_skin)),
             seen_credits: AtomicBool::new(false),
+            won_game: AtomicU8::new(Self::WON_GAME_NONE),
             warden_spawn_tracker: std::sync::Mutex::new(WardenSpawnTracker::default()),
             score: AtomicI32::new(0),
             spawn_extra_particles_on_fall: AtomicBool::new(false),
@@ -1332,7 +1334,8 @@ impl Player {
             }],
         ));
         if matches!(self.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
-            self.world().broadcast_simulated_player_tab_list_visibility(self);
+            self.world()
+                .broadcast_simulated_player_tab_list_visibility(self);
         }
     }
 
@@ -4666,6 +4669,8 @@ impl Player {
             let lock = world.level_info.load();
             lock.game_rules.advance_time
         };
+        // Before locking this world's time: the overworld's age takes that same lock.
+        let game_time = world.client_game_time();
 
         let (clock_packet, time_packet) = {
             let l_world = world
@@ -4681,19 +4686,13 @@ impl Player {
                 let paused = l_world.paused || !advance_time;
                 let rate = if paused { 0.0 } else { l_world.rate };
                 (
-                    CUpdateTime::new_clock(
-                        l_world.world_age,
-                        0,
-                        time_of_day,
-                        l_world.partial_tick,
-                        rate,
-                    ),
+                    CUpdateTime::new_clock(game_time, 0, time_of_day, l_world.partial_tick, rate),
                     CSetTime::new(time_of_day as _),
                 )
             } else {
                 let (total_ticks, partial_tick, rate) = l_world.pack_network_state(advance_time);
                 (
-                    CUpdateTime::new_clock(l_world.world_age, 0, total_ticks, partial_tick, rate),
+                    CUpdateTime::new_clock(game_time, 0, total_ticks, partial_tick, rate),
                     CSetTime::new(l_world.query_daytime() as _),
                 )
             }
@@ -5231,7 +5230,7 @@ impl Player {
                         let packet = CRespawn::new(
                             PlayerSpawnData::new(
                                 new_world.dimension.clone(),
-                                biome::hash_seed(new_world.level.seed.0), // seed
+                                new_world.client_hashed_seed(), // seed
                                 self.gamemode.load() as u8,
                                 self.previous_gamemode.load().unwrap_or(self.gamemode.load()) as i8,
                                 false,
@@ -5731,6 +5730,54 @@ impl Player {
         let health = self.living_entity.health.load();
         self.living_entity
             .damage(self, health + 10.0, DamageType::OUT_OF_WORLD);
+    }
+
+    pub const WON_GAME_NONE: u8 = 0;
+    /// Left the End and waits for the client to close the credits.
+    pub const WON_GAME_CREDITS: u8 = 1;
+    /// The respawn out of the End is running.
+    pub const WON_GAME_RESPAWNING: u8 = 2;
+
+    /// Respawns a player who left the End, keeping all player data like vanilla `respawn(player, true)`.
+    pub fn respawn_from_end(self: &Arc<Self>) {
+        let player = self.clone();
+        self.spawn_task(async move {
+            player.world().clone().respawn_player(&player, true).await;
+            player
+                .won_game
+                .store(Self::WON_GAME_NONE, Ordering::Relaxed);
+        });
+    }
+
+    /// Vanilla `showEndCredits`; the overworld respawn follows once the client closes them.
+    pub fn show_end_credits(self: &Arc<Self>) {
+        match self.client.as_ref() {
+            crate::net::ClientPlatform::Java(client) => {
+                if let Ok(data) = client.serialize_packet(&CGameEvent::new(GameEvent::WinGame, 1.0))
+                {
+                    client.try_enqueue_packet(data);
+                }
+            }
+            crate::net::ClientPlatform::Bedrock(client) => {
+                if let Ok(data) =
+                    client.serialize_packet(&pumpkin_protocol::bedrock::client::CShowCredits {
+                        player_runtime_id: (self.get_entity().entity_id as u64).into(),
+                        credits_state: 0.into(),
+                    })
+                {
+                    client.try_enqueue_packet(data);
+                }
+                // Bedrock never asks for the respawn after its credits.
+                self.won_game
+                    .store(Self::WON_GAME_RESPAWNING, Ordering::Relaxed);
+                self.respawn_from_end();
+            }
+            crate::net::ClientPlatform::SimulatedPlayer(_) => {
+                self.won_game
+                    .store(Self::WON_GAME_RESPAWNING, Ordering::Relaxed);
+                self.respawn_from_end();
+            }
+        }
     }
 
     pub fn send_health(&self) {
@@ -6265,12 +6312,12 @@ impl Player {
             .no_physics
             .store(gamemode == GameMode::Spectator, Ordering::Relaxed);
         self.broadcast_tab_update(&CPlayerInfoUpdate::new(
-                PlayerInfoFlags::UPDATE_GAME_MODE.bits(),
-                &[pumpkin_protocol::java::client::play::Player {
-                    uuid: self.gameprofile.id,
-                    actions: &[PlayerAction::UpdateGameMode((gamemode as i32).into())],
-                }],
-            ));
+            PlayerInfoFlags::UPDATE_GAME_MODE.bits(),
+            &[pumpkin_protocol::java::client::play::Player {
+                uuid: self.gameprofile.id,
+                actions: &[PlayerAction::UpdateGameMode((gamemode as i32).into())],
+            }],
+        ));
 
         self.client.try_enqueue_packet_editioned(
             &CGameEvent::new(GameEvent::ChangeGameMode, gamemode as i32 as f32),

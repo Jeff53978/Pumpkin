@@ -257,16 +257,12 @@ impl MemoryStore {
     }
 
     pub fn erase(&mut self, id: MemoryModuleId) {
-        if id == types::JOB_SITE.id() && self.slots.get(id.index()).is_some_and(|s| s.as_ref().is_some_and(|s| s.value.is_some())) {
-            tracing::warn!("DBGVIL erase job_site {}", std::backtrace::Backtrace::force_capture());
-        }
         if let Some(Some(slot)) = self.slots.get_mut(id.index()) {
             slot.clear();
         }
     }
 
     pub fn clear_all(&mut self) {
-        tracing::warn!("DBGVIL clear_all {}", std::backtrace::Backtrace::force_capture());
         for slot in self.slots.iter_mut().flatten() {
             slot.clear();
         }
@@ -311,18 +307,15 @@ impl MemoryStore {
     }
 
     pub fn load_packed(&mut self, packed: &PackedMemories) {
-        tracing::warn!("DBGVIL load_packed {:?}", packed.0.iter().map(|(id, _, _)| id.name()).collect::<Vec<_>>());
         for (id, tag, ttl) in &packed.0 {
             let Some(codec) = types::codec_of(*id) else {
                 continue;
             };
             let Some(value) = (codec.decode)(tag) else {
-                tracing::warn!("DBGVIL undecodable {}", id.name());
                 tracing::debug!("Dropping undecodable brain memory {}", id.name());
                 continue;
             };
             let Some(Some(slot)) = self.slots.get_mut(id.index()) else {
-                tracing::warn!("DBGVIL unregistered {}", id.name());
                 continue;
             };
             if value.is_empty_collection() {

@@ -343,11 +343,14 @@ impl GenerationSchedule {
             };
         }
         let eff_level = base_level.saturating_sub(stage_radius);
-        if let Some(dst) = last_high_priority.first_dependent_distance(pos, stage) {
+        if last_high_priority
+            .first_dependent_distance(pos, stage)
+            .is_some()
+        {
+            // Force tickets only win ties: like vanilla, a lower level (a player's nearer view
+            // chunks) still goes first, so bulk force-loading cannot starve players.
             return TaskPriority {
-                eff_level: eff_level
-                    .saturating_sub(100)
-                    .saturating_add((dst as i8).saturating_sub(stage_radius).max(0)),
+                eff_level: eff_level.saturating_sub(1),
                 rev_stage,
                 x: pos.x,
                 z: pos.y,
