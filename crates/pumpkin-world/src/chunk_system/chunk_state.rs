@@ -273,10 +273,12 @@ impl Chunk {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
         };
+        let mut block_ticks = saved.block_ticks.to_vec();
+        block_ticks.extend(chunk.block_ticks.to_vec());
         let mut fluid_ticks = saved.fluid_ticks.to_vec();
         fluid_ticks.extend(chunk.fluid_ticks.to_vec());
         ChunkData {
-            block_ticks: ChunkTickScheduler::from_iter(saved.block_ticks.to_vec()),
+            block_ticks: ChunkTickScheduler::from_iter(block_ticks),
             fluid_ticks: ChunkTickScheduler::from_iter(fluid_ticks),
             inhabited_time: AtomicU64::new(saved.inhabited_time.load(Ordering::Relaxed)),
             custom_data: Mutex::new(clone(&saved.custom_data)),
@@ -386,7 +388,7 @@ impl Chunk {
             x: proto_chunk.x,
             z: proto_chunk.z,
             dirty: AtomicBool::new(true),
-            block_ticks: ChunkTickScheduler::default(),
+            block_ticks: ChunkTickScheduler::from_iter(proto_chunk.block_ticks),
             fluid_ticks: ChunkTickScheduler::from_iter(proto_chunk.fluid_ticks),
             pending_block_entities: Mutex::new(pending_block_entities),
             status: proto_chunk.stage.into(),

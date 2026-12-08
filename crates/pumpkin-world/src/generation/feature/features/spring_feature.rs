@@ -134,7 +134,7 @@ impl SpringFeatureFeature {
             chunk.set_block_state(&pos.0, self.state);
             let (fluid, state) = Fluid::fluid_state_of(self.state.id);
             if !state.is_empty {
-                chunk.schedule_fluid_tick(&pos.0, fluid);
+                chunk.schedule_fluid_tick(&pos.0, fluid, 0);
             }
             return true;
         }

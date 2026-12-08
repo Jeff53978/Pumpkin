@@ -80,9 +80,19 @@ pub trait GenerationCache: HeightLimitView + BlockAccessor {
     fn get_sky_light_level(&self, pos: &BlockPos) -> u8;
     fn get_block_light_level(&self, pos: &BlockPos) -> u8;
     fn set_block_state(&mut self, pos: &Vector3<i32>, block_state: &BlockState);
-    fn schedule_fluid_tick(&mut self, pos: &Vector3<i32>, fluid: &'static Fluid) {
+    fn schedule_fluid_tick(&mut self, pos: &Vector3<i32>, fluid: &'static Fluid, delay: u8) {
         if let Some(chunk) = self.get_chunk_mut(pos.x >> 4, pos.z >> 4) {
-            chunk.schedule_fluid_tick(pos.x, pos.y, pos.z, fluid);
+            chunk.fluid_ticks.push(ScheduledTick {
+                delay,
+                priority: TickPriority::Normal,
+                position: BlockPos(*pos),
+                value: fluid,
+            });
+        }
+    }
+    fn schedule_block_tick(&mut self, pos: &Vector3<i32>, block: &'static Block, delay: u8) {
+        if let Some(chunk) = self.get_chunk_mut(pos.x >> 4, pos.z >> 4) {
+            chunk.schedule_block_tick(pos.x, pos.y, pos.z, block, delay);
         }
     }
     fn add_block_entity(&mut self, pos: &Vector3<i32>, nbt: NbtCompound);
@@ -167,6 +177,7 @@ pub struct ProtoChunk {
     pub blending_data: Option<crate::generation::blender::blending_data::BlendingData>,
     pub pending_block_entities: Vec<NbtCompound>,
     pending_structure_entities: Vec<NbtCompound>,
+    pub block_ticks: Vec<ScheduledTick<&'static Block>>,
     pub fluid_ticks: Vec<ScheduledTick<&'static Fluid>>,
     pub(crate) surface_height_cache: FxHashMap<u64, i32>,
     pub(crate) aquifer_sampler:
@@ -291,6 +302,7 @@ impl ProtoChunk {
             blending_data: None,
             pending_block_entities: Vec::new(),
             pending_structure_entities: Vec::new(),
+            block_ticks: Vec::new(),
             fluid_ticks: Vec::new(),
             surface_height_cache: FxHashMap::default(),
             aquifer_sampler: None,
@@ -498,6 +510,22 @@ impl ProtoChunk {
 
     pub fn take_pending_structure_entities(&mut self) -> Vec<NbtCompound> {
         std::mem::take(&mut self.pending_structure_entities)
+    }
+
+    pub fn schedule_block_tick(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        block: &'static Block,
+        delay: u8,
+    ) {
+        self.block_ticks.push(ScheduledTick {
+            delay,
+            priority: TickPriority::Normal,
+            position: BlockPos::new(x, y, z),
+            value: block,
+        });
     }
 
     pub fn schedule_fluid_tick(&mut self, x: i32, y: i32, z: i32, fluid: &'static Fluid) {

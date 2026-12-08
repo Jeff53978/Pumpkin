@@ -122,7 +122,7 @@ impl LakeFeature {
                         let (fluid, state) =
                             GenerationCache::get_fluid_and_fluid_state(chunk, &fluid_pos.0);
                         if !state.is_empty {
-                            chunk.schedule_fluid_tick(&fluid_pos.0, fluid);
+                            chunk.schedule_fluid_tick(&fluid_pos.0, fluid, 0);
                         }
                     }
                 }

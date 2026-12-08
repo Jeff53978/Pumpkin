@@ -307,13 +307,51 @@ impl TreeFeature {
         direction: pumpkin_data::BlockDirection,
         neighbor_pos: BlockPos,
     ) {
+        Self::schedule_leaf_ticks(chunk, pos, neighbor_pos);
         if let Some(new_state) = Self::get_updated_edge_state(chunk, pos, direction) {
             chunk.set_block_state(&pos.0, new_state);
         }
+        Self::schedule_leaf_ticks(chunk, neighbor_pos, pos);
         if let Some(new_neighbor_state) =
             Self::get_updated_edge_state(chunk, neighbor_pos, direction.opposite())
         {
             chunk.set_block_state(&neighbor_pos.0, new_neighbor_state);
+        }
+    }
+
+    /// Vanilla `LeavesBlock.updateShape`: the state stays as it is, the scheduled tick fixes the
+    /// distance once the chunk is in the world.
+    fn schedule_leaf_ticks<T: GenerationCache>(
+        chunk: &mut T,
+        pos: BlockPos,
+        neighbor_pos: BlockPos,
+    ) {
+        let state_id = GenerationCache::get_block_state(chunk, &pos.0);
+        let block = state_id.to_block_id();
+        if !OakLeavesLikeProperties::handles_block_id(block) {
+            return;
+        }
+        let props = OakLeavesLikeProperties::from_state_id(state_id);
+        if props.waterlogged {
+            let water = &pumpkin_data::fluid::Fluid::WATER;
+            chunk.schedule_fluid_tick(&pos.0, water, water.flow.tick_delay);
+        }
+        let neighbor = GenerationCache::get_block_state(chunk, &neighbor_pos.0).to_block_id();
+        let neighbor_distance =
+            if neighbor.has_tag(tag::Block::MINECRAFT_PREVENTS_NEARBY_LEAF_DECAY) {
+                0
+            } else if OakLeavesLikeProperties::handles_block_id(neighbor) {
+                OakLeavesLikeProperties::from_state_id(GenerationCache::get_block_state(
+                    chunk,
+                    &neighbor_pos.0,
+                ))
+                .distance
+            } else {
+                7
+            };
+        let distance = neighbor_distance + 1;
+        if distance != 1 || props.distance != distance {
+            chunk.schedule_block_tick(&pos.0, block.to_block(), 1);
         }
     }
 
@@ -326,39 +364,6 @@ impl TreeFeature {
         use pumpkin_data::{Block, BlockDirection};
 
         let state_id = GenerationCache::get_block_state(chunk, &pos.0);
-        let block = state_id.to_block_id();
-        if OakLeavesLikeProperties::handles_block_id(block) {
-            let distance = BlockDirection::all()
-                .into_iter()
-                .map(|direction| {
-                    let neighbor = GenerationCache::get_block_state(
-                        chunk,
-                        &pos.offset(direction.to_offset()).0,
-                    );
-                    if neighbor
-                        .to_block_id()
-                        .has_tag(tag::Block::MINECRAFT_PREVENTS_NEARBY_LEAF_DECAY)
-                    {
-                        1
-                    } else if OakLeavesLikeProperties::handles_block_id(neighbor.to_block_id()) {
-                        OakLeavesLikeProperties::from_state_id(neighbor)
-                            .distance
-                            .saturating_add(1)
-                    } else {
-                        7
-                    }
-                })
-                .min()
-                .unwrap_or(7)
-                .min(7);
-            let mut props = OakLeavesLikeProperties::from_state_id(state_id);
-            if props.distance != distance {
-                props.distance = distance;
-                return Some(&block.to_block().states[props.to_index() as usize]);
-            }
-            return None;
-        }
-
         if BlockId::from_state_id(state_id) != BlockId::VINE
             || dir_to_neighbor == BlockDirection::Down
         {
