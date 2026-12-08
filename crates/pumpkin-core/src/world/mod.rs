@@ -8698,9 +8698,9 @@ impl World {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if loaded {
-                loading.add_force_ticket(pos);
+                loading.add_plugin_ticket(pos);
             } else {
-                loading.remove_force_ticket(pos);
+                loading.remove_plugin_ticket(pos);
             }
             loading.send_change();
         }

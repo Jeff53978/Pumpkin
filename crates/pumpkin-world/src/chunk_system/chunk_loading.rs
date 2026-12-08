@@ -194,6 +194,16 @@ impl ChunkLoading {
         self.remove_ticket(pos, Self::FULL_CHUNK_LEVEL);
     }
 
+    /// A plugin's load ticket: it loads the chunk fully like a force ticket, but without the
+    /// force ticket's priority, so players, portals and `/forceload` are served first.
+    pub fn add_plugin_ticket(&mut self, pos: ChunkPos) {
+        self.add_ticket(pos, Self::FULL_CHUNK_LEVEL);
+    }
+
+    pub fn remove_plugin_ticket(&mut self, pos: ChunkPos) {
+        self.remove_ticket(pos, Self::FULL_CHUNK_LEVEL);
+    }
+
     pub fn add_ticket(&mut self, pos: ChunkPos, level: i8) {
         // debug!("add ticket at {pos:?} level {level}");
         debug_assert!(level < Self::MAX_LEVEL);
