@@ -460,10 +460,18 @@ impl TrackedEntity {
     }
 
     fn broadcast_to_player(&self, player: &Player) -> bool {
+        // Vanilla `ServerPlayer.broadcastToPlayer`: a spectator sees players not spectating
+        // through another entity; everyone else sees non-spectators.
         self.entity.get_player().is_none_or(|target_player| {
-            (player.gamemode.load() == GameMode::Spectator
-                || target_player.gamemode.load() != GameMode::Spectator)
-                && player.can_see(&target_player.gameprofile.id)
+            let visible = if player.gamemode.load() == GameMode::Spectator {
+                target_player
+                    .camera_target_id
+                    .load()
+                    .is_none_or(|camera| camera == target_player.entity_id())
+            } else {
+                target_player.gamemode.load() != GameMode::Spectator
+            };
+            visible && player.can_see(&target_player.gameprofile.id)
         })
     }
 

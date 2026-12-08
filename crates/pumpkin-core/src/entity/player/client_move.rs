@@ -240,6 +240,9 @@ impl Player {
             entity.horizontal_collision.store(false, Ordering::Relaxed);
             self.apply_and_broadcast_look(requested);
             entity.movement.store(Vector3::default());
+            if let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
+                chunker::update_position(&player);
+            }
             return ClientMoveOutcome::Applied;
         }
 
@@ -355,7 +358,9 @@ impl Player {
             self.living_entity.try_reset_current_impulse_context();
         }
 
-        if pos_changed && let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
+        // Vanilla `ChunkMap.move` runs for every accepted move packet, not only on a position
+        // change, so tracking catches up with gamemode changes while standing still.
+        if let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
             chunker::update_position(&player);
         }
         if delta.length_squared() > 1.0E-5 {
