@@ -148,21 +148,46 @@ struct Session {
     world: Option<String>,
 }
 
+/// Whether `world` is the server's own world for its dimension, not one made by a plugin.
+fn is_main_world(server: &Server, world: &pumpkin_plugin_api::world::World) -> bool {
+    let dimension = world.get_dimension();
+    server
+        .get_all_worlds()
+        .into_iter()
+        .find(|other| other.get_dimension() == dimension)
+        .is_none_or(|main| main.get_name() == world.get_name())
+}
+
 /// Identifies a world for caching and job lookup. Plugin-created worlds share a dimension with
-/// the main world, so they also carry their own name; the main world keeps the bare dimension
-/// so its existing cache stays valid.
+/// a main world, so they also carry their own name; main worlds keep the bare dimension.
 fn world_key(server: &Server, world: &pumpkin_plugin_api::world::World) -> String {
     let dimension = world.get_dimension();
-    let name = world.get_name();
-    let is_main = server
-        .get_all_worlds()
-        .first()
-        .is_some_and(|main| main.get_name() == name);
-    if is_main {
+    if is_main_world(server, world) {
         dimension
     } else {
-        format!("{name}/{dimension}")
+        format!("{}/{dimension}", world.get_name())
     }
+}
+
+/// The level key the client has for `world`: the server gives plugin worlds `pumpkin:<name>`,
+/// so their LODs do not end up in the main world's storage on the client.
+fn client_dimension(server: &Server, world: &pumpkin_plugin_api::world::World) -> String {
+    if is_main_world(server, world) {
+        return world.get_dimension();
+    }
+    let path: String = world
+        .get_name()
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("pumpkin:{path}")
 }
 
 /// Only the main worlds keep a LOD cache. Plugin worlds such as the hub and the flat test
@@ -494,7 +519,7 @@ impl CommandHandler for LodCommandHandler {
                     return Ok(0);
                 }
                 let total = pending.len();
-                let dimension = world.get_dimension();
+                let dimension = client_dimension(&server, &world);
                 let key = world_key(&server, &world);
                 info!(
                     world = %key,
@@ -841,7 +866,7 @@ impl TickHandler {
                 continue;
             };
             let world = player.get_world();
-            let dimension = world.get_dimension();
+            let dimension = client_dimension(server, &world);
             let key = world_key(server, &world);
             let session_state = self.sessions.lock().ok().and_then(|mut sessions| {
                 let session = sessions.get_mut(&name)?;

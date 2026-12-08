@@ -68,6 +68,8 @@ pub struct PlayerSpawnData {
     pub portal_cooldown: VarInt,
     /// The height of the ocean level, usually 63 (Added in 1.21.2).
     pub sealevel: VarInt,
+    /// The level key, when it is not the dimension's own (a world made by a plugin).
+    pub level_name: Option<String>,
 }
 
 impl PlayerSpawnData {
@@ -94,7 +96,15 @@ impl PlayerSpawnData {
             death_dimension_name,
             portal_cooldown,
             sealevel,
+            level_name: None,
         }
+    }
+
+    /// Sends `level_name` as the level key instead of the dimension's name.
+    #[must_use]
+    pub fn with_level_name(mut self, level_name: Option<String>) -> Self {
+        self.level_name = level_name;
+        self
     }
 
     pub fn write_packet_data(
@@ -111,7 +121,11 @@ impl PlayerSpawnData {
         } else {
             write.write_i8(self.dimension.id as i8)?;
         }
-        write.write_string(self.dimension.minecraft_name)?;
+        write.write_string(
+            self.level_name
+                .as_deref()
+                .unwrap_or(self.dimension.minecraft_name),
+        )?;
         write.write_i64_be(self.hashed_seed)?;
         write_game_modes(&mut write, self.game_mode, self.previous_gamemode, *version)?;
         write.write_bool(self.debug)?;
@@ -162,7 +176,9 @@ impl PlayerSpawnData {
             }
         };
 
-        let _world_name = read.get_str()?;
+        let world_name = read.get_str()?;
+        let level_name =
+            (&*world_name != dimension.minecraft_name).then(|| String::from(world_name));
         let hashed_seed = read.get_i64_be()?;
         let (game_mode, previous_gamemode) = read_game_modes(read, *version)?;
         let debug = read.get_bool()?;
@@ -202,6 +218,7 @@ impl PlayerSpawnData {
             death_dimension_name,
             portal_cooldown,
             sealevel,
+            level_name,
         })
     }
 }

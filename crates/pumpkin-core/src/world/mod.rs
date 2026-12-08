@@ -801,6 +801,20 @@ impl World {
             .unwrap_or("world")
     }
 
+    /// The level key clients get for this world. Worlds made by plugins share their dimension
+    /// with a main world, so they get a key of their own: like a vanilla dimension change, the
+    /// client then builds a new level instead of keeping the old one's weather and LODs.
+    #[must_use]
+    pub fn client_level_name(&self) -> Option<String> {
+        let name = self.get_world_name();
+        let server = self.server.upgrade()?;
+        let worlds = server.worlds.load();
+        let main = worlds
+            .iter()
+            .find(|world| world.dimension.minecraft_name == self.dimension.minecraft_name)?;
+        (main.get_world_name() != name).then(|| plugin_level_name(name))
+    }
+
     /// The hashed seed sent to clients in the login and respawn packets.
     ///
     /// Plugin-created worlds share the server seed, while client mods such as Voxy and map
@@ -4298,7 +4312,8 @@ impl World {
                     last_death_location,
                     VarInt(player.get_entity().portal_cooldown.load(Ordering::Relaxed) as i32),
                     self.sea_level.into(),
-                ),
+                )
+                .with_level_name(self.client_level_name()),
                 server.advanced_config.networking.java.online_mode,
                 // This should stay true even when reports are disabled.
                 // It prevents the annoying popup when joining the server.
@@ -5153,7 +5168,8 @@ impl World {
                     last_death_location,
                     VarInt(player.get_entity().portal_cooldown.load(Ordering::Relaxed) as i32),
                     target_world.sea_level.into(),
-                ),
+                )
+                .with_level_name(target_world.client_level_name()),
                 data_kept,
             ))
             .await;
@@ -9227,6 +9243,23 @@ fn block_entity_nbt(block_entity: &dyn BlockEntity) -> NbtCompound {
     let mut nbt = NbtCompound::new();
     block_entity.write_internal(&mut nbt);
     nbt
+}
+
+/// `pumpkin:<world name>`, with the characters a resource path does not allow replaced.
+#[must_use]
+pub fn plugin_level_name(world_name: &str) -> String {
+    let path: String = world_name
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("pumpkin:{path}")
 }
 
 #[cfg(test)]
