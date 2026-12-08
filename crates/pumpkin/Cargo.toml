@@ -28,6 +28,7 @@ rustls.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 tracing.workspace = true
 console-subscriber = { workspace = true, optional = true }
+mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -37,6 +38,8 @@ libc.workspace = true
 
 [features]
 console-subscriber = ["dep:console-subscriber"]
+# mimalloc instead of the system allocator.
+mimalloc = ["dep:mimalloc"]
 # Load plugins built against the v0.2 API. Off until the v0.2 ABI is finished.
 plugin-v0_2 = ["pumpkin-wasm-host/v0_2"]
 

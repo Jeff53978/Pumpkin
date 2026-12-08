@@ -14,6 +14,10 @@ use std::{
     sync::{OnceLock, atomic::Ordering},
     thread::{self, ThreadId},
 };
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(not(any(unix, windows)))]
 use tokio::signal::ctrl_c;
 #[cfg(unix)]
