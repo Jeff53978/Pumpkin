@@ -1,14 +1,17 @@
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::block_properties::{PistonHeadLikeProperties, PistonType};
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::{Block, BlockDirection, BlockState};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
 use pumpkin_world::block::BlockStateCodec;
 
 use crate::block::blocks::piston::piston::PistonProps;
+use crate::entity::EntityBase;
 use crate::world::{BlockFlags, World};
 
 use super::BlockEntity;
@@ -71,6 +74,11 @@ impl PistonBlockEntity {
                     .get_block_collision_shapes_at(&pos)
                     .map(|shape| shape.at_pos(pos)),
             );
+        }
+        if self.current_progress.load() < 1.0
+            && NOCLIP.with(Cell::get) == Some(self.movement_direction())
+        {
+            return shapes;
         }
         let offset = Self::dir_vec(
             self.facing,
@@ -158,7 +166,7 @@ impl PistonBlockEntity {
         let cause_bounce = Block::from_state_id(self.pushed_block_state.id) == &Block::SLIME_BLOCK;
         for entity in world.get_entities_at_box(&query) {
             let e = entity.get_entity();
-            if e.no_physics.load(Ordering::Relaxed) {
+            if PISTON_IGNORED_ENTITIES.contains(&e.entity_type) {
                 continue;
             }
             // Player movement is client-authoritative; vanilla still nudges them
@@ -195,9 +203,62 @@ impl PistonBlockEntity {
             if push <= 0.0 {
                 continue;
             }
-            Self::move_entity(e, motion_dir, push.min(delta) + 0.01);
+            Self::move_entity_by_piston(
+                motion_dir,
+                entity.as_ref(),
+                motion_dir,
+                push.min(delta) + 0.01,
+            );
             if !self.extending && self.source {
-                Self::push_out_of_piston_body(e, &pos, motion_dir, delta);
+                Self::push_out_of_piston_body(entity.as_ref(), &pos, motion_dir, delta);
+            }
+        }
+    }
+
+    /// Vanilla `PistonMovingBlockEntity.moveStuckEntities`: a moving honey block drags the
+    /// entities standing on it sideways.
+    fn move_stuck_entities(&self, world: &Arc<World>, new_progress: f32) {
+        const STICKY_HEIGHT: f64 = 1.500_001;
+        if self.pushed_block_state.id != Block::HONEY_BLOCK.default_state.id {
+            return;
+        }
+        let motion_dir = self.movement_direction();
+        if matches!(motion_dir, BlockDirection::Up | BlockDirection::Down) {
+            return;
+        }
+        let pos = self.position;
+        let sticky_top = self
+            .pushed_block_state
+            .get_block_collision_shapes()
+            .map(|shape| shape.max.y)
+            .fold(0.0, f64::max);
+        let offset = Self::dir_vec(
+            motion_dir,
+            f64::from(self.amount_extended(self.last_progress.load())),
+        );
+        let area = BoundingBox::new(
+            Vector3::new(0.0, sticky_top, 0.0),
+            Vector3::new(1.0, STICKY_HEIGHT, 1.0),
+        )
+        .at_pos(pos)
+        .shift(offset);
+        let delta = f64::from(new_progress - self.last_progress.load());
+        for entity in world.get_all_at_box(&area) {
+            let e = entity.get_entity();
+            if PISTON_IGNORED_ENTITIES.contains(&e.entity_type)
+                || entity.get_player().is_some()
+                || !e.on_ground.load(Ordering::Relaxed)
+            {
+                continue;
+            }
+            let entity_pos = e.pos.load();
+            if e.get_supporting_block_pos() == Some(pos)
+                || (entity_pos.x >= area.min.x
+                    && entity_pos.x <= area.max.x
+                    && entity_pos.z >= area.min.z
+                    && entity_pos.z <= area.max.z)
+            {
+                Self::move_entity_by_piston(motion_dir, entity.as_ref(), motion_dir, delta);
             }
         }
     }
@@ -219,20 +280,30 @@ impl PistonBlockEntity {
         }
     }
 
-    fn move_entity(entity: &crate::entity::Entity, dir: BlockDirection, distance: f64) {
-        let new_pos = entity.pos.load() + Self::dir_vec(dir, distance);
-        entity.set_pos(new_pos);
+    /// Vanilla `moveEntityByPiston`.
+    fn move_entity_by_piston(
+        piston_direction: BlockDirection,
+        entity: &dyn EntityBase,
+        dir: BlockDirection,
+        distance: f64,
+    ) {
+        NOCLIP.with(|noclip| noclip.set(Some(piston_direction)));
+        entity
+            .get_entity()
+            .move_by_piston(entity, Self::dir_vec(dir, distance));
+        NOCLIP.with(|noclip| noclip.set(None));
     }
 
     /// Vanilla `push`: when a piston head retracts, shove entities that ended up
     /// inside the piston-body cube back out the opposite direction (slightly past
     /// the move they just got, so the net motion is essentially zero).
     fn push_out_of_piston_body(
-        entity: &crate::entity::Entity,
+        caller: &dyn EntityBase,
         piston_pos: &BlockPos,
         motion_dir: BlockDirection,
         amount: f64,
     ) {
+        let entity = caller.get_entity();
         let body_aabb = BoundingBox::from_block(piston_pos);
         let entity_aabb = entity.bounding_box.load();
         if !body_aabb.intersects(&entity_aabb) {
@@ -247,7 +318,7 @@ impl PistonBlockEntity {
         ) + 0.01;
         if (e - f).abs() < 0.01 {
             let distance = e.min(amount) + 0.01;
-            Self::move_entity(entity, back, distance);
+            Self::move_entity_by_piston(motion_dir, caller, back, distance);
         }
     }
 
@@ -299,6 +370,23 @@ impl PistonBlockEntity {
         }
     }
 }
+
+thread_local! {
+    /// Vanilla `PistonMovingBlockEntity.NOCLIP`: while a piston moves an entity, moving blocks
+    /// travelling the same way do not collide with it.
+    static NOCLIP: Cell<Option<BlockDirection>> = const { Cell::new(None) };
+}
+
+/// Entities whose vanilla `getPistonPushReaction` is `IGNORE`.
+const PISTON_IGNORED_ENTITIES: [&EntityType; 7] = [
+    &EntityType::AREA_EFFECT_CLOUD,
+    &EntityType::BLOCK_DISPLAY,
+    &EntityType::ITEM_DISPLAY,
+    &EntityType::TEXT_DISPLAY,
+    &EntityType::INTERACTION,
+    &EntityType::MARKER,
+    &EntityType::OMINOUS_ITEM_SPAWNER,
+];
 
 const FACING: &str = "facing";
 const LAST_PROGRESS: &str = "progress";
@@ -354,6 +442,7 @@ impl BlockEntity for PistonBlockEntity {
         }
         let new_progress = (current_progress + 0.5).min(1.0);
         self.push_entities(world, new_progress);
+        self.move_stuck_entities(world, new_progress);
         self.current_progress.store(new_progress);
     }
 
