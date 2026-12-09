@@ -1736,6 +1736,9 @@ pub struct Entity {
     pub synched_data: synched_entity_data::SynchedEntityData,
     /// Multiplies movement for one tick before being reset
     pub movement_multiplier: AtomicCell<Vector3<f64>>,
+    /// Vanilla `pistonDeltas` and `pistonDeltasGameTime`.
+    pub piston_deltas: AtomicCell<Vector3<f64>>,
+    pub piston_deltas_game_time: AtomicCell<i64>,
     /// Vanilla `needsSync`: tracker resyncs position and velocity of entities
     pub velocity_dirty: AtomicBool,
     /// Vanilla `requiresPrecisePosition`: forces absolute position syncs instead of delta move packets.
@@ -2014,6 +2017,8 @@ impl Entity {
             first_tick: AtomicBool::new(true),
             synched_data: synched_entity_data::SynchedEntityData::new(),
             movement_multiplier: AtomicCell::new(Vector3::default()),
+            piston_deltas: AtomicCell::new(Vector3::default()),
+            piston_deltas_game_time: AtomicCell::new(-1),
             velocity_dirty: AtomicBool::new(true),
             requires_precise_position: AtomicBool::new(false),
             sync_velocity: AtomicBool::new(false),
@@ -3433,6 +3438,60 @@ impl Entity {
 
     pub fn move_pos(&self, delta: Vector3<f64>) {
         self.set_pos(self.pos.load() + delta);
+    }
+
+    /// Vanilla `Entity.move(MoverType.PISTON, ...)`: pistons move an entity at most 0.51 blocks
+    /// per axis in a game tick, however many moving blocks push it.
+    pub fn move_by_piston(&self, caller: &dyn EntityBase, delta: Vector3<f64>) {
+        let delta = if self.no_physics.load(Ordering::Relaxed) {
+            delta
+        } else {
+            let limited = self.limit_piston_movement(delta);
+            if limited == Vector3::default() {
+                return;
+            }
+            limited
+        };
+        self.move_entity(caller, delta);
+    }
+
+    /// Vanilla `limitPistonMovement` and `applyPistonMovementRestriction`.
+    fn limit_piston_movement(&self, delta: Vector3<f64>) -> Vector3<f64> {
+        const MAX_PISTON_PUSH: f64 = 0.51;
+        const MIN_PISTON_PUSH: f64 = 1.0e-5;
+        if delta.length_squared() <= 1.0e-7 {
+            return delta;
+        }
+        let game_time = self.world.load().get_world_age();
+        if self.piston_deltas_game_time.swap(game_time) != game_time {
+            self.piston_deltas.store(Vector3::default());
+        }
+        let mut deltas = self.piston_deltas.load();
+        let restrict = |used: &mut f64, amount: f64| {
+            let total = (amount + *used).clamp(-MAX_PISTON_PUSH, MAX_PISTON_PUSH);
+            let allowed = total - *used;
+            *used = total;
+            allowed
+        };
+        let limited = if delta.x != 0.0 {
+            let amount = restrict(&mut deltas.x, delta.x);
+            Vector3::new(amount, 0.0, 0.0)
+        } else if delta.y != 0.0 {
+            let amount = restrict(&mut deltas.y, delta.y);
+            Vector3::new(0.0, amount, 0.0)
+        } else {
+            let amount = restrict(&mut deltas.z, delta.z);
+            Vector3::new(0.0, 0.0, amount)
+        };
+        self.piston_deltas.store(deltas);
+        if limited.x.abs() <= MIN_PISTON_PUSH
+            && limited.y.abs() <= MIN_PISTON_PUSH
+            && limited.z.abs() <= MIN_PISTON_PUSH
+        {
+            Vector3::default()
+        } else {
+            limited
+        }
     }
 
     // Move by a delta, adjust for collisions, and send
