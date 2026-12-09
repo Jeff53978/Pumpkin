@@ -269,7 +269,7 @@ pub fn tick<A: AbstractArrow + ?Sized>(arrow: &A, caller: &dyn EntityBase, serve
     if !in_water {
         entity.velocity.store(entity.velocity.load() * AIR_INERTIA);
     }
-    if physics && !flight.is_in_ground() {
+    if physics && !flight.is_in_ground() && !entity.has_no_gravity() {
         let mut velocity = entity.velocity.load();
         velocity.y -= GRAVITY;
         entity.velocity.store(velocity);
