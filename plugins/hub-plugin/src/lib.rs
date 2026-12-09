@@ -1255,12 +1255,22 @@ fn hub_world(server: &Server, config: &Config) -> World {
         .unwrap_or_else(|| server.create_world(&config.world, Dimension::Overworld))
 }
 
+/// Whether a world is `base` or its own nether or end, which the server makes as `<base>_nether`
+/// and `<base>_the_end`: a portal in the lobby or the test world stays inside that world.
+fn world_in_group(name: &str, base: &str) -> bool {
+    name == base
+        || name
+            .strip_prefix(base)
+            .is_some_and(|rest| rest == "_nether" || rest == "_the_end")
+}
+
 fn in_hub_world(player: &Player, config: &Config) -> bool {
-    player.get_world().get_name() == config.world
+    world_in_group(&player.get_world().get_name(), &config.world)
 }
 
 fn in_test_world(player: &Player, config: &Config) -> bool {
-    config.test_world.enabled && player.get_world().get_name() == config.test_world.world
+    config.test_world.enabled
+        && world_in_group(&player.get_world().get_name(), &config.test_world.world)
 }
 
 fn can_use_test_world(config: &Config, player: &Player) -> bool {
