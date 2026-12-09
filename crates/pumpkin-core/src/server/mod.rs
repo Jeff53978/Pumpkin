@@ -79,6 +79,11 @@ pub use server_test_manager::{GameTestBatchReport, GameTestRetryOptions, GameTes
 
 use crate::data::advancement_data::AdvancementManager;
 
+/// Name suffix of the nether that belongs to a world made through `create_world`.
+const NETHER_WORLD_SUFFIX: &str = "_nether";
+/// Name suffix of the end that belongs to a world made through `create_world`.
+const END_WORLD_SUFFIX: &str = "_the_end";
+
 /// Represents a Minecraft server instance.
 #[repr(C)]
 pub struct Server {
@@ -571,6 +576,27 @@ impl Server {
                 error!("No default world exists");
                 std::process::exit(1);
             })
+    }
+
+    /// The world a portal in `from` leads to in the `target` dimension. The default dimensions
+    /// link to each other; a world made through `create_world` has its own nether `<name>_nether`
+    /// and end `<name>_the_end`, made when first needed, so its portals never end up in another
+    /// world's dimensions.
+    pub fn get_linked_world(self: &Arc<Self>, from: &World, target: &Dimension) -> Arc<World> {
+        if from.level.level_folder.root_folder == self.basic_config.get_world_path() {
+            return self.get_world_from_dimension(target);
+        }
+        let name = linked_world_name(from.get_world_name(), &from.dimension, target);
+        let existing = self
+            .worlds
+            .load()
+            .iter()
+            .find(|world| {
+                world.get_world_name() == name
+                    && world.dimension.minecraft_name == target.minecraft_name
+            })
+            .cloned();
+        existing.unwrap_or_else(|| self.create_world(name, target.clone()))
     }
 
     pub fn create_world(self: &Arc<Self>, name: String, dimension: Dimension) -> Arc<World> {
@@ -1684,5 +1710,49 @@ impl Server {
                 plugin_name,
             );
         self.plugin_manager.fire(self, disable_event).await;
+    }
+}
+
+/// The name of the world a portal in `from_name` leads to in `target`: a world's nether and end are
+/// `<name>_nether` and `<name>_the_end`, and they lead back to `<name>`.
+fn linked_world_name(from_name: &str, from_dimension: &Dimension, target: &Dimension) -> String {
+    let base = if from_dimension.minecraft_name == Dimension::THE_NETHER.minecraft_name {
+        from_name.strip_suffix(NETHER_WORLD_SUFFIX)
+    } else if from_dimension.minecraft_name == Dimension::THE_END.minecraft_name {
+        from_name.strip_suffix(END_WORLD_SUFFIX)
+    } else {
+        None
+    }
+    .unwrap_or(from_name);
+    if target.minecraft_name == Dimension::THE_NETHER.minecraft_name {
+        format!("{base}{NETHER_WORLD_SUFFIX}")
+    } else if target.minecraft_name == Dimension::THE_END.minecraft_name {
+        format!("{base}{END_WORLD_SUFFIX}")
+    } else {
+        base.to_string()
+    }
+}
+
+#[cfg(test)]
+mod linked_world_tests {
+    use super::linked_world_name;
+    use pumpkin_data::dimension::Dimension;
+
+    #[test]
+    fn each_world_links_to_its_own_nether_and_back() {
+        let nether = linked_world_name("hub", &Dimension::OVERWORLD, &Dimension::THE_NETHER);
+        assert_eq!(nether, "hub_nether");
+        assert_eq!(
+            linked_world_name(&nether, &Dimension::THE_NETHER, &Dimension::OVERWORLD),
+            "hub"
+        );
+        assert_eq!(
+            linked_world_name("flat", &Dimension::OVERWORLD, &Dimension::THE_END),
+            "flat_the_end"
+        );
+        assert_eq!(
+            linked_world_name("flat_the_end", &Dimension::THE_END, &Dimension::OVERWORLD),
+            "flat"
+        );
     }
 }
