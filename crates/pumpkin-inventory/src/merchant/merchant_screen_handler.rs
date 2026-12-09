@@ -322,6 +322,10 @@ impl MerchantScreenHandler {
 }
 
 impl ScreenHandler for MerchantScreenHandler {
+    fn can_take_item_for_pick_all(&self, slot_index: usize) -> bool {
+        slot_index != 2
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

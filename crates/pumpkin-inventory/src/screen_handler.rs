@@ -818,6 +818,14 @@ pub trait ScreenHandler: Send + Sync {
         false
     }
 
+    /// Whether a double click may collect from this slot, which excludes the result slots of
+    /// some menus.
+    ///
+    /// Mojang name: `canTakeItemForPickAll`
+    fn can_take_item_for_pick_all(&self, _slot_index: usize) -> bool {
+        true
+    }
+
     /// Cancels any client-side changes and resynchronizes the state.
     fn cancel(&mut self) {
         self.sync_state();
@@ -845,35 +853,60 @@ pub trait ScreenHandler: Send + Sync {
         action_type: SlotActionType,
         player: &dyn InventoryPlayer,
     ) {
-        if action_type == SlotActionType::PickupAll && button == 0 {
-            let behavior = self.get_behaviour_mut();
+        // Any other click aborts a drag in progress, like `resetQuickCraft`.
+        if action_type != SlotActionType::QuickCraft {
+            self.get_behaviour_mut().drag_slots.clear();
+        }
+
+        if action_type == SlotActionType::PickupAll {
+            if slot_index < 0 {
+                return;
+            }
+            let behavior = self.get_behaviour();
+            let Some(clicked) = behavior.slots.get(slot_index as usize) else {
+                return;
+            };
             let mut cursor_stack = behavior
                 .cursor_stack
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut to_pick_up = cursor_stack.get_max_stack_size() - cursor_stack.item_count;
+            if cursor_stack.is_empty()
+                || (!clicked.get_cloned_stack().is_empty() && clicked.can_take_items(player))
+            {
+                return;
+            }
 
-            for (index, slot) in behavior.slots.iter().enumerate() {
-                if to_pick_up == 0 {
-                    break;
+            let slot_count = behavior.slots.len() as i32;
+            let (start, step) = if button == 0 {
+                (0, 1)
+            } else {
+                (slot_count - 1, -1)
+            };
+            // The first pass skips full stacks, the second takes them.
+            for pass in 0..2 {
+                let mut index = start;
+                while (0..slot_count).contains(&index)
+                    && cursor_stack.item_count < cursor_stack.get_max_stack_size()
+                {
+                    let target = &behavior.slots[index as usize];
+                    let target_stack = target.get_cloned_stack();
+                    if !target_stack.is_empty()
+                        && target_stack.are_items_and_components_equal(&cursor_stack)
+                        && behavior.can_grab_from_slot(index as usize)
+                        && target.can_take_items(player)
+                        && self.can_take_item_for_pick_all(index as usize)
+                        && (pass != 0
+                            || target_stack.item_count != target_stack.get_max_stack_size())
+                    {
+                        let taken_stack = target.safe_take(
+                            target_stack.item_count,
+                            cursor_stack.get_max_stack_size() - cursor_stack.item_count,
+                            player,
+                        );
+                        cursor_stack.increment(taken_stack.item_count);
+                    }
+                    index += step;
                 }
-
-                let item_stack = slot.get_cloned_stack();
-                if !item_stack.are_items_and_components_equal(&cursor_stack) {
-                    continue;
-                }
-
-                if !behavior.can_grab_from_slot(index) || !slot.allow_modification(player) {
-                    continue;
-                }
-
-                let taken_stack = slot.safe_take(
-                    item_stack.item_count.min(to_pick_up),
-                    cursor_stack.get_max_stack_size() - cursor_stack.item_count,
-                    player,
-                );
-                to_pick_up -= taken_stack.item_count;
-                cursor_stack.increment(taken_stack.item_count);
             }
         } else if action_type == SlotActionType::QuickCraft {
             let drag_type = button & 3;
@@ -898,6 +931,8 @@ pub trait ScreenHandler: Send + Sync {
                     && slot.can_insert(&cursor_stack)
                     && (stack.are_items_and_components_equal(&cursor_stack) || stack.is_empty())
                     && slot.get_max_item_count_for_stack(&cursor_stack) > stack.item_count
+                    && (drag_button == 2
+                        || usize::from(cursor_stack.item_count) > behaviour.drag_slots.len())
                 {
                     behaviour.drag_slots.push(slot_index as u32);
                 }

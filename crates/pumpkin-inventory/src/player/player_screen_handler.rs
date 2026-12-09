@@ -114,6 +114,10 @@ impl PlayerScreenHandler {
 }
 
 impl ScreenHandler for PlayerScreenHandler {
+    fn can_take_item_for_pick_all(&self, slot_index: usize) -> bool {
+        slot_index != 0
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -371,6 +375,36 @@ mod tests {
         };
         handler.on_slot_click(5, 0, SlotActionType::QuickMove, &creative_player);
         assert!(handler.get_slot(5).get_stack().is_empty());
+    }
+
+    #[test]
+    fn double_click_collects_only_from_an_empty_slot_and_right_click_goes_backwards() {
+        let (mut handler, player) = make_handler(false);
+        let set_cursor = |handler: &PlayerScreenHandler, count: u8| {
+            *handler
+                .get_behaviour()
+                .cursor_stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                ItemStack::new(count, &Item::ENDER_PEARL);
+        };
+        handler
+            .get_slot(10)
+            .set_stack(ItemStack::new(5, &Item::ENDER_PEARL));
+        handler
+            .get_slot(20)
+            .set_stack(ItemStack::new(5, &Item::ENDER_PEARL));
+
+        // The clicked slot still has items, so nothing is collected.
+        set_cursor(&handler, 14);
+        handler.on_slot_click(10, 0, SlotActionType::PickupAll, &player);
+        assert_eq!(handler.get_slot(10).get_stack().item_count, 5);
+        assert_eq!(handler.get_slot(20).get_stack().item_count, 5);
+
+        // Button 1 collects from the last slot first.
+        handler.on_slot_click(12, 1, SlotActionType::PickupAll, &player);
+        assert_eq!(handler.get_slot(10).get_stack().item_count, 5);
+        assert_eq!(handler.get_slot(20).get_stack().item_count, 3);
     }
 
     #[test]
