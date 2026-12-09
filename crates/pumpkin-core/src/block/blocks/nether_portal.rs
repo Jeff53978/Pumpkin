@@ -121,12 +121,16 @@ impl BlockBehaviour for NetherPortalBlock {
     }
 
     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
-        let target_world =
-            if args.world.dimension.minecraft_name == Dimension::THE_NETHER.minecraft_name {
-                args.server.get_world_from_dimension(&Dimension::OVERWORLD)
-            } else {
-                args.server.get_world_from_dimension(&Dimension::THE_NETHER)
-            };
+        let target = if args.world.dimension.minecraft_name == Dimension::THE_NETHER.minecraft_name
+        {
+            Dimension::OVERWORLD
+        } else {
+            Dimension::THE_NETHER
+        };
+        let target_world = args.world.server.upgrade().map_or_else(
+            || args.server.get_world_from_dimension(&target),
+            |server| server.get_linked_world(args.world, &target),
+        );
 
         if Arc::ptr_eq(&target_world, args.world) {
             return;
