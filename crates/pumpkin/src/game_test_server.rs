@@ -33,10 +33,37 @@ const WORLD_NAME: &str = "gametestworld";
 const UNIVERSE_MARKER: &str = ".pumpkin-gametest-universe";
 const UNIVERSE_MARKER_CONTENTS: &[u8] = b"Pumpkin GameTest universe\n";
 const TEST_BASE_X: i32 = 64;
-const TEST_BASE_Y: i32 = 180;
+// Vanilla `GameTestServer` starts its grid at y = 4, on the surface of its flat world.
+const TEST_BASE_Y: i32 = 4;
 const TEST_BASE_Z: i32 = 64;
 const TESTS_PER_ROW: i32 = 8;
 const MAX_TESTS_PER_BATCH: usize = 50;
+const FLAT_PACK_NAME: &str = "pumpkin-gametest-flat";
+// Vanilla runs GameTests in the `flat_all_dimensions` world preset.
+const FLAT_PACK_FILES: [(&str, &str); 4] = [
+    (
+        "pack.mcmeta",
+        include_str!("../../../assets/tests/gametest_flat_dimensions/pack.mcmeta"),
+    ),
+    (
+        "data/minecraft/dimension/overworld.json",
+        include_str!(
+            "../../../assets/tests/gametest_flat_dimensions/data/minecraft/dimension/overworld.json"
+        ),
+    ),
+    (
+        "data/minecraft/dimension/the_nether.json",
+        include_str!(
+            "../../../assets/tests/gametest_flat_dimensions/data/minecraft/dimension/the_nether.json"
+        ),
+    ),
+    (
+        "data/minecraft/dimension/the_end.json",
+        include_str!(
+            "../../../assets/tests/gametest_flat_dimensions/data/minecraft/dimension/the_end.json"
+        ),
+    ),
+];
 const MAX_PACK_ENTRIES: usize = 10_000;
 const MAX_PACK_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -115,6 +142,7 @@ pub async fn run(options: GameTestOptions) -> Result<(), String> {
 
     let pack_source = validate_pack_source(options.packs.as_deref(), &options.universe)?;
     let world_dir = reset_universe(&options.universe)?;
+    write_flat_dimensions_pack(&world_dir)?;
     let packs = copy_packs(pack_source.as_deref(), &world_dir)?;
 
     let basic_config = BasicConfiguration {
@@ -425,6 +453,18 @@ fn copy_packs(source: Option<&Path>, world_dir: &Path) -> Result<Vec<String>, St
         }
     }
     Ok(enabled)
+}
+
+fn write_flat_dimensions_pack(world_dir: &Path) -> Result<(), String> {
+    let pack_dir = world_dir.join("datapacks").join(FLAT_PACK_NAME);
+    for (path, contents) in FLAT_PACK_FILES {
+        let destination = pack_dir.join(path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        fs::write(&destination, contents).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn copy_directory(source: &Path, target: &Path) -> io::Result<()> {
