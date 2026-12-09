@@ -83,8 +83,10 @@ impl BlockBehaviour for ComparatorBlock {
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
-        let comparator = ComparatorBlockEntity::new(*args.position);
-        args.world.add_block_entity(Arc::new(comparator));
+        if Block::from_state_id(args.old_state_id) != args.block {
+            let comparator = ComparatorBlockEntity::new(*args.position);
+            args.world.add_block_entity(Arc::new(comparator));
+        }
 
         RedstoneGateBlock::update_target(
             self,
@@ -93,6 +95,10 @@ impl BlockBehaviour for ComparatorBlock {
             args.state_id,
             args.block,
         );
+    }
+
+    fn placed_on_state_change(&self) -> bool {
+        true
     }
 
     fn player_placed(&self, args: PlayerPlacedArgs<'_>) {

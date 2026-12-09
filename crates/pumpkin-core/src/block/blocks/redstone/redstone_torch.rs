@@ -279,7 +279,6 @@ impl BlockBehaviour for RedstoneTorchBlock {
                         props.to_state_id(block),
                         BlockFlags::NOTIFY_ALL,
                     );
-                    update_neighbors(args.world, args.position);
                     if is_toggled_too_frequently(args.world, *args.position, true) {
                         args.world.sync_world_event(
                             WorldEvent::RedstoneTorchBurnout,
@@ -303,7 +302,6 @@ impl BlockBehaviour for RedstoneTorchBlock {
                     props.to_state_id(block),
                     BlockFlags::NOTIFY_ALL,
                 );
-                update_neighbors(args.world, args.position);
             }
         } else if block == &Block::REDSTONE_TORCH {
             let mut props = RTorchProps::from_state_id(state.id);
@@ -316,7 +314,6 @@ impl BlockBehaviour for RedstoneTorchBlock {
                         props.to_state_id(block),
                         BlockFlags::NOTIFY_ALL,
                     );
-                    update_neighbors(args.world, args.position);
                     if is_toggled_too_frequently(args.world, *args.position, true) {
                         args.world.sync_world_event(
                             WorldEvent::RedstoneTorchBurnout,
@@ -340,13 +337,16 @@ impl BlockBehaviour for RedstoneTorchBlock {
                     props.to_state_id(block),
                     BlockFlags::NOTIFY_ALL,
                 );
-                update_neighbors(args.world, args.position);
             }
         }
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {
         update_neighbors(args.world, args.position);
+    }
+
+    fn placed_on_state_change(&self) -> bool {
+        true
     }
 
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {

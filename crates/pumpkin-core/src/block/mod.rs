@@ -134,6 +134,12 @@ pub trait BlockBehaviour: Send + Sync {
     /// onBlockAdded in source code
     fn placed(&self, _args: PlacedArgs<'_>) {}
 
+    /// Whether `placed` also runs when only the state changes. Vanilla calls `onPlace` on every
+    /// state change; most blocks then return early on `oldState.is(this)`, these don't.
+    fn placed_on_state_change(&self) -> bool {
+        false
+    }
+
     fn player_placed(&self, _args: PlayerPlacedArgs<'_>) {}
 
     fn on_landed_upon(&self, args: OnLandedUponArgs<'_>) {

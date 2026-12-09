@@ -6494,6 +6494,14 @@ impl World {
                 replaced_block_state_id,
                 block_moved,
             );
+        } else if !flags.contains(BlockFlags::SKIP_BLOCK_ADDED_CALLBACK) {
+            self.on_block_state_changed(
+                position,
+                new_block,
+                block_state_id,
+                replaced_block_state_id,
+                block_moved,
+            );
         } else if flags.contains(BlockFlags::SKIP_BLOCK_ADDED_CALLBACK)
             && is_new_block
             && new_block.default_state.block_entity_type != u16::MAX
@@ -6583,6 +6591,42 @@ impl World {
             replaced_block_state_id,
             moved,
         );
+    }
+
+    /// Vanilla `onPlace` for a state change that keeps the block.
+    fn on_block_state_changed(
+        self: &Arc<Self>,
+        position: &BlockPos,
+        block: &Block,
+        block_state_id: BlockStateId,
+        replaced_block_state_id: BlockStateId,
+        moved: bool,
+    ) {
+        if self
+            .block_registry
+            .get_pumpkin_block(block.id)
+            .is_some_and(|behaviour| behaviour.placed_on_state_change())
+        {
+            self.block_registry.on_placed(
+                self,
+                block,
+                block_state_id,
+                position,
+                replaced_block_state_id,
+                moved,
+            );
+        }
+        // `LiquidBlock.onPlace` schedules a fluid tick on every level change.
+        if block == &Block::WATER || block == &Block::LAVA {
+            self.block_registry.on_placed_fluid(
+                self,
+                self.get_fluid(position),
+                block_state_id,
+                position,
+                replaced_block_state_id,
+                moved,
+            );
+        }
     }
 
     pub fn break_block(

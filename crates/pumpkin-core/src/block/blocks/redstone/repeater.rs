@@ -50,21 +50,12 @@ impl BlockBehaviour for RepeaterBlock {
         let now_powered = props.powered;
         let should_be_powered = self.has_power(args.world, *args.position, state, block);
 
-        // Vanilla's `DiodeBlock.tick` just does `setBlock(..., 2)`, which still calls the neighbor
-        // in front. Pumpkin's `placed` only sets the block-type, so `update_target` below does it.
         if now_powered && !should_be_powered {
             props.powered = false;
             args.world.set_block_state(
                 args.position,
                 props.to_state_id(block),
                 BlockFlags::NOTIFY_LISTENERS,
-            );
-            RedstoneGateBlock::update_target(
-                self,
-                args.world,
-                *args.position,
-                props.to_state_id(block),
-                block,
             );
         } else if !now_powered {
             props.powered = true;
@@ -85,13 +76,6 @@ impl BlockBehaviour for RepeaterBlock {
                     TickPriority::VeryHigh,
                 );
             }
-            RedstoneGateBlock::update_target(
-                self,
-                args.world,
-                *args.position,
-                props.to_state_id(block),
-                block,
-            );
         }
     }
 
@@ -101,7 +85,7 @@ impl BlockBehaviour for RepeaterBlock {
         }
         let state = args.world.get_block_state(args.position);
         let props = RepeaterProperties::from_state_id(state.id);
-        self.on_use(props, args.world, *args.position, args.block);
+        Self::on_use(props, args.world, *args.position, args.block);
 
         BlockActionResult::Success
     }
@@ -134,6 +118,10 @@ impl BlockBehaviour for RepeaterBlock {
             args.state_id,
             args.block,
         );
+    }
+
+    fn placed_on_state_change(&self) -> bool {
+        true
     }
 
     fn get_state_for_neighbor_update(
@@ -220,18 +208,11 @@ impl RedstoneGateBlock<RepeaterProperties> for RepeaterBlock {
 }
 
 impl RepeaterBlock {
-    fn on_use(
-        &self,
-        props: RepeaterProperties,
-        world: &Arc<World>,
-        block_pos: BlockPos,
-        block: &Block,
-    ) {
+    fn on_use(props: RepeaterProperties, world: &Arc<World>, block_pos: BlockPos, block: &Block) {
         let mut props = props;
         props.delay = if props.delay == 4 { 1 } else { props.delay + 1 };
         let state = props.to_state_id(block);
         world.set_block_state(&block_pos, state, BlockFlags::NOTIFY_ALL);
-        RedstoneGateBlock::update_target(self, world, block_pos, state, block);
     }
 
     fn is_locked(
