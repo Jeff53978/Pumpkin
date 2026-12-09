@@ -1985,6 +1985,9 @@ impl World {
             *guard = raids;
         };
 
+        // Vanilla's light is current when the next tick reads it: a roof placed last tick must not
+        // leave stale sky light under it for the entities (sun burn, spawning).
+        self.level.light_engine.flush_updates(&self.level);
         let t_chunks = std::time::Instant::now();
         self.tick_chunks(&scheduled_tick_chunks);
         let chunk_elapsed = t_chunks.elapsed();
