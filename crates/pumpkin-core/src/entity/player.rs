@@ -2290,6 +2290,7 @@ impl Player {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
             && dimension == respawn_point.dimension
+            && respawn_point.world.as_deref() == Some(self.world().get_world_name())
             && block_pos == respawn_point.position
         {
             return false;
@@ -2336,17 +2337,32 @@ impl Player {
             },
         );
 
+        let world_name = self.world().get_world_name().to_string();
         *self
             .respawn_point
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RespawnPoint {
             dimension,
+            world: Some(world_name),
             position: final_block_pos,
             yaw,
             pitch,
             force: forced,
         });
         true
+    }
+
+    /// The world a stored respawn point is in.
+    pub fn respawn_world(&self, point: &RespawnPoint) -> Arc<World> {
+        let current = self.world();
+        let Some(server) = current.server.upgrade() else {
+            return current;
+        };
+        point
+            .world
+            .as_deref()
+            .and_then(|name| server.find_or_load_world(name, &point.dimension))
+            .unwrap_or_else(|| server.get_world_from_dimension(&point.dimension))
     }
 
     /// Calculates the player's respawn point based on stored spawn data.
@@ -2375,13 +2391,7 @@ impl Player {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             respawn_guard.clone()?
         };
-        let world = if self.world().dimension == respawn_point.dimension {
-            self.world()
-        } else if let Some(server) = self.world().server.upgrade() {
-            server.get_world_from_dimension(&respawn_point.dimension)
-        } else {
-            self.world()
-        };
+        let world = self.respawn_world(&respawn_point);
         let pos = &respawn_point.position;
 
         // Ensure chunks around the spawn position are fetched
@@ -2425,6 +2435,7 @@ impl Player {
                     yaw: respawn_point.yaw,
                     pitch: respawn_point.pitch,
                     dimension: respawn_point.dimension.clone(),
+                    world: world.clone(),
                 });
             }
             return None;
@@ -2443,6 +2454,7 @@ impl Player {
                     yaw: respawn_point.yaw,
                     pitch: 0.0,
                     dimension: respawn_point.dimension.clone(),
+                    world: world.clone(),
                 });
             }
             return None;
@@ -2475,6 +2487,7 @@ impl Player {
                     yaw: respawn_point.yaw,
                     pitch: 0.0,
                     dimension: respawn_point.dimension.clone(),
+                    world: world.clone(),
                 });
             }
             return None;
@@ -8736,6 +8749,10 @@ impl EntityBase for Player {
             "Dimension",
             self.world().dimension.minecraft_name.to_string(),
         );
+        nbt.put_string(
+            crate::server::PLAYER_WORLD_KEY,
+            self.world().get_world_name().to_string(),
+        );
 
         if let Some(respawn) = self
             .respawn_point
@@ -8751,6 +8768,9 @@ impl EntityBase for Player {
                 respawn.dimension.minecraft_name.to_owned(),
             );
             nbt.put_bool("SpawnForced", respawn.force);
+            if let Some(world) = &respawn.world {
+                nbt.put_string("PumpkinSpawnWorld", world.clone());
+            }
 
             let mut respawn_compound = NbtCompound::new();
             respawn_compound.put_string("dimension", respawn.dimension.minecraft_name.to_string());
@@ -8940,6 +8960,7 @@ impl EntityBase for Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RespawnPoint {
                 dimension: dim,
+                world: nbt.get_string("PumpkinSpawnWorld").map(str::to_string),
                 position: pos,
                 yaw,
                 pitch,
@@ -8960,6 +8981,7 @@ impl EntityBase for Player {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RespawnPoint {
                 dimension: dim,
+                world: nbt.get_string("PumpkinSpawnWorld").map(str::to_string),
                 position: BlockPos(Vector3::new(x, y, z)),
                 yaw: 0.0,
                 pitch: 0.0,
@@ -9102,6 +9124,9 @@ impl Abilities {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RespawnPoint {
     pub dimension: Dimension,
+    /// Folder name of the world the point is in. `None` for points saved without it, which
+    /// are in the main worlds.
+    pub world: Option<String>,
     pub position: BlockPos,
     pub yaw: f32,
     pub pitch: f32,
@@ -9117,6 +9142,8 @@ pub struct CalculatedRespawnPoint {
     pub pitch: f32,
     /// The dimension to spawn in.
     pub dimension: Dimension,
+    /// The world to spawn in.
+    pub world: Arc<World>,
 }
 
 /// Represents the player's chat mode settings.
