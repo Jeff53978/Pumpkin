@@ -615,6 +615,9 @@ impl Server {
             }
         }
 
+        // Portals reach this from the simulation threads, which are outside the Tokio runtime
+        // that a new level starts its chunk tasks on.
+        let _runtime = self.runtime.enter();
         let world_path = self.basic_config.get_world_path().join(name);
         let registry = self.block_registry.clone();
         let l_info = self.level_info.clone();
