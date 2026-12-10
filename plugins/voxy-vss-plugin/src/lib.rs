@@ -35,13 +35,13 @@ const MAX_TICK_TIME_BUDGET_MS: f64 = 40.0;
 const MIN_TICK_TIME_BUDGET_MS: f64 = 1.0;
 const TICK_HEADROOM_MS: f64 = 5.0;
 const TICK_MSPT: f64 = 50.0;
-const SCALE_UP_BELOW_MSPT: f64 = 30.0;
-const SCALE_DOWN_ABOVE_MSPT: f64 = 40.0;
-const SCALE_FACTOR_UP: f64 = 1.5;
+const SCALE_UP_BELOW_MSPT: f64 = 40.0;
+const SCALE_DOWN_ABOVE_MSPT: f64 = 47.0;
+const SCALE_FACTOR_UP: f64 = 2.0;
 const SCALE_FACTOR_DOWN: f64 = 0.8;
 const SCALE_FACTOR_OVERLOADED: f64 = 0.5;
 const MIN_SCALE: f64 = 0.25;
-const MAX_SCALE: f64 = 16.0;
+const MAX_SCALE: f64 = 32.0;
 const ADJUST_INTERVAL_TICKS: u32 = 20;
 const MAX_ADAPTIVE_CHUNKS_PER_TICK: usize = 1024;
 const MAX_FORCED_CHECKS_PER_TICK: usize = 256;
@@ -332,8 +332,19 @@ fn register_lod_command(
         "radius",
         &ArgumentType::Integer((Some(1), Some(MAX_PREGEN_RADIUS_CHUNKS))),
     );
+    let mode_node = |name: &str, mode: PregenMode| {
+        CommandNode::literal(name).execute(LodCommandHandler {
+            action: LodAction::Pregen(mode),
+            pregen: Arc::clone(&pregen),
+            adaptive: Arc::clone(&adaptive),
+            config: Arc::clone(&config),
+        })
+    };
+    let radius = radius
+        .then(mode_node("lodonly", PregenMode::LodOnly))
+        .then(mode_node("chunkonly", PregenMode::ChunkOnly));
     let radius = radius.execute(LodCommandHandler {
-        action: LodAction::Pregen,
+        action: LodAction::Pregen(PregenMode::Both),
         pregen: Arc::clone(&pregen),
         adaptive: Arc::clone(&adaptive),
         config: Arc::clone(&config),
@@ -370,6 +381,7 @@ struct PregenJob {
     world: String,
     center: (i32, i32),
     radius: i32,
+    mode: PregenMode,
     total: usize,
     done: usize,
     pending: VecDeque<(i32, i32)>,
@@ -379,9 +391,20 @@ struct PregenJob {
     done_at_last_report: usize,
 }
 
+/// What a pre-generation job produces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PregenMode {
+    /// Chunks and their cached LOD columns.
+    Both,
+    /// Only the cached LOD columns; the world is not saved when the job ends.
+    LodOnly,
+    /// Only the chunks; no LOD columns are cached.
+    ChunkOnly,
+}
+
 #[derive(Clone, Copy)]
 enum LodAction {
-    Pregen,
+    Pregen(PregenMode),
     Status,
     Cancel,
 }
@@ -458,7 +481,7 @@ impl CommandHandler for LodCommandHandler {
                 )));
                 Ok(1)
             }
-            LodAction::Pregen => {
+            LodAction::Pregen(mode) => {
                 if !self.config.enable_chunk_generation {
                     sender.send_error(text(
                         "Voxy chunk generation is disabled in the plugin config.",
@@ -476,7 +499,7 @@ impl CommandHandler for LodCommandHandler {
                     (parse_arg("x"), parse_arg("z"), parse_arg("radius"))
                 else {
                     sender.send_error(text(
-                        "Usage: /lod pregen <block-x> <block-z> <radius-in-chunks>",
+                        "Usage: /lod pregen <block-x> <block-z> <radius-in-chunks> [lodonly|chunkonly]",
                     ));
                     return Ok(0);
                 };
@@ -538,6 +561,7 @@ impl CommandHandler for LodCommandHandler {
                     dimension,
                     center,
                     radius,
+                    mode,
                     total,
                     done: 0,
                     pending,
@@ -701,7 +725,7 @@ struct TickLimits {
 /// MSPT feedback state shared by the tick handler and `/lod status`.
 struct Adaptive {
     scale: f64,
-    /// Server MSPT plus this plugin's own tick time, which the server's figure leaves out.
+    /// The server's MSPT, as /tps reports it.
     mspt: f64,
     server_mspt: f64,
     ticks_since_adjust: u32,
@@ -726,10 +750,11 @@ impl Adaptive {
     /// Grows the limits while the server has headroom and work is waiting, and backs off as
     /// MSPT approaches the 50 ms tick (20 TPS).
     fn adjust(&mut self, server_mspt: f64) {
-        let own_mspt = self.own_tick_time.as_secs_f64() * 1000.0 / f64::from(ADJUST_INTERVAL_TICKS);
         self.own_tick_time = std::time::Duration::ZERO;
+        // The same figure /tps shows: the plugin's own tick time is already inside the server's
+        // tick, and the per-tick time budget keeps it from growing past 50 ms.
         self.server_mspt = server_mspt;
-        self.mspt = server_mspt + own_mspt;
+        self.mspt = server_mspt;
         let mspt = self.mspt;
         let factor = if mspt >= TICK_MSPT {
             SCALE_FACTOR_OVERLOADED
@@ -1023,12 +1048,13 @@ impl TickHandler {
         tick_started: std::time::Instant,
         limits: &TickLimits,
     ) -> bool {
-        let Some((key, dimension, forced)) = self.pregen.lock().ok().and_then(|mut jobs| {
+        let Some((key, dimension, forced, mode)) = self.pregen.lock().ok().and_then(|mut jobs| {
             let job = jobs.front_mut()?;
             Some((
                 job.world.clone(),
                 job.dimension.clone(),
                 job.forced.drain(..).collect::<Vec<_>>(),
+                job.mode,
             ))
         }) else {
             return false;
@@ -1066,7 +1092,9 @@ impl TickHandler {
             }
             checks += 1;
             if let Some(chunk) = world.get_chunk(cx, cz) {
-                self.cache_pregen_column(&chunk, &key, &dimension, cx, cz);
+                if mode != PregenMode::ChunkOnly {
+                    self.cache_pregen_column(&chunk, &key, &dimension, cx, cz);
+                }
                 world.set_chunk_force_loaded(cx, cz, false);
                 processed += 1;
             } else {
@@ -1094,7 +1122,9 @@ impl TickHandler {
             };
             let (cx, cz) = position;
             if let Some(chunk) = world.get_chunk(cx, cz) {
-                self.cache_pregen_column(&chunk, &key, &dimension, cx, cz);
+                if mode != PregenMode::ChunkOnly {
+                    self.cache_pregen_column(&chunk, &key, &dimension, cx, cz);
+                }
                 processed += 1;
             } else if in_flight < generation_limit {
                 world.set_chunk_force_loaded(cx, cz, true);
@@ -1150,7 +1180,9 @@ impl TickHandler {
         }
         if let Some(job) = finished {
             let seconds = job.started.elapsed().as_secs_f64();
-            if let Err(error) = world.save() {
+            if job.mode != PregenMode::LodOnly
+                && let Err(error) = world.save()
+            {
                 warn!(dimension = %job.dimension, %error, "Voxy LOD pre-generation completed, but world chunk save failed");
             }
             broadcast_to_ops(
