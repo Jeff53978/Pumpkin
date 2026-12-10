@@ -3030,7 +3030,10 @@ impl LivingEntity {
             }
             self.entity.pose.store(EntityPose::Dying);
 
-            if should_drop_loot {
+            // A player's death message and `PlayerDeathEvent` come before their drops, like vanilla
+            // `ServerPlayer.die`, so a plugin can still take the worn items.
+            let drops_after_message = self.entity.entity_type == &EntityType::PLAYER;
+            if should_drop_loot && !drops_after_message {
                 self.drop_equipment(looting_level);
             }
             if perished && let Some(mob) = dyn_self.get_mob() {
@@ -3039,6 +3042,9 @@ impl LivingEntity {
 
             // Broadcast death message if it's a player and the gamerule is enabled
             self.broadcast_death_message(&*dyn_self, damage_type, source, cause);
+            if should_drop_loot && drops_after_message {
+                self.drop_equipment(looting_level);
+            }
 
             // Trigger on_mob_death for active status effects
             let active_effects_vec: Vec<_> = {

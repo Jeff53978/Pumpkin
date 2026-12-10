@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use pumpkin_data::entity::EntityType;
 
@@ -18,6 +19,21 @@ const GOLEM_SPAWN_RANGE_Y: i32 = 6;
 const VILLAGER_SEARCH_INFLATE: f64 = 10.0;
 const VILLAGER_AGREEMENT_LIMIT: usize = 5;
 const LAST_SLEPT_SPAWN_WINDOW: i64 = 24_000;
+/// Seconds between two golem spawn diagnostics, so a big farm does not flood the log.
+const GOLEM_LOG_INTERVAL_SECONDS: i64 = 30;
+
+static LAST_GOLEM_LOG: AtomicI64 = AtomicI64::new(0);
+
+fn golem_log_due() -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(0));
+    let last = LAST_GOLEM_LOG.load(Ordering::Relaxed);
+    now - last >= GOLEM_LOG_INTERVAL_SECONDS
+        && LAST_GOLEM_LOG
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
 
 impl VillagerEntity {
     #[must_use]
@@ -68,6 +84,13 @@ impl VillagerEntity {
             }
         }
         if agreeing < villagers_needed_to_agree as usize {
+            if golem_log_due() {
+                tracing::info!(
+                    "Golem spawn at {:?}: only {agreeing} of {villagers_needed_to_agree} nearby villagers want one ({} villagers in range)",
+                    self.get_entity().block_pos.load(),
+                    nearby_villagers.len()
+                );
+            }
             return;
         }
         let block_position = self.get_entity().block_pos.load();
@@ -84,8 +107,15 @@ impl VillagerEntity {
         )
         .is_none()
         {
+            if golem_log_due() {
+                tracing::info!(
+                    "Golem spawn at {:?}: {agreeing} villagers agree but there is no valid spot for a golem",
+                    self.get_entity().block_pos.load()
+                );
+            }
             return;
         }
+        tracing::info!("Iron golem summoned by villagers at {:?}", block_position);
         for entity in &nearby_villagers {
             if entity.get_entity().entity_id == self_id {
                 golem_detected(state);

@@ -322,6 +322,8 @@ pub struct World {
     pub entities: ArcSwap<Vec<Arc<dyn EntityBase>>>,
     pub(crate) entity_index: Arc<EntityIndex>,
     island_schedule: std::sync::Mutex<entity_islands::Schedule>,
+    /// Tick time per entity type of the current tick, for the slow tick warning.
+    entity_tick_profile: std::sync::Mutex<FxHashMap<&'static str, (u32, std::time::Duration)>>,
     /// The world's scoreboard, used for tracking scores, objectives, and display information.
     pub scoreboard: std::sync::Mutex<Scoreboard>,
     /// The world's worldborder, defining the playable area and controlling its expansion or contraction.
@@ -535,6 +537,7 @@ impl World {
             entities: ArcSwap::new(Arc::new(Vec::new())),
             entity_index: Arc::default(),
             island_schedule: std::sync::Mutex::default(),
+            entity_tick_profile: std::sync::Mutex::default(),
             scoreboard: std::sync::Mutex::new(Scoreboard::default()),
             worldborder: std::sync::Mutex::new(Worldborder::new(
                 0.0,
@@ -2127,6 +2130,24 @@ impl World {
         } else {
             None
         };
+        self.entity_tick_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let timed_tick = |entity: &dyn EntityBase| {
+            let started = std::time::Instant::now();
+            tick_entity(entity, server);
+            let elapsed = started.elapsed();
+            let mut profile = self
+                .entity_tick_profile
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = profile
+                .entry(entity.get_entity().entity_type.resource_name)
+                .or_default();
+            slot.0 += 1;
+            slot.1 += elapsed;
+        };
         let first_order = self.level.reserve_entity_tick_orders(tickable.len());
         let set_turn_order = |index: usize| {
             order::set_entity_order(Some(first_order + index as u64 * order::ORDERS_PER_ENTITY));
@@ -2172,7 +2193,7 @@ impl World {
                                 tickable[index].0.get_entity().entity_id,
                             );
                             set_turn_order(index);
-                            tick_entity(tickable[index].0.as_ref(), server);
+                            timed_tick(tickable[index].0.as_ref());
                         }
                     }
                     order::set_entity_order(None);
@@ -2219,7 +2240,7 @@ impl World {
                     continue;
                 }
                 set_turn_order(index);
-                tick_entity(entity.as_ref(), server);
+                timed_tick(entity.as_ref());
                 if !base.is_removed() && base.has_passengers() {
                     let ticking = ticking.get_or_init(|| {
                         tickable
@@ -2310,8 +2331,17 @@ impl World {
         }
         if total_elapsed >= std::time::Duration::from_millis(100) && should_log_slow_tick_warning()
         {
+            let mut heaviest: Vec<_> = self
+                .entity_tick_profile
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(name, (count, time))| (*name, *count, *time))
+                .collect();
+            heaviest.sort_by_key(|(_, _, time)| std::cmp::Reverse(*time));
+            heaviest.truncate(4);
             warn!(
-                "Slow world tick [{}ms] in {}: packets {:?}, chunks {:?}, players({}) {:?} [tick {:?}, push {:?}, touch {:?}], entities({}) {:?}, block entities({}) {:?}",
+                "Slow world tick [{}ms] in {}: packets {:?}, chunks {:?}, players({}) {:?} [tick {:?}, push {:?}, touch {:?}], entities({}) {:?} (heaviest {:?}), block entities({}) {:?}",
                 total_elapsed.as_millis(),
                 self.dimension.minecraft_name,
                 packet_elapsed,
@@ -2323,6 +2353,7 @@ impl World {
                 touch_entities_elapsed,
                 entity_count,
                 entity_elapsed,
+                heaviest,
                 block_entity_count,
                 block_entity_elapsed,
             );

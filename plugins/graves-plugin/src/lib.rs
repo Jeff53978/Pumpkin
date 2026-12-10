@@ -1927,7 +1927,7 @@ impl EventHandler<InventoryCloseEvent> for CloseHandler {
         let closed_at = shared.state().tick;
         schedule_delayed_task(2, move |_server| {
             let mut state = shared.state();
-            if state.uis.get(&uuid).is_some_and(|open| open.opened <= closed_at) {
+            if state.uis.get(&uuid).is_some_and(|open| open.opened < closed_at) {
                 state.uis.remove(&uuid);
             }
         });

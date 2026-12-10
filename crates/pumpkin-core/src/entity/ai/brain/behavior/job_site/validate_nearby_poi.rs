@@ -9,6 +9,7 @@ use pumpkin_util::math::vector3::Vector3;
 use super::super::super::memory::{GlobalPos, MemoryModuleType, MemoryStatus};
 use super::super::OneShot;
 use super::super::utils::world_for_dimension;
+use crate::block::blocks::bed::BedBlock;
 use crate::entity::EntityBase;
 use crate::entity::mob::Mob;
 use crate::entity::passive::villager::VillagerEntity;
@@ -59,6 +60,11 @@ pub fn create(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .release(&pos);
+                    // A bed left occupied by a restart or crash would otherwise stay unusable.
+                    if !bed_has_sleeper(&poi_level, pos) {
+                        let (block, state) = poi_level.get_block_and_state(&pos);
+                        BedBlock::set_occupied(false, &poi_level, block, &pos, state.id);
+                    }
                 }
             }
             true
@@ -78,6 +84,21 @@ fn bed_is_occupied(poi_level: &World, poi_pos: BlockPos, body: &dyn Mob) -> bool
     block.has_tag(&BlockTag::MINECRAFT_VILLAGERS_CAN_SLEEP_ON_BED)
         && BedProperties::from_state_id(state.id).occupied
         && body.get_entity().pose.load() != EntityPose::Sleeping
+}
+
+fn bed_has_sleeper(poi_level: &World, poi_pos: BlockPos) -> bool {
+    let sleeping_entity = poi_level
+        .get_entities_at_box(&BoundingBox::from_block(&poi_pos).expand(1.0, 1.0, 1.0))
+        .iter()
+        .any(|entity| entity.get_entity().pose.load() == EntityPose::Sleeping);
+    sleeping_entity
+        || poi_level.players.load().iter().any(|player| {
+            player.get_entity().pose.load() == EntityPose::Sleeping
+                && player
+                    .position()
+                    .squared_distance_to_vec(&poi_pos.to_f64())
+                    < 9.0
+        })
 }
 
 fn bed_is_occupied_by_villager(poi_level: &World, poi_pos: BlockPos) -> bool {

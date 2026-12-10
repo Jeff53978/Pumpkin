@@ -1552,6 +1552,17 @@ impl Mob for VillagerEntity {
         };
 
         nbt.put_bool("VillagerDataFinalized", self.get_villager_data_finalized());
+        // Without it a restart leaves the bed marked occupied with nobody in it.
+        if let Some(bed) = *self
+            .sleeping_pos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            nbt.put(
+                "sleeping_pos",
+                pumpkin_nbt::tag::NbtTag::IntArray(vec![bed.0.x, bed.0.y, bed.0.z]),
+            );
+        }
         nbt.put_int("FoodLevel", self.food_level.load(Ordering::Relaxed));
         nbt.put_int("Xp", self.xp.load(Ordering::Relaxed));
         nbt.put_long(
@@ -1658,6 +1669,18 @@ impl Mob for VillagerEntity {
             *data = VillagerData::read_nbt(villager_data_nbt, *data);
         }
 
+        if let Some(bed) = nbt.get_int_array("sleeping_pos")
+            && let [x, y, z] = bed[..]
+        {
+            let bed = BlockPos::new(x, y, z);
+            *self
+                .sleeping_pos
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bed);
+            self.get_entity().set_pose(pumpkin_data::entity::EntityPose::Sleeping);
+            self.get_entity()
+                .set_synced_data(pumpkin_data::tracked_data::villager::SLEEPING_POS_ID, Some(bed));
+        }
         if let Some(food) = nbt.get_int("FoodLevel") {
             self.food_level.store(food, Ordering::Relaxed);
         }
