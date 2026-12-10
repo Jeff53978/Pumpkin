@@ -1,4 +1,5 @@
 use crate::chunk_system::{ChunkListener, ChunkLoading, GenerationSchedule, LevelChannel};
+use crate::generation::blender::index::BlendingIndex;
 use crate::generation::generator::WorldGenerator;
 use crate::lighting::DynamicLightEngine;
 use crate::world_info::{Generator, data_files::read_world_gen_settings};
@@ -54,6 +55,28 @@ pub type SyncEntityChunk = Arc<ChunkEntityData>;
 pub enum LoadedChunkChange {
     Loaded(Vector2<i32>),
     Unloaded(Vector2<i32>),
+}
+
+/// File in a dimension folder holding a seed that replaces the world seed there.
+pub const SEED_OVERRIDE_FILE_NAME: &str = "seed_override.txt";
+
+#[expect(
+    clippy::panic,
+    reason = "a wrong seed would leave seams that cannot be undone"
+)]
+fn read_seed_override(dim_folder: &std::path::Path) -> Option<i64> {
+    let path = dim_folder.join(SEED_OVERRIDE_FILE_NAME);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => panic!("Cannot read {}: {err}", path.display()),
+    };
+    let seed = text
+        .trim()
+        .parse()
+        .unwrap_or_else(|err| panic!("{} does not hold a seed: {err}", path.display()));
+    info!("{} uses seed {seed}", dim_folder.display());
+    Some(seed)
 }
 
 pub type ChunkSaver = LevelFileIO<ChunkData>;
@@ -245,8 +268,8 @@ impl Level {
 
         let dim_min_y = dimension.min_y;
         let dim_height = dimension.height;
-        let seed = Seed(seed as u64);
-        let world_gen: Arc<WorldGenerator> = Arc::from(get_world_gen_with_all_settings(
+        let seed = Seed(read_seed_override(&level_folder.dim_folder).unwrap_or(seed) as u64);
+        let mut world_gen = get_world_gen_with_all_settings(
             seed,
             dimension,
             is_flat,
@@ -255,7 +278,30 @@ impl Level {
             generator_settings_name.as_deref(),
             biome_source.as_ref(),
             structure_overrides.as_deref(),
-        ));
+        );
+        #[expect(
+            clippy::panic,
+            reason = "generating without the index would leave seams"
+        )]
+        if let WorldGenerator::Noise(generator) = &mut *world_gen {
+            match BlendingIndex::load(&level_folder.dim_folder) {
+                Ok(Some(index)) => {
+                    info!(
+                        "Blending new terrain of {} into {} old chunk(s)",
+                        level_folder.dim_folder.display(),
+                        index.len()
+                    );
+                    generator.blending_index = index;
+                }
+                Ok(None) => {}
+                // Generating without it would leave permanent cliffs around old chunks.
+                Err(err) => panic!(
+                    "Cannot read the blending index in {}: {err}",
+                    level_folder.dim_folder.display()
+                ),
+            }
+        }
+        let world_gen: Arc<WorldGenerator> = Arc::from(world_gen);
         if let Some(cache) = world_gen.global_structure_cache() {
             cache.ensure_strongholds_generated();
         }
