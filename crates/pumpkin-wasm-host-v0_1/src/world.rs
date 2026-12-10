@@ -21,6 +21,7 @@ use crate::pumpkin::plugin::world::{
     RayTraceEntityResult as WitRayTraceEntityResult, WorldBorder as WitWorldBorder,
     WorldSpawnLocation as WitWorldSpawnLocation,
 };
+use crate::pumpkin::plugin::item_stack::ItemStack as WitHostItemStack;
 use crate::pumpkin::{self, plugin::world::World};
 use pumpkin_core::block::entities::banner::BannerBlockEntity as InternalBannerBlockEntity;
 use pumpkin_core::block::entities::barrel::BarrelBlockEntity as InternalBarrelBlockEntity;
@@ -1257,6 +1258,48 @@ impl pumpkin::plugin::world::HostWorldWithStore<PluginHostState> for HasSelf<Plu
             .pump_blocking(&mut host, move || world.spawn_entity(spawned_entity))
             .await?;
         host.get().add(entity)
+    }
+
+    async fn drop_item(
+        mut host: Access<'_, PluginHostState, Self>,
+        world: Resource<World>,
+        pos: pumpkin::plugin::common::Position,
+        item: Resource<WitHostItemStack>,
+    ) -> wasmtime::Result<()> {
+        let stack = host.get().take(item)?.lock().await.clone();
+        let (world, plugin) = world_and_plugin(host.get(), &world)?;
+        let pos = pumpkin_util::math::vector3::Vector3::new(pos.0, pos.1, pos.2);
+        plugin
+            .store
+            .pump_blocking(&mut host, move || {
+                let entity = pumpkin_core::entity::Entity::new(
+                    Arc::clone(&world),
+                    pos,
+                    &pumpkin_data::entity::EntityType::ITEM,
+                );
+                world.spawn_entity(Arc::new(pumpkin_core::entity::item::ItemEntity::new(
+                    entity, stack,
+                )));
+            })
+            .await
+    }
+
+    async fn spawn_experience(
+        mut host: Access<'_, PluginHostState, Self>,
+        world: Resource<World>,
+        pos: pumpkin::plugin::common::Position,
+        amount: u32,
+    ) -> wasmtime::Result<()> {
+        let (world, plugin) = world_and_plugin(host.get(), &world)?;
+        let pos = pumpkin_util::math::vector3::Vector3::new(pos.0, pos.1, pos.2);
+        plugin
+            .store
+            .pump_blocking(&mut host, move || {
+                pumpkin_core::entity::experience_orb::ExperienceOrbEntity::spawn(
+                    &world, pos, amount,
+                );
+            })
+            .await
     }
 
     async fn strike_lightning(

@@ -915,6 +915,12 @@ interface %world {
         /// Spawns an entity of the specified type at the given position.
         spawn-entity: func(entity-type: entity-type, pos: position) -> entity;
 
+        /// Drops an item stack as an item entity at the given position.
+        drop-item: func(pos: position, item: item-stack);
+
+        /// Spawns experience orbs worth `amount` points at the given position.
+        spawn-experience: func(pos: position, amount: u32);
+
         /// Returns a list of all entities in this world.
         get-entities: func() -> list<entity>;
 

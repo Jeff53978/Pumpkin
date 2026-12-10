@@ -1,0 +1,21 @@
+[package]
+name = "pumpkin-graves"
+version = "0.1.0"
+edition = "2024"
+authors = ["Jeff"]
+description = "Server side port of UniversalGraves 3.13.0+26.3"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pumpkin-plugin-api = { path = "../../crates/pumpkin-plugin-api" }
+tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+opt-level = "s"
+
+[workspace]

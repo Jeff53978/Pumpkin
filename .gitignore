@@ -105,6 +105,7 @@ plugins/*
 !plugins/appleskin-plugin/
 !plugins/roles-plugin/
 !plugins/hub-plugin/
+!plugins/graves-plugin/
 plugins/*/target/
 plugins/*/target-*/
 plugins/*/*.wasm

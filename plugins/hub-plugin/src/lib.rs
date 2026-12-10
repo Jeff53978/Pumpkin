@@ -1672,6 +1672,20 @@ impl CommandHandler for HubCommand {
                 Some(player) if self.shared.has_snapshot(&player.get_id().to_string()) => {
                     connect_to_survival(&self.shared, &server, &player, None);
                 }
+                // From an extra world the main one is still another server: store what the
+                // player has here and load their main survival state.
+                Some(player)
+                    if survival_group(
+                        &self.shared.config(),
+                        &player.get_world().get_name(),
+                    ) != MAIN_GROUP =>
+                {
+                    let id = player.get_id().to_string();
+                    match take_snapshot(&player).and_then(|snapshot| self.shared.write_snapshot(&id, &snapshot)) {
+                        Ok(()) => connect_to_survival(&self.shared, &server, &player, Some(MAIN_GROUP)),
+                        Err(reason) => error!(%reason, "Could not save the state for /survival"),
+                    }
+                }
                 // Velocity's `/server` answer when already there.
                 Some(player) => player.send_system_message(
                     TextComponent::text("You are already connected to this server!")
