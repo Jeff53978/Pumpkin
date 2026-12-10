@@ -35,6 +35,7 @@ use pumpkin_plugin_api::{
         PlayerCommandPreprocessEvent, PlayerDropItemEvent, PlayerInteractEntityEvent,
         PlayerInteractEvent, PlayerJoinEvent, PlayerLeaveEvent, PlayerSwapHandsEvent,
         PlayerToggleFlightEvent, ServerTickEndEvent,
+        PlayerChangeWorldEvent, PlayerDeathEvent, PlayerRespawnEvent,
     },
     gui::Gui,
     item_stack::ItemStack,
@@ -1172,6 +1173,8 @@ struct State {
     last_server: HashMap<String, String>,
     /// Players the lobby server has seen, for DeluxeHub's first-join firework.
     hub_seen: HashSet<String>,
+    /// Players who died and have not respawned yet.
+    dead: HashSet<String>,
 }
 
 struct Shared {
@@ -1604,6 +1607,9 @@ impl Plugin for HubPlugin {
         handler!(CommandHandlerEvent(Arc::clone(&shared)), EventPriority::Highest, true);
         handler!(ChatHandler(Arc::clone(&shared)), EventPriority::Highest, true);
         handler!(FlightHandler(Arc::clone(&shared)), EventPriority::Normal, true);
+        handler!(DeathHandler(Arc::clone(&shared)), EventPriority::Lowest, false);
+        handler!(RespawnWorldHandler(Arc::clone(&shared)), EventPriority::Highest, true);
+        handler!(RespawnHandler(Arc::clone(&shared)), EventPriority::Lowest, false);
 
         info!("Hub loaded");
         Ok(())
@@ -3495,3 +3501,105 @@ impl EventHandler<InventoryCloseEvent> for CloseHandler {
 }
 
 pumpkin_plugin_api::register_plugin!(HubPlugin);
+
+struct DeathHandler(Arc<Shared>);
+
+impl EventHandler<PlayerDeathEvent> for DeathHandler {
+    fn handle(
+        &self,
+        _server: Server,
+        event: EventData<PlayerDeathEvent>,
+    ) -> EventData<PlayerDeathEvent> {
+        self.0
+            .state()
+            .dead
+            .insert(event.player.get_id().to_string());
+        event
+    }
+}
+
+/// Where a player who died in `world` respawns when there is no bed: inside the same group, so
+/// the hub, the test world and the extra worlds never throw a dead player into another
+/// inventory's world.
+fn respawn_spot(config: &Config, world: &str) -> Option<(String, Spot)> {
+    if world_in_group(world, &config.world) {
+        return Some((config.world.clone(), config.spawn.clone()));
+    }
+    if config.test_world.enabled && world_in_group(world, &config.test_world.world) {
+        return Some((config.test_world.world.clone(), config.test_world.spawn.clone()));
+    }
+    config
+        .extra_worlds
+        .iter()
+        .find(|extra| world_in_group(world, &extra.world))
+        .map(|extra| (extra.world.clone(), extra.spawn.clone()))
+}
+
+struct RespawnWorldHandler(Arc<Shared>);
+
+impl EventHandler<PlayerChangeWorldEvent> for RespawnWorldHandler {
+    fn handle(
+        &self,
+        server: Server,
+        mut event: EventData<PlayerChangeWorldEvent>,
+    ) -> EventData<PlayerChangeWorldEvent> {
+        if !self
+            .0
+            .state()
+            .dead
+            .contains(&event.player.get_id().to_string())
+        {
+            return event;
+        }
+        let config = self.0.config();
+        let died_in = event.previous_world.get_name();
+        let Some((target, spot)) = respawn_spot(&config, &died_in) else {
+            return event;
+        };
+        // A bed or anchor inside the same group is fine.
+        if world_in_group(&event.new_world.get_name(), &target) {
+            return event;
+        }
+        let Some(world) = loaded_world(&server, &target, "minecraft:overworld")
+            .or_else(|| server.get_world_by_name(&target))
+        else {
+            return event;
+        };
+        event.new_world = world;
+        event.position = spot_position(&spot);
+        event.yaw = spot.yaw;
+        event.pitch = spot.pitch;
+        event
+    }
+}
+
+struct RespawnHandler(Arc<Shared>);
+
+impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
+    fn handle(
+        &self,
+        _server: Server,
+        event: EventData<PlayerRespawnEvent>,
+    ) -> EventData<PlayerRespawnEvent> {
+        let id = event.player.get_id().to_string();
+        self.0.state().dead.remove(&id);
+        let config = self.0.config();
+        let name = event.respawned_world.get_name();
+        let uuid = event.player.get_id();
+        let shared = Arc::clone(&self.0);
+        // The client is still rebuilding its world; fix the state a tick later.
+        schedule_delayed_task(2, move |server| {
+            let Some(player) = server.get_player_by_uuid(uuid) else {
+                return;
+            };
+            if world_in_group(&name, &config.world) {
+                player.set_gamemode(GameMode::Adventure);
+                set_flight(&shared, &player, config.double_jump.enabled && !is_op(&player));
+                give_hub_items(&config, &player, false);
+            } else if config.test_world.enabled && world_in_group(&name, &config.test_world.world) {
+                player.set_gamemode(GameMode::Creative);
+            }
+        });
+        event
+    }
+}
