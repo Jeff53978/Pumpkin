@@ -836,7 +836,7 @@ fn hologram_lines(config: &Config, grave: &Grave, game_time: i64) -> Vec<String>
         "<gray><lang:'text.graves.items_xp':'<white>${item_count}':'<white>${xp}'>".to_string(),
     ];
     if protected && config.protection.non_owner_protection_time > -1 {
-        lines.push("<blue><lang:'text.graves.protected_time':'<white>${protection_time}'><r>".into());
+        lines.push("<blue><lang:'text.graves.protected_time':'<white>${protection_time}'>".into());
     }
     if config.protection.self_destruction_time > -1 {
         lines.push("<red><lang:'text.graves.break_time':'<white>${break_time}'>".into());
