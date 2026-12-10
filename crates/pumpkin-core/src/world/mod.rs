@@ -4990,8 +4990,8 @@ impl World {
             )
         };
 
-        // Get respawn position and dimension
-        let (position, yaw, pitch, respawn_dimension) = if let Some(respawn) =
+        // Get respawn position, dimension and world
+        let (position, yaw, pitch, respawn_dimension, respawn_world) = if let Some(respawn) =
             player.calculate_respawn_point().await
         {
             (
@@ -4999,6 +4999,7 @@ impl World {
                 respawn.yaw,
                 respawn.pitch,
                 respawn.dimension,
+                Some(respawn.world),
             )
         } else {
             // No valid respawn point - send notification if player had one set
@@ -5021,6 +5022,13 @@ impl World {
                     *guard = None;
                 }
             }
+
+            // A world made by a plugin can have its own spawn.
+            let own_spawn = server.as_ref().and_then(|s| s.own_world_spawn(self));
+            let (default_world, spawn_x, spawn_y, spawn_z) = match own_spawn {
+                Some((world, pos)) => (world, pos.0.x, pos.0.y, pos.0.z),
+                None => (default_world, spawn_x, spawn_y, spawn_z),
+            };
 
             // FIXME: This spawn position calculation is incorrect. Should use vanilla's
             // proper spawn position calculation (see #1381). The y-level calculation
@@ -5046,6 +5054,7 @@ impl World {
                 spawn_yaw,
                 spawn_pitch,
                 default_world.dimension.clone(),
+                Some(default_world.clone()),
             )
         };
 
@@ -5058,24 +5067,8 @@ impl World {
         }
         let position = spawn_loc_event.spawn_pos;
 
-        // Candidate destination world for a cross-dimension respawn.
-        let candidate_world = if respawn_dimension == self.dimension {
-            None
-        } else {
-            server.as_ref().map_or_else(
-                || {
-                    warn!("Could not get server for cross-dimension respawn");
-                    None
-                },
-                |s| {
-                    let worlds = s.worlds.load();
-                    worlds
-                        .iter()
-                        .find(|w| w.dimension == respawn_dimension)
-                        .cloned()
-                },
-            )
-        };
+        // Candidate destination world for a cross-world respawn.
+        let candidate_world = respawn_world.filter(|world| world.uuid != self.uuid);
 
         // Fire PlayerChangeWorldEvent (cancellable) before the transfer; it runs before
         // the non-cancellable PlayerRespawnEvent, which observes the resolved world.
