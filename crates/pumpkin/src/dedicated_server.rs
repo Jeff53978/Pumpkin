@@ -72,6 +72,23 @@ pub async fn run(options: DedicatedServerOptions) {
         }
     }
 
+    if options.blend_existing_chunks {
+        let world_dir = exec_dir.join(config.basic.get_world_path());
+        match blend_existing_chunks(&world_dir) {
+            Ok(count) => {
+                info!(
+                    "Marked {count} overworld chunk(s) as old terrain in {}ms",
+                    time.elapsed().as_millis()
+                );
+                exit(0);
+            }
+            Err(err) => {
+                tracing::error!("Could not mark the existing chunks: {err}");
+                exit(1);
+            }
+        }
+    }
+
     info!(
         "{}",
         TextComponent::text(format!(
@@ -224,4 +241,26 @@ fn print_support_links_and_warning() {
             .color_named(NamedColor::Gold)
             .to_pretty_console()
     );
+}
+
+/// Builds the blending index of the overworld from the chunks that exist now. Like
+/// vanilla, the Nether and the End are not blended.
+fn blend_existing_chunks(world_dir: &std::path::Path) -> std::io::Result<usize> {
+    use pumpkin_world::generation::blender::index::{BlendingIndex, INDEX_FILE_NAME};
+
+    let mut dim_folder = world_dir.join("dimensions/minecraft/overworld");
+    if !dim_folder.join("region").is_dir() {
+        dim_folder = world_dir.to_path_buf();
+    }
+    // Rebuilding would also mark chunks generated since, so it has to be asked for.
+    if dim_folder.join(INDEX_FILE_NAME).exists() {
+        return Err(std::io::Error::other(format!(
+            "{} already exists; delete it first to mark the current chunks again",
+            dim_folder.join(INDEX_FILE_NAME).display()
+        )));
+    }
+    // The overworld spans y -64 to 319.
+    let index = BlendingIndex::build(&dim_folder.join("region"), -4, 20)?;
+    index.save(&dim_folder)?;
+    Ok(index.len())
 }
