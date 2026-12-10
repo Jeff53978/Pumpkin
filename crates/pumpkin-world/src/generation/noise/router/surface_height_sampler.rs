@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use crate::generation::blender::Blender;
 use pumpkin_data::noise_router::WrapperType;
 use pumpkin_util::math::vector3::Vector3;
 use rustc_hash::FxHashMap;
@@ -42,6 +45,8 @@ pub struct SurfaceHeightEstimateSampler<'a> {
 
     // TODO: Can this be a flat map? I think the aquifer sampler samples outside of the chunk
     cache: FxHashMap<u64, i32>,
+
+    blender: Option<Arc<Blender>>,
 }
 
 impl<'a> SurfaceHeightEstimateSampler<'a> {
@@ -64,7 +69,7 @@ impl<'a> SurfaceHeightEstimateSampler<'a> {
         let base = self.base;
         let component_stack = self
             .component_stack
-            .get_or_insert_with(|| Self::build_component_stack(base));
+            .get_or_insert_with(|| Self::build_component_stack(base, self.blender.as_ref()));
 
         // If the top-most component is FindTopSurface, we want to perform a precise search
         // rather than the coarse cell-stepping search it does internally.
@@ -123,11 +128,21 @@ impl<'a> SurfaceHeightEstimateSampler<'a> {
             y_level_step_count: build_options.y_level_step_count,
 
             cache,
+            blender: None,
         }
+    }
+
+    /// Estimates heights with the old chunks around the chunk being generated.
+    #[must_use]
+    pub fn with_blender(mut self, blender: Option<Arc<Blender>>) -> Self {
+        self.blender = blender;
+        self.component_stack = None;
+        self
     }
 
     fn build_component_stack(
         base: &'a ProtoSurfaceEstimator,
+        blender: Option<&Arc<Blender>>,
     ) -> Box<[ChunkNoiseFunctionComponent<'a>]> {
         let mut component_stack =
             Vec::<ChunkNoiseFunctionComponent>::with_capacity(base.full_component_stack.len());
@@ -142,6 +157,7 @@ impl<'a> SurfaceHeightEstimateSampler<'a> {
                 ProtoNoiseFunctionComponent::PassThrough(pass_through) => {
                     ChunkNoiseFunctionComponent::PassThrough(pass_through.clone())
                 }
+                ProtoNoiseFunctionComponent::Blend(blend) => blend.bind(blender),
                 ProtoNoiseFunctionComponent::Beardifier(_) => {
                     ChunkNoiseFunctionComponent::Independent(&BEARDIFIER_ZERO_CONSTANT)
                 }
