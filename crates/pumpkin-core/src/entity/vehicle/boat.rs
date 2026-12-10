@@ -3,12 +3,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam::atomic::AtomicCell;
 
+use crate::entity::default_push;
 use crate::entity::player::Player;
 use crate::entity::vehicle::minecart::container::{self, MinecartInventory};
+use crate::entity::vehicle::minecart::{AbstractMinecart, pushable_by};
 use crate::entity::{Entity, EntityBase, living::LivingEntity};
 use crate::server::Server;
 use crate::world::World;
 use crate::world::game_event::GameEventContext;
+use pumpkin_data::tag::{self, Taggable};
 
 use pumpkin_data::Block;
 use pumpkin_data::damage::DamageType;
@@ -79,6 +82,54 @@ pub struct BoatEntity {
 }
 
 impl BoatEntity {
+    /// The end of vanilla `AbstractBoat.tick`: a mob that fits climbs aboard (unless a player
+    /// steers), everything else is pushed.
+    fn push_and_board_entities(&self, caller: &dyn EntityBase, world: &World) {
+        let entity = &self.vehicle.entity;
+        let area = entity.bounding_box.load().expand(0.2, -0.01, 0.2);
+        let own_team = caller.get_team();
+        let others: Vec<_> = world
+            .get_all_at_box(&area)
+            .into_iter()
+            .filter(|other| pushable_by(entity.entity_id, own_team.as_ref(), other.as_ref()))
+            .collect();
+        if others.is_empty() {
+            return;
+        }
+        let player_drives = entity
+            .passengers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .is_some_and(|passenger| passenger.get_player().is_some());
+        let width = f64::from(entity.entity_dimension.load().width);
+        for other in others {
+            let other_entity = other.get_entity();
+            if entity.has_passenger(other_entity.entity_id) {
+                continue;
+            }
+            let has_room = entity
+                .passengers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+                < self.max_passengers();
+            if !player_drives
+                && has_room
+                && !other.is_passenger()
+                && f64::from(other_entity.entity_dimension.load().width) < width
+                && other.get_living_entity().is_some()
+                && !other_entity
+                    .entity_type
+                    .has_tag(&tag::EntityType::MINECRAFT_CANNOT_BE_PUSHED_ONTO_BOATS)
+                && AbstractMinecart::start_riding(entity, world, other.clone())
+            {
+                continue;
+            }
+            caller.push(other.as_ref());
+        }
+    }
+
     #[must_use]
     pub fn new(mut entity: Entity) -> Self {
         entity.blocks_building = true;
@@ -519,6 +570,7 @@ impl EntityBase for BoatEntity {
         // Vanilla `AbstractBoat.tick` runs `applyEffectsFromBlocks` twice (cactus, fire, ...).
         entity.tick_block_collisions(caller);
         entity.tick_block_collisions(caller);
+        self.push_and_board_entities(caller, &world);
     }
 
     fn can_hit(&self) -> bool {
@@ -628,8 +680,25 @@ impl EntityBase for BoatEntity {
         self
     }
 
-    // TODO: vanilla `AbstractBoat.push` only lets an entity at or below the boat's bottom
-    // (another boat: below its top) push it.
+    /// Vanilla `AbstractBoat.push`: an entity at or below the boat's bottom pushes it, another
+    /// boat when its bottom is below this boat's top.
+    fn push(&self, other: &dyn EntityBase) {
+        let own_box = self.vehicle.entity.bounding_box.load();
+        let other_box = other.get_entity().bounding_box.load();
+        let other_is_boat = other
+            .get_entity()
+            .entity_type
+            .has_tag(&tag::EntityType::MINECRAFT_BOAT);
+        let allowed = if other_is_boat {
+            other_box.min.y < own_box.max.y
+        } else {
+            other_box.min.y <= own_box.min.y
+        };
+        if allowed {
+            default_push(self, other);
+        }
+    }
+
     fn is_pushable(&self) -> bool {
         true
     }

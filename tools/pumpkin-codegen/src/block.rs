@@ -681,10 +681,10 @@ pub enum PistonBehavior {
     /// The block is destroyed when pushed.
     #[serde(alias = "POPPED")]
     Destroy,
-    /// The block prevents piston movement.
+    /// The block prevents piston movement (vanilla `PushReaction.BLOCK`).
+    #[serde(alias = "IMMOVEABLE")]
     Block,
     /// The piston ignores the block entirely.
-    #[serde(alias = "IMMOVEABLE")]
     Ignore,
     /// The block can only be pushed, not pulled.
     #[serde(alias = "PUSH")]
