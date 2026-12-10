@@ -50,7 +50,7 @@ use tracing::{error, info, warn};
 
 use config::{Config, Cost, Icon};
 
-const PLUGIN_NAME: &str = "universal_graves";
+const PLUGIN_NAME: &str = "universal-graves";
 const MAIN_SLOTS: u8 = 36;
 /// `Inventory.INVENTORY_SIZE`: boots, leggings, chest plate and helmet follow the main slots.
 const SLOT_BOOTS: i32 = 36;
