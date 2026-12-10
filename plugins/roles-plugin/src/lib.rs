@@ -112,7 +112,7 @@ struct LayoutConfig {
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             // The proxy sorted LuckPerms groups owner, admin, default.
             sort_roles: vec!["owner".into(), "admin".into(), "speler".into()],
             default_skin_value: LAYOUT_DEFAULT_SKIN_VALUE.into(),
@@ -498,6 +498,7 @@ fn tab_name(state: &State, id: &str, name: &str) -> String {
 fn refresh_layout(server: &Server, state: &mut State) {
     let layout = &state.config.layout;
     if !layout.enabled {
+        state.layouts.clear(server);
         return;
     }
     let mut players: Vec<(String, layout::SlotPlayer)> = server

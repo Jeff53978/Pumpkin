@@ -144,6 +144,25 @@ impl Layouts {
         self.sent.retain(|id, _| online.contains(id));
     }
 
+    /// Removes the fake entries from every viewer that still has them.
+    pub fn clear(&mut self, server: &Server) {
+        if self.sent.is_empty() {
+            return;
+        }
+        for viewer in server.get_all_players() {
+            let Some(sent) = self.sent.get(&viewer.get_id().to_string()) else {
+                continue;
+            };
+            let Some(java) = viewer.as_java() else {
+                continue;
+            };
+            let stale: Vec<Uuid> = (1..=sent.len() as u64).map(slot_uuid).collect();
+            java.remove_tab_entries(&stale);
+            viewer.set_tab_list_listed(true);
+        }
+        self.sent.clear();
+    }
+
     /// Forgets a viewer, so they get the whole layout again on their next join.
     pub fn forget(&mut self, viewer: &str) {
         self.sent.remove(viewer);
