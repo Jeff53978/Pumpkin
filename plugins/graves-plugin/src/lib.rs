@@ -148,6 +148,10 @@ struct Saved {
     next_id: u64,
     game_time: i64,
     players: HashMap<String, PlayerData>,
+    /// Display entities of graves that were gone from their unloaded chunk when the grave was
+    /// removed or rebuilt: (world, dimension, uuid).
+    #[serde(default)]
+    stale_visuals: Vec<(String, String, String)>,
 }
 
 enum UiKind {
@@ -607,8 +611,38 @@ fn return_cost(cost: &Cost, player: &Player) {
     }
 }
 
-/// Puts a stack in the first free main slot; hands it back when there is none.
+/// Fills matching stacks first, then the first free main slot; hands back what did not fit.
 fn add_stack(player: &Player, stack: ItemStack) -> Option<ItemStack> {
+    let wanted = store_item(&stack);
+    let max = stack.get_max_count();
+    if max > 1
+        && let Some(wanted) = wanted
+    {
+        for slot in 0..MAIN_SLOTS {
+            if stack.get_count() == 0 {
+                break;
+            }
+            let Some(existing) = player.get_inventory_item(slot) else {
+                continue;
+            };
+            if existing.get_count() == 0 || existing.get_count() >= max {
+                continue;
+            }
+            let same = store_item(&existing).is_some_and(|other| {
+                other.id == wanted.id && other.components == wanted.components
+            });
+            if !same {
+                continue;
+            }
+            let moved = (max - existing.get_count()).min(stack.get_count());
+            existing.set_count(existing.get_count() + moved);
+            stack.set_count(stack.get_count() - moved);
+            player.set_inventory_item(slot, Some(existing));
+        }
+        if stack.get_count() == 0 {
+            return None;
+        }
+    }
     for slot in 0..MAIN_SLOTS {
         if is_empty(&player.get_inventory_item(slot)) {
             player.set_inventory_item(slot, Some(stack));
@@ -889,11 +923,42 @@ fn spawn_visuals(config: &Config, world: &World, grave: &mut Grave, game_time: i
     grave.entities = ids;
 }
 
-fn remove_visuals(world: &World, grave: &Grave) {
+/// Removes what is loaded; the rest is remembered and removed once its chunk is back.
+fn remove_visuals(shared: &Shared, world: &World, grave: &Grave) {
+    let mut missing = Vec::new();
     for uuid in &grave.entities {
         if let Some(entity) = find_entity(world, uuid) {
             entity.remove();
+        } else {
+            missing.push((grave.world.clone(), grave.dimension.clone(), uuid.clone()));
         }
+    }
+    if !missing.is_empty() {
+        let mut state = shared.state();
+        state.saved.stale_visuals.extend(missing);
+        state.dirty = true;
+    }
+}
+
+fn clear_stale_visuals(shared: &Shared, server: &Server) {
+    let stale = shared.state().saved.stale_visuals.clone();
+    if stale.is_empty() {
+        return;
+    }
+    let mut gone = Vec::new();
+    for (world_name, dimension, uuid) in stale {
+        let Some(world) = find_world(server, &world_name, &dimension) else {
+            continue;
+        };
+        if let Some(entity) = find_entity(&world, &uuid) {
+            entity.remove();
+            gone.push(uuid);
+        }
+    }
+    if !gone.is_empty() {
+        let mut state = shared.state();
+        state.saved.stale_visuals.retain(|(_, _, uuid)| !gone.contains(uuid));
+        state.dirty = true;
     }
 }
 
@@ -965,7 +1030,7 @@ fn destroy_grave(shared: &Shared, server: &Server, id: u64, breaker: Option<&str
             world.spawn_experience(center, u32::try_from(grave.xp).unwrap_or(0));
         }
     }
-    remove_visuals(&world, &grave);
+    remove_visuals(shared, &world, &grave);
     let restore = if breaker.is_some() && !config.placement.restore_replaced_block_after_player_breaking {
         "minecraft:air".to_string()
     } else {
@@ -1055,9 +1120,10 @@ fn quick_equip(shared: &Shared, server: &Server, player: &Player, id: u64) {
         }
     }
     let mut remaining = Vec::new();
-    for (entry, stack) in left {
-        // The closest free place: the grave keeps what the inventory cannot take.
-        if add_stack(player, stack).is_some() {
+    for (mut entry, stack) in left {
+        // The grave keeps what the inventory cannot take.
+        if let Some(rest) = add_stack(player, stack) {
+            entry.item.count = rest.get_count();
             remaining.push(entry);
         }
     }
@@ -1123,7 +1189,7 @@ fn move_grave(shared: &Shared, server: &Server, id: u64, to_world: &World, to: [
         grave.clone()
     };
     if let Some(world) = find_world(server, &old.world, &old.dimension) {
-        remove_visuals(&world, &old);
+        remove_visuals(shared, &world, &old);
         if block_name(&world, old.pos) == GRAVE_BLOCK {
             set_block(&world, old.pos, &old.replaced_block);
         }
@@ -2287,7 +2353,7 @@ fn second_tick(shared: &Arc<Shared>, server: &Server, tick: u64) {
                 .iter()
                 .any(|uuid| find_entity(&world, uuid).is_none());
             if missing {
-                remove_visuals(&world, &grave);
+                remove_visuals(shared, &world, &grave);
                 let mut rebuilt = grave.clone();
                 spawn_visuals(&config, &world, &mut rebuilt, game_time);
                 if block_name(&world, grave.pos) != GRAVE_BLOCK {
@@ -2300,6 +2366,9 @@ fn second_tick(shared: &Arc<Shared>, server: &Server, tick: u64) {
                 state.dirty = true;
             }
         }
+    }
+    if tick % (TICKS_PER_SECOND * 10) == 0 {
+        clear_stale_visuals(shared, server);
     }
     let dirty = shared.state().dirty;
     if dirty && tick % (TICKS_PER_SECOND * 5) == 0 {
