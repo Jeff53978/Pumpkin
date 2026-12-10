@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:sticky_piston_pane_pulses",
+  "max_ticks": 80,
+  "setup_ticks": 0
+}
