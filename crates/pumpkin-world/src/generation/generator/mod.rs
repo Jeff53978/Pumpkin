@@ -163,6 +163,8 @@ pub struct VanillaGenerator {
     pub enabled_structure_sets: FxHashSet<usize>,
     pub uniform_carvers: Option<&'static [&'static pumpkin_data::carver::CarverConfig]>,
     pub possible_biomes: FxHashSet<u16>,
+    /// Old chunks of this dimension that new terrain is blended towards.
+    pub blending_index: crate::generation::blender::index::BlendingIndex,
 }
 
 impl VanillaGenerator {
@@ -334,7 +336,19 @@ impl VanillaGenerator {
             enabled_structure_sets,
             uniform_carvers,
             possible_biomes,
+            blending_index: crate::generation::blender::index::BlendingIndex::default(),
         }
+    }
+
+    /// The blender for one chunk, `None` when no old chunk is near it.
+    #[must_use]
+    pub fn blender(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Option<std::sync::Arc<crate::generation::blender::Blender>> {
+        crate::generation::blender::Blender::of(&self.blending_index, chunk_x, chunk_z)
+            .map(std::sync::Arc::new)
     }
 }
 
