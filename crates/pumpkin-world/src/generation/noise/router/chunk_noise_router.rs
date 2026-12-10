@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use crate::generation::blender::Blender;
 use pumpkin_data::noise_router::WrapperType;
 use pumpkin_util::math::vector3::Vector3;
 
@@ -226,6 +229,9 @@ fn generate_chunk_stack<'a>(
             ProtoNoiseFunctionComponent::PassThrough(pass_through) => {
                 ChunkNoiseFunctionComponent::PassThrough(pass_through.clone())
             }
+            ProtoNoiseFunctionComponent::Blend(blend) => {
+                blend.bind(build_options.and_then(|options| options.blender.as_ref()))
+            }
             ProtoNoiseFunctionComponent::Beardifier(_) => {
                 let (structures, junctions, affected_box) = build_options.map_or_else(
                     || (Vec::new(), Vec::new(), None),
@@ -338,7 +344,7 @@ impl<'a> ChunkNoiseRouter<'a> {
     }
 
     #[must_use]
-    pub fn generate_aquifer(base: &'a ProtoNoiseRouter) -> Self {
+    pub fn generate_aquifer(base: &'a ProtoNoiseRouter, blender: Option<Arc<Blender>>) -> Self {
         let max_index = [
             base.barrier_noise,
             base.fluid_level_floodedness_noise,
@@ -350,7 +356,9 @@ impl<'a> ChunkNoiseRouter<'a> {
         .into_iter()
         .max()
         .unwrap_or(0);
-        Self::generate_slice(base, max_index, None)
+        let options = ChunkNoiseFunctionBuilderOptions::new(Vec::new(), Vec::new(), None)
+            .with_blender(blender);
+        Self::generate_slice(base, max_index, Some(&options))
     }
 
     fn generate_slice(
