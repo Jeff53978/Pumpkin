@@ -58,6 +58,12 @@ const SURFACE_LIGHT: i32 = 15;
 const MAX_LOADED_REGIONS: usize = 48;
 const MAX_WATER_OPACITY: u8 = 15;
 const TICKS_PER_SECOND: u64 = 20;
+const BACKFILL_SCAN_PER_TICK: usize = 2000;
+const BACKFILL_POLL_PER_TICK: usize = 32;
+const BACKFILL_TIMEOUT_TICKS: u64 = 1200;
+const BACKFILL_DONE_FILE: &str = "backfill.done";
+/// A tick this long means the server is busy, so no more chunks are loaded for the backfill.
+const BUSY_TICK: std::time::Duration = std::time::Duration::from_millis(60);
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -81,6 +87,10 @@ pub struct XaeroConfig {
     pub auto_sync_interval_minutes: i32,
     /// Lists the sync channel the way a Fabric client needs to be allowed to send on it.
     pub send_channel_register: bool,
+    /// Renders every column the LOD cache already holds into the map once, in the background.
+    pub backfill: bool,
+    pub backfill_chunks_per_tick: usize,
+    pub backfill_in_flight: usize,
 }
 
 impl Default for XaeroConfig {
@@ -98,6 +108,9 @@ impl Default for XaeroConfig {
             flush_interval_seconds: 30,
             auto_sync_interval_minutes: 30,
             send_channel_register: true,
+            backfill: true,
+            backfill_chunks_per_tick: 4,
+            backfill_in_flight: 32,
         }
     }
 }
@@ -109,6 +122,8 @@ impl XaeroConfig {
             capture_radius_chunks: self.capture_radius_chunks.clamp(2, 64),
             capture_chunks_per_tick: self.capture_chunks_per_tick.clamp(1, 64),
             regions_per_tick: self.regions_per_tick.clamp(1, 16),
+            backfill_chunks_per_tick: self.backfill_chunks_per_tick.clamp(1, 32),
+            backfill_in_flight: self.backfill_in_flight.clamp(1, 256),
             max_packet_bytes: self.max_packet_bytes.clamp(PART_BYTES, 900_000),
             flush_interval_seconds: self.flush_interval_seconds.clamp(5, 3600),
             ..self
@@ -809,10 +824,26 @@ struct Inner {
     flush_queue: VecDeque<RegionKey>,
 }
 
+/// Walks the LOD cache's columns region by region and renders each one into the map.
+struct Backfill {
+    dirs: VecDeque<(Dim, PathBuf)>,
+    reader: Option<(Dim, fs::ReadDir)>,
+    buckets: HashMap<RegionKey, Vec<u16>>,
+    scanning: bool,
+    queue: VecDeque<RegionKey>,
+    current: Option<(RegionKey, Vec<u16>)>,
+    in_flight: Vec<(Dim, i32, i32, u64)>,
+    columns: usize,
+    done: usize,
+    finished: bool,
+}
+
 pub struct Xaero {
     config: XaeroConfig,
     dir: PathBuf,
     inner: Mutex<Inner>,
+    backfill: Mutex<Backfill>,
+    last_tick: Mutex<Option<std::time::Instant>>,
 }
 
 static INSTANCE: OnceLock<Arc<Xaero>> = OnceLock::new();
@@ -1009,7 +1040,15 @@ impl Xaero {
                 inner.tick % (self.config.flush_interval_seconds * TICKS_PER_SECOND) == 0,
             )
         };
+        let busy = {
+            let mut last = self.last_tick.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = std::time::Instant::now();
+            let busy = last.is_some_and(|before| now.duration_since(before) > BUSY_TICK);
+            *last = Some(now);
+            busy
+        };
         self.capture_near_players(server, tick);
+        self.backfill_tick(server, tick, busy);
         self.advance_jobs(server);
         if flush_due {
             self.flush(8);
@@ -1021,6 +1060,154 @@ impl Xaero {
         if tick % (TICKS_PER_SECOND * 60) == 0 {
             let limit = self.config.recapture_seconds * TICKS_PER_SECOND;
             inner.captured.retain(|_, at| tick.saturating_sub(*at) < limit);
+        }
+    }
+
+    /// Whether the map still lacks the chunk, loading the region file if needed.
+    fn lacks_tile(&self, dim: Dim, chunk_x: i32, chunk_z: i32) -> bool {
+        let mut inner = self.inner();
+        let inner = &mut *inner;
+        let key = (dim, chunk_x.div_euclid(32), chunk_z.div_euclid(32));
+        Self::ensure_region(&self.dir, inner, key);
+        let tick = inner.tick;
+        inner.regions.get_mut(&key).is_none_or(|region| {
+            region.used = tick;
+            region.tiles[chunk_x.rem_euclid(32) as usize * REGION_CHUNKS + chunk_z.rem_euclid(32) as usize].is_none()
+        })
+    }
+
+    fn backfill_tick(&self, server: &Server, tick: u64, busy: bool) {
+        let mut state = self.backfill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &mut *state;
+        if state.finished {
+            return;
+        }
+        if state.scanning {
+            self.backfill_scan(state);
+            return;
+        }
+
+        let find_world = |dim: Dim| {
+            let dimension = match dim {
+                Dim::Overworld => "minecraft:overworld",
+                Dim::End => "minecraft:the_end",
+            };
+            server
+                .get_all_worlds()
+                .into_iter()
+                .find(|world| world.get_dimension() == dimension)
+        };
+
+        let mut polled = 0;
+        let mut index = 0;
+        while index < state.in_flight.len() && polled < BACKFILL_POLL_PER_TICK {
+            let (dim, chunk_x, chunk_z, since) = state.in_flight[index];
+            polled += 1;
+            let world = find_world(dim);
+            let chunk = world.as_ref().and_then(|world| world.get_chunk(chunk_x, chunk_z));
+            if let Some(chunk) = chunk {
+                self.capture(dim, chunk_x, chunk_z, &chunk);
+                state.done += 1;
+            } else if tick.saturating_sub(since) < BACKFILL_TIMEOUT_TICKS {
+                index += 1;
+                continue;
+            }
+            if let Some(world) = world {
+                world.set_chunk_force_loaded(chunk_x, chunk_z, false);
+            }
+            state.in_flight.swap_remove(index);
+        }
+
+        if !busy {
+            let mut started = 0;
+            while started < self.config.backfill_chunks_per_tick && state.in_flight.len() < self.config.backfill_in_flight {
+                let Some(((dim, region_x, region_z), list)) = state.current.as_mut() else {
+                    let Some(next) = state.queue.pop_front() else { break };
+                    let mut list = state.buckets.remove(&next).unwrap_or_default();
+                    list.sort_unstable();
+                    list.dedup();
+                    state.current = Some((next, list));
+                    continue;
+                };
+                let Some(packed) = list.pop() else {
+                    state.current = None;
+                    continue;
+                };
+                let (dim, chunk_x, chunk_z) = (
+                    *dim,
+                    *region_x * 32 + i32::from(packed / 32),
+                    *region_z * 32 + i32::from(packed % 32),
+                );
+                if !self.lacks_tile(dim, chunk_x, chunk_z) {
+                    state.done += 1;
+                    continue;
+                }
+                let Some(world) = find_world(dim) else { continue };
+                if let Some(chunk) = world.get_chunk(chunk_x, chunk_z) {
+                    self.capture(dim, chunk_x, chunk_z, &chunk);
+                    state.done += 1;
+                } else {
+                    world.set_chunk_force_loaded(chunk_x, chunk_z, true);
+                    state.in_flight.push((dim, chunk_x, chunk_z, tick));
+                }
+                started += 1;
+            }
+        }
+
+        if tick % (TICKS_PER_SECOND * 60) == 0 {
+            info!(done = state.done, total = state.columns, "Xaero map backfill");
+        }
+        if state.current.is_none() && state.queue.is_empty() && state.in_flight.is_empty() {
+            state.finished = true;
+            self.flush(usize::MAX);
+            if let Err(error) = fs::write(self.dir.join(BACKFILL_DONE_FILE), state.columns.to_string()) {
+                warn!(%error, "Could not record the finished Xaero backfill");
+            }
+            info!(columns = state.columns, "Xaero map backfill finished");
+        }
+    }
+
+    /// Lists the cached columns per region; a slice of a folder per tick keeps the server responsive.
+    fn backfill_scan(&self, state: &mut Backfill) {
+        for _ in 0..BACKFILL_SCAN_PER_TICK {
+            if state.reader.is_none() {
+                let Some((dim, path)) = state.dirs.pop_front() else {
+                    state.scanning = false;
+                    let mut keys: Vec<RegionKey> = state.buckets.keys().copied().collect();
+                    keys.sort_by_key(|(dim, x, z)| (*dim as u8, *x, *z));
+                    state.queue = keys.into();
+                    info!(columns = state.columns, regions = state.queue.len(), "Xaero map backfill started");
+                    return;
+                };
+                match fs::read_dir(&path) {
+                    Ok(reader) => state.reader = Some((dim, reader)),
+                    Err(error) => warn!(path = %path.display(), %error, "Could not read the LOD cache for the Xaero backfill"),
+                }
+                continue;
+            }
+            let Some((dim, reader)) = state.reader.as_mut() else { continue };
+            let dim = *dim;
+            let Some(entry) = reader.next() else {
+                state.reader = None;
+                continue;
+            };
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some((chunk_x, chunk_z)) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".vss"))
+                .and_then(|name| name.split_once('_'))
+                .and_then(|(x, z)| Some((x.parse::<i32>().ok()?, z.parse::<i32>().ok()?)))
+            else {
+                continue;
+            };
+            let local = u16::try_from(chunk_x.rem_euclid(32) * 32 + chunk_z.rem_euclid(32)).unwrap_or(0);
+            state
+                .buckets
+                .entry((dim, chunk_x.div_euclid(32), chunk_z.div_euclid(32)))
+                .or_default()
+                .push(local);
+            state.columns += 1;
         }
     }
 
@@ -1327,8 +1514,12 @@ pub fn register(context: &Context, config: XaeroConfig, data_dir: &Path) -> pump
     if let Err(error) = fs::create_dir_all(&dir) {
         warn!(path = %dir.display(), %error, "Could not create the Xaero map folder");
     }
+    let cache_dir = data_dir.join("lod-cache");
+    let backfill_wanted = config.backfill && !dir.join(BACKFILL_DONE_FILE).exists();
     let xaero = Arc::new(Xaero {
         config: config.sanitized(),
+        backfill: Mutex::new(Backfill::new(&cache_dir, backfill_wanted)),
+        last_tick: Mutex::new(None),
         dir,
         inner: Mutex::new(Inner {
             palettes: Palettes::new(),
@@ -1349,6 +1540,34 @@ pub fn register(context: &Context, config: XaeroConfig, data_dir: &Path) -> pump
     context.register_event_handler(TickHandler(xaero), EventPriority::Normal, false)?;
     info!("Xaero map sync (MapSyncer protocol) enabled");
     Ok(())
+}
+
+impl Backfill {
+    fn new(cache_dir: &Path, wanted: bool) -> Self {
+        let mut dirs = VecDeque::new();
+        if wanted && let Ok(versions) = fs::read_dir(cache_dir) {
+            for version in versions.flatten() {
+                for (dim, folder) in [(Dim::Overworld, "minecraft_overworld"), (Dim::End, "minecraft_the_end")] {
+                    let path = version.path().join(folder);
+                    if path.is_dir() {
+                        dirs.push_back((dim, path));
+                    }
+                }
+            }
+        }
+        Self {
+            dirs,
+            reader: None,
+            buckets: HashMap::new(),
+            scanning: wanted,
+            queue: VecDeque::new(),
+            current: None,
+            in_flight: Vec::new(),
+            columns: 0,
+            done: 0,
+            finished: !wanted,
+        }
+    }
 }
 
 #[cfg(test)]
