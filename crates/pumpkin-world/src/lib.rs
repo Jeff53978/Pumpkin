@@ -115,6 +115,7 @@ pub fn bench_create_and_populate_noise(random_config: &GlobalRandomConfig) {
         Vec::new(),
         Vec::new(),
         None,
+        None,
     );
 
     // Surface height estimator
@@ -212,6 +213,7 @@ pub fn bench_create_and_populate_noise_with_surface(random_config: &GlobalRandom
         settings.ore_veins_enabled,
         Vec::new(),
         Vec::new(),
+        None,
         None,
     );
 
