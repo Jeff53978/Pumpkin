@@ -216,6 +216,44 @@ pub fn intersects_aabb_with_hit(
     Some((t_hit, direction, hit_pos, is_inside))
 }
 
+/// Vanilla `AABB.clipPoint`: the hit on the plane at `begin` when it lies strictly after the start.
+#[expect(clippy::too_many_arguments)]
+fn clip_point(
+    scale: &mut f64,
+    hit_direction: Option<BlockDirection>,
+    delta: [f64; 3],
+    axis: usize,
+    begin: f64,
+    min: [f64; 3],
+    max: [f64; 3],
+    direction: BlockDirection,
+    from: Vector3<f64>,
+) -> Option<BlockDirection> {
+    const EPSILON: f64 = 1.0e-7;
+    let start = [from.x, from.y, from.z];
+    let (a, b) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let time = (begin - start[axis]) / delta[axis];
+    let at_a = start[a] + time * delta[a];
+    let at_b = start[b] + time * delta[b];
+    if 0.0 < time
+        && time < *scale
+        && min[a] - EPSILON < at_a
+        && at_a < max[a] + EPSILON
+        && min[b] - EPSILON < at_b
+        && at_b < max[b] + EPSILON
+    {
+        *scale = time;
+        return Some(direction);
+    }
+    hit_direction
+}
+
+/// Vanilla `VoxelShape.clip`: a start point inside the shape hits at once, otherwise the first
+/// face the ray enters through. A ray that starts on a face and leaves it does not hit.
 fn clip_block_shapes(
     shapes: impl Iterator<Item = BoundingBox>,
     _state: &BlockState,
@@ -223,23 +261,90 @@ fn clip_block_shapes(
     from: Vector3<f64>,
     to: Vector3<f64>,
 ) -> Option<(f64, BlockDirection, Vector3<f64>, bool)> {
-    let mut closest_hit: Option<(f64, BlockDirection, Vector3<f64>, bool)> = None;
-
-    for shape in shapes {
-        let world_min = shape.min.add(&block_pos.0.to_f64());
-        let world_max = shape.max.add(&block_pos.0.to_f64());
-
-        if let Some((t, dir, hit_pos, is_inside)) =
-            intersects_aabb_with_hit(from, to, world_min, world_max)
-            && closest_hit
-                .as_ref()
-                .is_none_or(|(closest_t, _, _, _)| t < *closest_t)
-        {
-            closest_hit = Some((t, dir, hit_pos, is_inside));
-        }
+    const EPSILON: f64 = 1.0e-7;
+    const TEST_POINT_FRACTION: f64 = 0.001;
+    let offset = block_pos.0.to_f64();
+    let boxes: Vec<([f64; 3], [f64; 3])> = shapes
+        .map(|shape| {
+            let min = shape.min.add(&offset);
+            let max = shape.max.add(&offset);
+            ([min.x, min.y, min.z], [max.x, max.y, max.z])
+        })
+        .collect();
+    if boxes.is_empty() {
+        return None;
+    }
+    let delta = to.sub(&from);
+    if delta.x * delta.x + delta.y * delta.y + delta.z * delta.z < EPSILON {
+        return None;
+    }
+    let test = from + delta * TEST_POINT_FRACTION;
+    let inside = boxes.iter().any(|(min, max)| {
+        test.x >= min[0]
+            && test.x < max[0]
+            && test.y >= min[1]
+            && test.y < max[1]
+            && test.z >= min[2]
+            && test.z < max[2]
+    });
+    if inside {
+        return Some((
+            TEST_POINT_FRACTION,
+            BlockDirection::get_nearest(-delta.x, -delta.y, -delta.z),
+            test,
+            true,
+        ));
     }
 
-    closest_hit
+    let delta = [delta.x, delta.y, delta.z];
+    let mut scale = 1.0;
+    let mut hit_direction = None;
+    for (min, max) in &boxes {
+        for axis in 0..3 {
+            if delta[axis] > EPSILON {
+                let direction = [
+                    BlockDirection::West,
+                    BlockDirection::Down,
+                    BlockDirection::North,
+                ][axis];
+                hit_direction = clip_point(
+                    &mut scale,
+                    hit_direction,
+                    delta,
+                    axis,
+                    min[axis],
+                    *min,
+                    *max,
+                    direction,
+                    from,
+                );
+            } else if delta[axis] < -EPSILON {
+                let direction = [
+                    BlockDirection::East,
+                    BlockDirection::Up,
+                    BlockDirection::South,
+                ][axis];
+                hit_direction = clip_point(
+                    &mut scale,
+                    hit_direction,
+                    delta,
+                    axis,
+                    max[axis],
+                    *min,
+                    *max,
+                    direction,
+                    from,
+                );
+            }
+        }
+    }
+    let direction = hit_direction?;
+    Some((
+        scale,
+        direction,
+        from + Vector3::new(delta[0], delta[1], delta[2]) * scale,
+        false,
+    ))
 }
 
 fn clip_fluid(
@@ -605,5 +710,39 @@ mod tests {
         ));
         assert!(hit_stone.is_hit());
         assert_eq!(hit_stone.block_pos, BlockPos::new(2, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod vanilla_clip_tests {
+    use super::*;
+
+    fn full_block() -> Vec<BoundingBox> {
+        vec![BoundingBox::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(1.0, 1.0, 1.0),
+        )]
+    }
+
+    #[test]
+    fn ray_leaving_a_face_it_starts_on_does_not_hit() {
+        let state = BlockState::from_id(Block::STONE.default_state.id);
+        let pos = BlockPos::new(0, 3, 0);
+        let from = Vector3::new(0.5, 4.0, 0.5);
+        let to = Vector3::new(0.5, 4.0625, 1.5);
+        assert!(clip_block_shapes(full_block().into_iter(), state, &pos, from, to).is_none());
+    }
+
+    #[test]
+    fn ray_entering_a_block_hits_the_face_it_crosses() {
+        let state = BlockState::from_id(Block::STONE.default_state.id);
+        let pos = BlockPos::new(0, 3, 0);
+        let from = Vector3::new(0.5, 5.0, 0.5);
+        let to = Vector3::new(0.5, 3.5, 0.5);
+        let (_, direction, hit, inside) =
+            clip_block_shapes(full_block().into_iter(), state, &pos, from, to).unwrap();
+        assert_eq!(direction, BlockDirection::Up);
+        assert!((hit.y - 4.0).abs() < 1.0e-9);
+        assert!(!inside);
     }
 }
