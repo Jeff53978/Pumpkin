@@ -449,6 +449,22 @@ pub fn self_and_passengers(entity: &Arc<dyn EntityBase>) -> Vec<Arc<dyn EntityBa
     stack
 }
 
+/// Vanilla `LevelReader.canSeeSkyFromBelowWater`: below sea level only water may be in the way.
+fn can_see_sky_from_below_water(world: &dyn SpawnRuleLevel, pos: &BlockPos) -> bool {
+    let sea_level = world.world().sea_level;
+    if pos.0.y >= sea_level {
+        return world.can_see_sky(pos);
+    }
+    let at_sea_level = BlockPos::new(pos.0.x, sea_level, pos.0.z);
+    if !world.can_see_sky(&at_sea_level) {
+        return false;
+    }
+    (pos.0.y + 1..sea_level).all(|y| {
+        let state = world.get_block_state(&BlockPos::new(pos.0.x, y, pos.0.z));
+        state.opacity == 0 || state.is_liquid()
+    })
+}
+
 #[expect(clippy::too_many_lines)]
 pub fn check_spawn_rules(
     entity_type: &'static EntityType,
@@ -813,7 +829,7 @@ pub fn check_spawn_rules(
         {
             return false;
         }
-        return rand::random_range(0..20) == 0 || !world.can_see_sky(pos);
+        return rand::random_range(0..20) == 0 || !can_see_sky_from_below_water(world, pos);
     }
 
     // Generic mob spawn rules (Iron Golem, Snow Golem, Villager, Phantom, Shulker, Wandering Trader, Ender Dragon, etc.)
