@@ -158,19 +158,7 @@ struct ExtraWorld {
     entry: SelectorEntry,
 }
 
-/// A player's place in a survival world.
-#[derive(Clone, Serialize, Deserialize)]
-struct Location {
-    world: String,
-    dimension: String,
-    x: f64,
-    y: f64,
-    z: f64,
-    yaw: f32,
-    pitch: f32,
-}
-
-/// Key of the main survival world in `positions.json`.
+/// The main survival world, as opposed to the folder name of an extra one.
 const MAIN_GROUP: &str = "";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -923,6 +911,18 @@ struct Snapshot {
     leggings: Option<StoredItem>,
     boots: Option<StoredItem>,
     off_hand: Option<StoredItem>,
+    /// The ender chest, only when it has to be put back: after switching between survival
+    /// worlds or a visit to the test world.
+    #[serde(default)]
+    ender: Option<Vec<Option<StoredItem>>>,
+}
+
+const ENDER_SLOTS: u8 = 27;
+
+fn read_ender_chest(player: &Player) -> Result<Vec<Option<StoredItem>>, String> {
+    (0..ENDER_SLOTS)
+        .map(|slot| store_checked(player.get_ender_chest_item(slot)))
+        .collect()
 }
 
 fn component_name(component: DataComponent) -> Option<&'static str> {
@@ -1076,6 +1076,7 @@ fn take_snapshot(player: &Player) -> Result<Snapshot, String> {
         leggings: store_checked(inventory.get_leggings())?,
         boots: store_checked(inventory.get_boots())?,
         off_hand: store_checked(inventory.get_off_hand())?,
+        ender: None,
     })
 }
 
@@ -1093,6 +1094,14 @@ fn apply_snapshot_items(player: &Player, snapshot: &Snapshot) {
     inventory.set_leggings(restore(&snapshot.leggings));
     inventory.set_boots(restore(&snapshot.boots));
     inventory.set_off_hand(restore(&snapshot.off_hand));
+    if let Some(ender) = &snapshot.ender {
+        player.clear_ender_chest();
+        for (slot, item) in ender.iter().enumerate() {
+            if let (Ok(slot), Some(item)) = (u8::try_from(slot), item) {
+                player.set_ender_chest_item(slot, Some(restore_item(item)));
+            }
+        }
+    }
 }
 
 /// FlamexHubPortal's `experienceForLevel`: total experience at the start of a level.
@@ -1311,49 +1320,81 @@ fn survival_group(config: &Config, world: &str) -> String {
         .map_or_else(|| MAIN_GROUP.to_string(), |extra| extra.world.clone())
 }
 
-/// Where to put a player who asked for `target`, and what to remember about the world they
-/// were in last. `target` is `None` for wherever they were last.
-fn survival_destination(
+/// A player who has never been in an extra world: nothing in their pockets, at its spawn.
+fn fresh_state(extra: &ExtraWorld) -> Snapshot {
+    Snapshot {
+        world: extra.world.clone(),
+        dimension: "minecraft:overworld".into(),
+        x: extra.spawn.x,
+        y: extra.spawn.y,
+        z: extra.spawn.z,
+        yaw: extra.spawn.yaw,
+        pitch: extra.spawn.pitch,
+        gamemode: "survival".into(),
+        health: 20.0,
+        food: 20,
+        saturation: 5.0,
+        experience_level: 0,
+        experience_progress: 0.0,
+        experience_points: 0,
+        effects: Vec::new(),
+        main: Vec::new(),
+        helmet: None,
+        chestplate: None,
+        leggings: None,
+        boots: None,
+        off_hand: None,
+        ender: Some(Vec::new()),
+    }
+}
+
+/// Every survival world has its own inventory, ender chest, health, experience and place.
+/// `pending` is what the player had when they came to the hub. Going to another world, it is
+/// stored under the world it came from and replaced by what they had in `target`.
+fn switch_world(
     shared: &Shared,
     config: &Config,
+    player: &Player,
     id: &str,
-    snapshot: &Snapshot,
+    pending: Snapshot,
     target: Option<&str>,
-) -> Location {
-    let last = Location {
-        world: snapshot.world.clone(),
-        dimension: snapshot.dimension.clone(),
-        x: snapshot.x,
-        y: snapshot.y,
-        z: snapshot.z,
-        yaw: snapshot.yaw,
-        pitch: snapshot.pitch,
+) -> Result<Snapshot, String> {
+    let from = survival_group(config, &pending.world);
+    let Some(to) = target.filter(|to| *to != from) else {
+        return Ok(pending);
     };
-    let group = survival_group(config, &snapshot.world);
-    let mut positions: HashMap<String, HashMap<String, Location>> =
-        read_json(&shared.data_dir, "positions.json");
-    let stored = positions.entry(id.to_string()).or_default();
-    stored.insert(group.clone(), last.clone());
-    let destination = match target {
-        Some(target) if target != group => stored.get(target).cloned().or_else(|| {
-            config
-                .extra_worlds
-                .iter()
-                .find(|extra| extra.world == target)
-                .map(|extra| Location {
-                    world: extra.world.clone(),
-                    dimension: "minecraft:overworld".into(),
-                    x: extra.spawn.x,
-                    y: extra.spawn.y,
-                    z: extra.spawn.z,
-                    yaw: extra.spawn.yaw,
-                    pitch: extra.spawn.pitch,
-                })
-        }),
-        _ => None,
+    let folder = shared.data_dir.join("worlds").join(id);
+    let file = |group: &str| {
+        folder.join(if group == MAIN_GROUP {
+            "main.json".to_string()
+        } else {
+            format!("{group}.json")
+        })
     };
-    shared.save_json("positions.json", &positions);
-    destination.unwrap_or(last)
+    let next = match fs::read_to_string(file(to)) {
+        Ok(contents) => serde_json::from_str::<Snapshot>(&contents)
+            .map_err(|error| format!("unreadable state of {to:?}: {error}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => config
+            .extra_worlds
+            .iter()
+            .find(|extra| extra.world == to)
+            .map(fresh_state)
+            .ok_or_else(|| "nothing stored for the main world".to_string())?,
+        Err(error) => return Err(error.to_string()),
+    };
+
+    let mut stored = pending;
+    if stored.ender.is_none() {
+        stored.ender = Some(read_ender_chest(player)?);
+    }
+    fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    let contents = serde_json::to_string(&stored).map_err(|error| error.to_string())?;
+    let temporary = file(&from).with_extension("tmp");
+    fs::write(&temporary, contents)
+        .and_then(|()| fs::rename(&temporary, file(&from)))
+        .map_err(|error| error.to_string())?;
+    shared.write_snapshot(id, &next)?;
+    Ok(next)
 }
 
 /// Whether a world is `base` or its own nether or end, which the server makes as `<base>_nether`
@@ -1400,6 +1441,19 @@ fn enter_test_world(shared: &Shared, server: &Server, player: &Player) {
         if let Some(entry) = state.hub.get_mut(&player.get_id().to_string()) {
             entry.entered_tick = tick;
         }
+    }
+    if let Some(mut snapshot) = shared.read_snapshot(&player.get_id().to_string())
+        && snapshot.ender.is_none()
+    {
+        let saved = read_ender_chest(player).and_then(|ender| {
+            snapshot.ender = Some(ender);
+            shared.write_snapshot(&player.get_id().to_string(), &snapshot)
+        });
+        if let Err(reason) = saved {
+            error!(%reason, "Could not save the ender chest; not entering the test world");
+            return;
+        }
+        player.clear_ender_chest();
     }
     player.clear_effects();
     player.get_inventory().clear_all();
@@ -1985,6 +2039,19 @@ fn connect_to_survival(shared: &Shared, server: &Server, player: &Player, target
         return;
     };
     let name = player.get_name();
+    let snapshot = match switch_world(shared, &config, player, &id, snapshot, target) {
+        Ok(snapshot) => snapshot,
+        Err(reason) => {
+            // Nothing has been changed; the player stays in the hub.
+            error!(player = %name, %reason, "Could not switch survival worlds");
+            player.send_system_message(
+                TextComponent::text("Could not load that world's inventory, ask staff.")
+                    .color_named(NamedColor::Red),
+                false,
+            );
+            return;
+        }
+    };
     let entry = {
         let mut state = shared.state();
         let tick = state.tick;
@@ -2000,7 +2067,7 @@ fn connect_to_survival(shared: &Shared, server: &Server, player: &Player, target
     player.set_gamemode(gamemode);
     player.clear_effects();
     apply_snapshot_items(player, &snapshot);
-    let destination = survival_destination(shared, &config, &id, &snapshot, target);
+    let destination = &snapshot;
     let extra = survival_group(&config, &destination.world) != MAIN_GROUP;
     let world = loaded_world(server, &destination.world, &destination.dimension)
         .filter(|world| world.get_name() != config.world)
