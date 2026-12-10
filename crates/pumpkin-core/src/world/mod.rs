@@ -4991,6 +4991,7 @@ impl World {
         let position = explosion.center();
         let power = explosion.power();
         let mut event = crate::plugin::api::events::entity::entity_explode::EntityExplodeEvent::new(
+            self.clone(),
             explosion
                 .source()
                 .map_or(0, |source| source.get_entity().entity_id),

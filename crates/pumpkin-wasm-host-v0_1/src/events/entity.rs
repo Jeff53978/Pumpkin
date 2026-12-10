@@ -380,8 +380,12 @@ impl ToFromWasmEvent
 impl ToFromWasmEvent
     for pumpkin_core::plugin::api::events::entity::entity_explode::EntityExplodeEvent
 {
-    fn to_wasm_event(&self, _state: &mut PluginHostState) -> Event {
+    fn to_wasm_event(&self, state: &mut PluginHostState) -> Event {
+        let target_world = state
+            .add(self.world.clone())
+            .expect("failed to add world resource");
         Event::EntityExplodeEvent(EntityExplodeEventData {
+            target_world,
             entity_id: self.entity_id,
             position: to_wasm_position(self.position),
             yield_rate: self.yield_rate,
@@ -389,9 +393,10 @@ impl ToFromWasmEvent
         })
     }
 
-    fn from_wasm_event(event: Event, _state: &mut PluginHostState) -> Self {
+    fn from_wasm_event(event: Event, state: &mut PluginHostState) -> Self {
         match event {
             Event::EntityExplodeEvent(data) => Self {
+                world: consume_world(state, &data.target_world),
                 entity_id: data.entity_id,
                 position: pumpkin_util::math::vector3::Vector3::new(
                     data.position.0,

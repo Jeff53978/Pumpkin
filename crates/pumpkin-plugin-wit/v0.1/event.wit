@@ -476,6 +476,7 @@ interface event {
     }
 
     record entity-explode-event-data {
+        target-world: %world,
         entity-id: s32,
         position: position,
         yield-rate: f32,

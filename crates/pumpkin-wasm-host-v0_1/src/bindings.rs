@@ -154,6 +154,8 @@ bindgen!({
         "pumpkin:plugin/player@0.1.0.[method]player.clear-ender-chest": async | trappable,
         "pumpkin:plugin/player@0.1.0.[method]player.delete-message-by-id": async | trappable,
         "pumpkin:plugin/player@0.1.0.[method]player.delete-message-by-signature": async | trappable,
+        "pumpkin:plugin/server@0.1.0.[method]server.set-offline-inventory": async | trappable,
+        "pumpkin:plugin/server@0.1.0.[method]server.set-offline-ender-chest": async | trappable,
         "pumpkin:plugin/player@0.1.0.[method]player.set-ender-chest-item": async | trappable,
         "pumpkin:plugin/player@0.1.0.[method]player.set-inventory-item": async | trappable,
         "pumpkin:plugin/player@0.1.0.[method]player.set-item-in-hand": async | trappable,

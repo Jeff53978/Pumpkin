@@ -4,7 +4,8 @@ use crate::{
 };
 use crossbeam::atomic::AtomicCell;
 use pumpkin_inventory::screen_handler::ScreenHandler;
-use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_data::item_stack::ItemStack;
+use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage};
 use std::sync::Arc;
 use std::{
@@ -182,6 +183,119 @@ impl ServerPlayerData {
 
         self.storage.save_player_data(&uuid, nbt)?;
         Ok(())
+    }
+}
+
+/// Slots of an offline inventory: 36 main slots, then boots, leggings, chest plate, helmet, offhand.
+pub const OFFLINE_INVENTORY_SIZE: usize = 41;
+/// Slots of an offline ender chest.
+pub const OFFLINE_ENDER_CHEST_SIZE: usize = 27;
+
+/// Vanilla `Slot` byte of the equipment entries in the `Inventory` list.
+const EQUIPMENT_SLOTS: [(&str, i8); 5] = [
+    ("feet", 100),
+    ("legs", 101),
+    ("chest", 102),
+    ("head", 103),
+    ("offhand", -106),
+];
+
+impl ServerPlayerData {
+    /// Reads the saved inventory of a player that is not online.
+    pub fn load_offline_inventory(&self, uuid: &uuid::Uuid) -> Option<Vec<ItemStack>> {
+        let data = self.load_data(uuid).ok().flatten()?;
+        let mut items = vec![ItemStack::EMPTY.clone(); OFFLINE_INVENTORY_SIZE];
+        for tag in data.get_list("Inventory")? {
+            let Some(compound) = tag.extract_compound() else {
+                continue;
+            };
+            let Some(slot) = compound.get_byte("Slot") else {
+                continue;
+            };
+            let index = match slot {
+                0..=35 => slot as usize,
+                100 => 36,
+                101 => 37,
+                102 => 38,
+                103 => 39,
+                -106 => 40,
+                _ => continue,
+            };
+            if let Some(stack) = ItemStack::read_item_stack(compound) {
+                items[index] = stack;
+            }
+        }
+        Some(items)
+    }
+
+    /// Reads the saved ender chest of a player that is not online.
+    pub fn load_offline_ender_chest(&self, uuid: &uuid::Uuid) -> Option<Vec<ItemStack>> {
+        let data = self.load_data(uuid).ok().flatten()?;
+        let mut items = vec![ItemStack::EMPTY.clone(); OFFLINE_ENDER_CHEST_SIZE];
+        for tag in data.get_list("EnderItems")? {
+            let Some(compound) = tag.extract_compound() else {
+                continue;
+            };
+            let Some(slot) = compound.get_byte("Slot") else {
+                continue;
+            };
+            if let Some(stack) = ItemStack::read_item_stack(compound)
+                && let Some(entry) = usize::try_from(slot).ok().and_then(|slot| items.get_mut(slot))
+            {
+                *entry = stack;
+            }
+        }
+        Some(items)
+    }
+
+    /// Replaces the saved inventory of a player that is not online.
+    pub fn save_offline_inventory(
+        &self,
+        uuid: &uuid::Uuid,
+        items: &[ItemStack],
+    ) -> Result<(), PlayerDataError> {
+        let mut data = self
+            .load_data(uuid)?
+            .ok_or_else(|| PlayerDataError::Nbt("no saved data for this player".to_string()))?;
+        let mut list = Vec::new();
+        let mut equipment = NbtCompound::new();
+        for (index, stack) in items.iter().take(OFFLINE_INVENTORY_SIZE).enumerate() {
+            let Some(mut compound) = stack.to_nbt() else {
+                continue;
+            };
+            let slot = if index < 36 {
+                index as i8
+            } else {
+                let (name, slot) = EQUIPMENT_SLOTS[index - 36];
+                equipment.put_compound(name, compound.clone());
+                slot
+            };
+            compound.put_byte("Slot", slot);
+            list.push(NbtTag::Compound(compound));
+        }
+        data.put_compound("equipment", equipment);
+        data.put("Inventory", NbtTag::List(list));
+        self.storage.save_player_data(uuid, data)
+    }
+
+    /// Replaces the saved ender chest of a player that is not online.
+    pub fn save_offline_ender_chest(
+        &self,
+        uuid: &uuid::Uuid,
+        items: &[ItemStack],
+    ) -> Result<(), PlayerDataError> {
+        let mut data = self
+            .load_data(uuid)?
+            .ok_or_else(|| PlayerDataError::Nbt("no saved data for this player".to_string()))?;
+        let mut list = Vec::new();
+        for (index, stack) in items.iter().take(OFFLINE_ENDER_CHEST_SIZE).enumerate() {
+            if let Some(mut compound) = stack.to_nbt() {
+                compound.put_byte("Slot", index as i8);
+                list.push(NbtTag::Compound(compound));
+            }
+        }
+        data.put("EnderItems", NbtTag::List(list));
+        self.storage.save_player_data(uuid, data)
     }
 }
 

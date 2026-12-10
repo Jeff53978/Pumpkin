@@ -9,6 +9,7 @@ use pumpkin::plugin::server::CommandSender as WasmCommandSender;
 use pumpkin_core::command::CommandSender;
 
 use super::player::{from_wit_permission_level, parse_ban_expiry, to_wit_permission_level};
+use crate::pumpkin::plugin::item_stack::ItemStack as WitHostItemStack;
 use crate::{
     pumpkin::{
         self,
@@ -31,7 +32,117 @@ use pumpkin_wasm_host_common::state::PluginHostState;
 
 impl pumpkin::plugin::server::Host for PluginHostState {}
 
+fn wrap_offline_items(
+    state: &mut PluginHostState,
+    items: Vec<pumpkin_data::item_stack::ItemStack>,
+) -> wasmtime::Result<Vec<Option<Resource<WitHostItemStack>>>> {
+    items
+        .into_iter()
+        .map(|stack| {
+            if stack.is_empty() {
+                Ok(None)
+            } else {
+                state
+                    .add(std::sync::Arc::new(tokio::sync::Mutex::new(stack)))
+                    .map(Some)
+            }
+        })
+        .collect()
+}
+
+async fn take_offline_items(
+    state: &mut PluginHostState,
+    items: Vec<Option<Resource<WitHostItemStack>>>,
+) -> wasmtime::Result<Vec<pumpkin_data::item_stack::ItemStack>> {
+    let mut stacks = Vec::with_capacity(items.len());
+    for item in items {
+        stacks.push(match item {
+            Some(resource) => state.take(resource)?.lock().await.clone(),
+            None => pumpkin_data::item_stack::ItemStack::EMPTY.clone(),
+        });
+    }
+    Ok(stacks)
+}
+
 impl pumpkin::plugin::server::HostServer for PluginHostState {
+    fn get_offline_inventory(
+        &mut self,
+        _rep: Resource<Server>,
+        id: WitUuid,
+    ) -> wasmtime::Result<Option<Vec<Option<Resource<WitHostItemStack>>>>> {
+        let server = self
+            .server
+            .as_ref()
+            .ok_or_else(|| wasmtime::Error::msg("Server not available"))?;
+        let Some(items) = server
+            .player_data_storage
+            .load_offline_inventory(&WitUuid::from_wit(&id))
+        else {
+            return Ok(None);
+        };
+        wrap_offline_items(self, items).map(Some)
+    }
+
+    fn get_offline_ender_chest(
+        &mut self,
+        _rep: Resource<Server>,
+        id: WitUuid,
+    ) -> wasmtime::Result<Option<Vec<Option<Resource<WitHostItemStack>>>>> {
+        let server = self
+            .server
+            .as_ref()
+            .ok_or_else(|| wasmtime::Error::msg("Server not available"))?;
+        let Some(items) = server
+            .player_data_storage
+            .load_offline_ender_chest(&WitUuid::from_wit(&id))
+        else {
+            return Ok(None);
+        };
+        wrap_offline_items(self, items).map(Some)
+    }
+
+    async fn set_offline_inventory(
+        &mut self,
+        _rep: Resource<Server>,
+        id: WitUuid,
+        items: Vec<Option<Resource<WitHostItemStack>>>,
+    ) -> wasmtime::Result<Result<(), String>> {
+        let uuid = WitUuid::from_wit(&id);
+        let items = take_offline_items(self, items).await?;
+        let server = self
+            .server
+            .as_ref()
+            .ok_or_else(|| wasmtime::Error::msg("Server not available"))?;
+        if server.get_player_by_uuid(uuid).is_some() {
+            return Ok(Err("the player is online".to_string()));
+        }
+        Ok(server
+            .player_data_storage
+            .save_offline_inventory(&uuid, &items)
+            .map_err(|error| error.to_string()))
+    }
+
+    async fn set_offline_ender_chest(
+        &mut self,
+        _rep: Resource<Server>,
+        id: WitUuid,
+        items: Vec<Option<Resource<WitHostItemStack>>>,
+    ) -> wasmtime::Result<Result<(), String>> {
+        let uuid = WitUuid::from_wit(&id);
+        let items = take_offline_items(self, items).await?;
+        let server = self
+            .server
+            .as_ref()
+            .ok_or_else(|| wasmtime::Error::msg("Server not available"))?;
+        if server.get_player_by_uuid(uuid).is_some() {
+            return Ok(Err("the player is online".to_string()));
+        }
+        Ok(server
+            .player_data_storage
+            .save_offline_ender_chest(&uuid, &items)
+            .map_err(|error| error.to_string()))
+    }
+
     fn get_sys_info(&mut self, _res: Resource<Server>) -> wasmtime::Result<SysInfo> {
         let has_perm = |p: &str| self.permissions.iter().any(|perm| perm == p);
 

@@ -4,6 +4,7 @@ interface server {
     use %world.{%world};
     use text.{text-component};
     use uuid.{uuid};
+    use item-stack.{item-stack};
     use recipe.{recipe-manager};
     use enchantments.{enchantment-manager, custom-enchantment};
     use permission.{permission-level};
@@ -179,6 +180,20 @@ interface server {
 
         /// Searches for a player by their UUID string.
         get-player-by-uuid: func(id: uuid) -> option<player>;
+
+        /// Saved inventory of a player that is not online: 36 main slots, then boots,
+        /// leggings, chest plate, helmet and offhand. `none` when the player has no saved data.
+        get-offline-inventory: func(id: uuid) -> option<list<option<item-stack>>>;
+
+        /// Saved ender chest (27 slots) of a player that is not online.
+        get-offline-ender-chest: func(id: uuid) -> option<list<option<item-stack>>>;
+
+        /// Replaces the saved inventory of a player that is not online, same slot order as
+        /// `get-offline-inventory`. Fails when the player is online or has no saved data.
+        set-offline-inventory: func(id: uuid, items: list<option<item-stack>>) -> result<_, string>;
+
+        /// Replaces the saved ender chest of a player that is not online.
+        set-offline-ender-chest: func(id: uuid, items: list<option<item-stack>>) -> result<_, string>;
 
         /// Returns a list of all worlds on this server.
         get-all-worlds: func() -> list<%world>;
