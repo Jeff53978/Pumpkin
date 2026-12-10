@@ -21,6 +21,7 @@ use super::{
         NoiseFunctionComponentRange, PassThrough, StaticIndependentChunkNoiseFunctionComponentImpl,
         Wrapper,
         beardifier::Beardifier,
+        blend::BlendFunction,
         math::{Binary, Clamp, Constant, Lerp, Linear, Rounding, Unary},
         misc::{
             ClampedYGradient, DistanceToPoint, EndIsland, Gradient, IntervalSelect, RangeChoice,
@@ -226,6 +227,7 @@ pub enum ProtoNoiseFunctionComponent {
     Wrapper(Wrapper),
     Beardifier(Beardifier),
     PassThrough(PassThrough),
+    Blend(BlendFunction),
 }
 
 impl NoiseFunctionComponentRange for ProtoNoiseFunctionComponent {
@@ -237,6 +239,7 @@ impl NoiseFunctionComponentRange for ProtoNoiseFunctionComponent {
             Self::Wrapper(wrapper) => wrapper.min(),
             Self::Beardifier(beardifier) => beardifier.min(),
             Self::PassThrough(pass_through) => pass_through.min(),
+            Self::Blend(blend) => blend.min(),
         }
     }
 
@@ -248,6 +251,7 @@ impl NoiseFunctionComponentRange for ProtoNoiseFunctionComponent {
             Self::Wrapper(wrapper) => wrapper.max(),
             Self::Beardifier(beardifier) => beardifier.max(),
             Self::PassThrough(pass_through) => pass_through.max(),
+            Self::Blend(blend) => blend.max(),
         }
     }
 }
@@ -430,19 +434,17 @@ impl ProtoNoiseRouters {
                     let min_value = stack[*input_index].min();
                     let max_value = stack[*input_index].max();
 
-                    ProtoNoiseFunctionComponent::PassThrough(PassThrough::new(
+                    ProtoNoiseFunctionComponent::Blend(BlendFunction::density(
                         *input_index,
                         min_value,
                         max_value,
                     ))
                 }
-                BaseNoiseFunctionComponent::BlendAlpha => ProtoNoiseFunctionComponent::Independent(
-                    IndependentProtoNoiseFunctionComponent::Constant(Constant::new(1.0)),
-                ),
+                BaseNoiseFunctionComponent::BlendAlpha => {
+                    ProtoNoiseFunctionComponent::Blend(BlendFunction::alpha())
+                }
                 BaseNoiseFunctionComponent::BlendOffset => {
-                    ProtoNoiseFunctionComponent::Independent(
-                        IndependentProtoNoiseFunctionComponent::Constant(Constant::new(0.0)),
-                    )
+                    ProtoNoiseFunctionComponent::Blend(BlendFunction::offset())
                 }
                 BaseNoiseFunctionComponent::Beardifier => ProtoNoiseFunctionComponent::Beardifier(
                     Beardifier::new(Vec::new(), Vec::new(), None),
