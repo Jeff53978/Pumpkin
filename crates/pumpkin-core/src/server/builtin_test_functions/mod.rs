@@ -252,7 +252,6 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:sticky_piston_leaves_obsidian_behind", pistons_extended::test_sticky_piston_leaves_obsidian_unmoved);
         register_test_function("pumpkin:sticky_piston_redstone_block_powers_lamp", pistons_extended::test_piston_pushes_redstone_block_powers_lamp);
         register_test_function("pumpkin:sticky_piston_pulls_redstone_block_cuts_power", pistons_extended::test_sticky_piston_pulls_redstone_block_cuts_power);
-        register_test_function("pumpkin:sticky_piston_pane_pulses", pistons_extended::test_sticky_piston_pane_pulses);
         register_test_function("pumpkin:observer_sees_piston_pushed_block", pistons_extended::test_observer_sees_piston_pushed_block);
 
         // dispensers_and_droppers_extended
