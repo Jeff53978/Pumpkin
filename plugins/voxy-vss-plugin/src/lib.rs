@@ -18,6 +18,8 @@ use pumpkin_plugin_api::{
 };
 use tracing::{debug, info, warn};
 
+mod xaero;
+
 const HANDSHAKE: &str = "lss:handshake_c2s";
 const REQUEST: &str = "lss:batch_chunk_req";
 const SESSION_CONFIG: &str = "lss:session_config";
@@ -72,6 +74,8 @@ struct VssConfig {
     data_version: i32,
     adaptive_limits: bool,
     progress_report_interval_seconds: u64,
+    /// Xaero's World Map data for clients with the MapSyncer mod; off by default.
+    xaero: xaero::XaeroConfig,
 }
 
 impl Default for VssConfig {
@@ -90,6 +94,7 @@ impl Default for VssConfig {
             data_version: 4671,
             adaptive_limits: true,
             progress_report_interval_seconds: 10,
+            xaero: xaero::XaeroConfig::default(),
         }
     }
 }
@@ -149,7 +154,7 @@ struct Session {
 }
 
 /// Whether `world` is the server's own world for its dimension, not one made by a plugin.
-fn is_main_world(server: &Server, world: &pumpkin_plugin_api::world::World) -> bool {
+pub(crate) fn is_main_world(server: &Server, world: &pumpkin_plugin_api::world::World) -> bool {
     let dimension = world.get_dimension();
     server
         .get_all_worlds()
@@ -283,6 +288,11 @@ impl Plugin for VoxyVssPlugin {
             },
             EventPriority::Normal,
             false,
+        )?;
+        xaero::register(
+            &context,
+            config.xaero.clone(),
+            &PathBuf::from(context.get_data_folder()),
         )?;
         register_lod_command(
             &context,
@@ -993,6 +1003,9 @@ impl TickHandler {
                         }
                         continue;
                     };
+                    if caches_world(&key) {
+                        xaero::capture_hook(&world.get_dimension(), cx, cz, &chunk);
+                    }
                     Some(chunk)
                 };
                 let cache_hit = cached_column.is_some();
@@ -1092,6 +1105,9 @@ impl TickHandler {
             }
             checks += 1;
             if let Some(chunk) = world.get_chunk(cx, cz) {
+                if caches_world(&key) {
+                    xaero::capture_hook(&world.get_dimension(), cx, cz, &chunk);
+                }
                 if mode != PregenMode::ChunkOnly {
                     self.cache_pregen_column(&chunk, &key, &dimension, cx, cz);
                 }
@@ -1122,6 +1138,9 @@ impl TickHandler {
             };
             let (cx, cz) = position;
             if let Some(chunk) = world.get_chunk(cx, cz) {
+                if caches_world(&key) {
+                    xaero::capture_hook(&world.get_dimension(), cx, cz, &chunk);
+                }
                 if mode != PregenMode::ChunkOnly {
                     self.cache_pregen_column(&chunk, &key, &dimension, cx, cz);
                 }

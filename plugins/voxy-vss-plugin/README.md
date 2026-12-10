@@ -46,3 +46,16 @@ With `adaptive_limits` on, the configured `max_chunks_per_tick`, `generation_con
 The MSPT used here includes the plugin's own tick time, which the server's figure leaves out. The plugin never plans past 45 ms minus the server's own MSPT. Chunk generation itself runs on the server's worker threads, so more chunks generating at once is what uses more cores; serialization runs on the tick thread. This also applies to chunks streamed to Voxy players. The world is saved when a job finishes. Jobs are not persisted across restarts.
 
 When the server runs without an interactive console, pre-approve the plugin's file access in `pumpkin.toml`: `allowed_permissions = ["fs.read.data", "fs.write.data"]` under `[plugins]`.
+
+## Xaero's World Map (optional)
+
+Set `"xaero": { "enabled": true }` in `vss-server-config.json` to serve Xaero's World Map data to
+clients that have the **MapSyncer for Xaero's World Map** mod (Fabric 26.3, Xaero's World Map
+1.40.11 or newer). The plugin speaks MapSyncer's `mapsyncer:*` protocol, so terrain the server
+already has shows on the map without walking there.
+
+- Chunks are scanned when they are loaded near a player (`capture_radius_chunks`) and when the
+  LOD pre-generation (`/lod pregen`) reads them, and stored per region in `xaero/`.
+- Overworld and end only. No light shading, water is the only overlay, colours come from the client.
+- Not checked against a real client yet: join with the mod, run `/mapsyncer sync` on the client
+  and look at the map.
