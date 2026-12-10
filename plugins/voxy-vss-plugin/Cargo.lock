@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "pumpkin-plugin-api"
-version = "0.2.2+26.3-26.63"
+version = "0.2.2+26.3-26.70"
 dependencies = [
  "postcard",
  "serde_json",
@@ -744,7 +744,7 @@ dependencies = [
 name = "pumpkin-voxy-vss"
 version = "0.1.0"
 dependencies = [
- "pumpkin-plugin-api 0.2.2+26.3-26.63",
+ "pumpkin-plugin-api 0.2.2+26.3-26.70",
  "pumpkin-plugin-utils",
  "serde",
  "serde_json",
