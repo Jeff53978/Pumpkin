@@ -614,6 +614,9 @@ pub struct Player {
     pub camera_target_id: AtomicCell<Option<i32>>,
     /// The player's spawnpoint
     pub respawn_point: std::sync::Mutex<Option<RespawnPoint>>,
+    /// Respawn points in other plugin-made worlds than the one of `respawn_point`, so that
+    /// each of them keeps its own bed.
+    other_respawn_points: std::sync::Mutex<Vec<RespawnPoint>>,
     /// The player's last death location (vanilla `ServerPlayer.lastDeathLocation`).
     pub last_death_location: std::sync::Mutex<Option<(ResourceLocation, BlockPos)>>,
     /// The player's sleep status
@@ -1012,6 +1015,7 @@ impl Player {
             is_movement_locked: AtomicBool::new(false),
             // TODO: Send the CPlayerSpawnPosition packet when the client connects with proper values
             respawn_point: std::sync::Mutex::new(None),
+            other_respawn_points: std::sync::Mutex::new(Vec::new()),
             last_death_location: std::sync::Mutex::new(None),
             sleeping_since: AtomicCell::new(None),
             sleeping_bed_pos: AtomicCell::new(None),
@@ -2338,6 +2342,7 @@ impl Player {
         );
 
         let world_name = self.world().get_world_name().to_string();
+        self.stash_respawn_point(&world_name);
         *self
             .respawn_point
             .lock()
@@ -2350,6 +2355,54 @@ impl Player {
             force: forced,
         });
         true
+    }
+
+    /// The survival world a world folder belongs to: its nether and end count as the same.
+    fn world_group(name: Option<&str>, main: &str) -> String {
+        name.map_or(main, |name| {
+            name.strip_suffix("_nether")
+                .or_else(|| name.strip_suffix("_the_end"))
+                .unwrap_or(name)
+        })
+        .to_string()
+    }
+
+    fn main_world_name(&self) -> String {
+        self.world().server.upgrade().map_or_else(String::new, |server| {
+            server
+                .get_world_from_dimension(&Dimension::OVERWORLD)
+                .get_world_name()
+                .to_string()
+        })
+    }
+
+    /// Makes the respawn point of the survival world that `world` belongs to the current one,
+    /// keeping the point of another world aside. Worlds keep separate inventories, so a bed
+    /// must never take a player from one to another.
+    fn stash_respawn_point(&self, world: &str) {
+        let main = self.main_world_name();
+        let group = Self::world_group(Some(world), &main);
+        let mut current = self
+            .respawn_point
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut others = self
+            .other_respawn_points
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(point) = current.take() {
+            if Self::world_group(point.world.as_deref(), &main) == group {
+                *current = Some(point);
+                return;
+            }
+            others.push(point);
+        }
+        if let Some(index) = others
+            .iter()
+            .position(|point| Self::world_group(point.world.as_deref(), &main) == group)
+        {
+            *current = Some(others.remove(index));
+        }
     }
 
     /// The world a stored respawn point is in.
@@ -2384,6 +2437,7 @@ impl Player {
         type BedProperties = pumpkin_data::block_properties::WhiteBedLikeProperties;
         type AnchorProperties = pumpkin_data::block_properties::RespawnAnchorLikeProperties;
 
+        self.stash_respawn_point(self.world().get_world_name());
         let respawn_point = {
             let respawn_guard = self
                 .respawn_point
@@ -8754,6 +8808,33 @@ impl EntityBase for Player {
             self.world().get_world_name().to_string(),
         );
 
+        let others: Vec<NbtTag> = self
+            .other_respawn_points
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|point| {
+                let mut tag = NbtCompound::new();
+                tag.put_string("dimension", point.dimension.minecraft_name.to_string());
+                if let Some(world) = &point.world {
+                    tag.put_string("world", world.clone());
+                }
+                tag.put(
+                    "pos",
+                    NbtTag::IntArray(vec![
+                        point.position.0.x,
+                        point.position.0.y,
+                        point.position.0.z,
+                    ]),
+                );
+                tag.put_float("angle", point.yaw);
+                tag.put_float("pitch", point.pitch);
+                tag.put_bool("forced", point.force);
+                NbtTag::Compound(tag)
+            })
+            .collect();
+        nbt.put("PumpkinOtherSpawns", NbtTag::List(others));
+
         if let Some(respawn) = self
             .respawn_point
             .lock()
@@ -8987,6 +9068,30 @@ impl EntityBase for Player {
                 pitch: 0.0,
                 force,
             });
+        }
+        if let Some(list) = nbt.get_list("PumpkinOtherSpawns") {
+            let points = list
+                .iter()
+                .filter_map(|tag| {
+                    let NbtTag::Compound(tag) = tag else {
+                        return None;
+                    };
+                    let pos = tag.get_int_array("pos")?;
+                    let [x, y, z] = *<&[i32; 3]>::try_from(pos).ok()?;
+                    Some(RespawnPoint {
+                        dimension: Dimension::from_name(tag.get_string("dimension")?)?.clone(),
+                        world: tag.get_string("world").map(str::to_string),
+                        position: BlockPos(Vector3::new(x, y, z)),
+                        yaw: tag.get_float("angle").unwrap_or(0.0),
+                        pitch: tag.get_float("pitch").unwrap_or(0.0),
+                        force: tag.get_bool("forced").unwrap_or(false),
+                    })
+                })
+                .collect();
+            *self
+                .other_respawn_points
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = points;
         }
         // Vanilla `LastDeathLocation` is `{dimension: string, pos: [i32; 3]}`.
         *self
