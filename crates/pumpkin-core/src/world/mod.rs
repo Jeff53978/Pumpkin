@@ -7446,6 +7446,15 @@ impl World {
         if !self.is_in_build_limit(*position) {
             return None;
         }
+        if MOVED_BLOCK_SUPPORT_ACTIVE.get()
+            && let Some(state_id) = MOVED_BLOCK_SUPPORT.with_borrow(|overrides| {
+                overrides
+                    .iter()
+                    .find_map(|(pos, state_id)| (pos == position).then_some(*state_id))
+            })
+        {
+            return Some(state_id);
+        }
 
         let (chunk_coordinate, relative) = position.chunk_and_chunk_relative_position();
         self.level.read_chunk_sync(&chunk_coordinate, |chunk| {
@@ -9117,6 +9126,31 @@ impl World {
         if let Some(server) = self.server.upgrade() {
             server.plugin_manager.fire_blocking(&server, event);
         }
+    }
+}
+
+thread_local! {
+    static MOVED_BLOCK_SUPPORT_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MOVED_BLOCK_SUPPORT: std::cell::RefCell<Vec<(BlockPos, BlockStateId)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl World {
+    /// Runs `f` with the given positions reading as the given states, on this thread only.
+    ///
+    /// A vanilla moving piston that has reached the end of its travel is a full shape of the moved
+    /// block, so blocks that finish next to it still find their support.
+    pub fn with_moved_block_support<R>(
+        &self,
+        overrides: Vec<(BlockPos, BlockStateId)>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let previous = MOVED_BLOCK_SUPPORT.replace(overrides);
+        MOVED_BLOCK_SUPPORT_ACTIVE.set(true);
+        let result = f();
+        MOVED_BLOCK_SUPPORT_ACTIVE.set(false);
+        MOVED_BLOCK_SUPPORT.set(previous);
+        result
     }
 }
 
