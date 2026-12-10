@@ -929,11 +929,13 @@ fn destroy_grave(shared: &Shared, server: &Server, id: u64, breaker: Option<&str
         for data in state.saved.players.values_mut() {
             if data.last_grave == Some(id) {
                 data.last_grave = None;
+                data.has_compass = false;
             }
         }
         let _ = game_time;
         grave
     };
+    remove_compasses(server, id);
     let game_time = shared.state().saved.game_time;
     let natural = grave.should_naturally_break(&config, game_time);
     if breaker != Some(grave.owner.as_str())
@@ -1391,6 +1393,19 @@ fn compass_grave_id(stack: &ItemStack) -> Option<u64> {
     match tree.tags.get(usize::try_from(tree.root).ok()?)? {
         NbtTag::Long(id) => u64::try_from(*id).ok(),
         _ => None,
+    }
+}
+
+/// The compasses that point at a grave that is gone.
+fn remove_compasses(server: &Server, id: u64) {
+    for player in server.get_all_players() {
+        for slot in 0..MAIN_SLOTS {
+            if let Some(stack) = player.get_inventory_item(slot)
+                && compass_grave_id(&stack) == Some(id)
+            {
+                player.set_inventory_item(slot, None);
+            }
+        }
     }
 }
 

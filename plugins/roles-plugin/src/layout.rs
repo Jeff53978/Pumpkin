@@ -14,8 +14,15 @@ use pumpkin_plugin_api::{
     },
 };
 
-/// TAB's `slot-count` of the default layout; slots 1-80 hold players.
+/// Most slots the layout grows to: four columns of `COLUMN_HEIGHT`.
 pub const SLOT_COUNT: u64 = 80;
+/// Entries the client stacks in one tab list column.
+const COLUMN_HEIGHT: u64 = 20;
+
+/// One column per `COLUMN_HEIGHT` players, so a quiet server gets a narrow tab list.
+fn slots_for(players: usize) -> u64 {
+    (players as u64).div_ceil(COLUMN_HEIGHT).clamp(1, SLOT_COUNT / COLUMN_HEIGHT) * COLUMN_HEIGHT
+}
 
 /// One online player as the layout shows them.
 pub struct SlotPlayer {
@@ -88,7 +95,7 @@ impl Layouts {
         default_skin: &PlayerSkin,
         empty_slot_ping: i32,
     ) {
-        let wanted: Vec<SlotState> = (0..SLOT_COUNT)
+        let wanted: Vec<SlotState> = (0..slots_for(players.len()))
             .map(|index| {
                 players.get(index as usize).map_or(
                     SlotState {
@@ -121,7 +128,15 @@ impl Layouts {
             let id = viewer.get_id().to_string();
             match self.sent.get(&id) {
                 None => send_all(&java, &wanted, &skin_of),
-                Some(sent) => send_changes(&java, sent, &wanted, &skin_of),
+                Some(sent) if sent.len() == wanted.len() => {
+                    send_changes(&java, sent, &wanted, &skin_of);
+                }
+                Some(sent) => {
+                    // The column count changed: start the grid over.
+                    let stale: Vec<Uuid> = (1..=sent.len() as u64).map(slot_uuid).collect();
+                    java.remove_tab_entries(&stale);
+                    send_all(&java, &wanted, &skin_of);
+                }
             }
             self.sent.insert(id.clone(), wanted.clone());
             online.push(id);
@@ -140,7 +155,7 @@ fn send_all(
     wanted: &[SlotState],
     skin_of: &impl Fn(&SlotState) -> Option<PlayerSkin>,
 ) {
-    let entries = (1..=SLOT_COUNT)
+    let entries = (1..=wanted.len() as u64)
         .zip(wanted)
         .map(|(slot, state)| full_entry(slot, state, skin_of(state)))
         .collect();
@@ -155,7 +170,7 @@ fn send_changes(
 ) {
     let mut removed = Vec::new();
     let mut updates = Vec::new();
-    for ((slot, old), new) in (1..=SLOT_COUNT).zip(sent).zip(wanted) {
+    for ((slot, old), new) in (1..=wanted.len() as u64).zip(sent).zip(wanted) {
         if old.occupant != new.occupant {
             // PlayerSlot.setPlayer: the entry is removed and added again with the new skin.
             removed.push(slot_uuid(slot));
