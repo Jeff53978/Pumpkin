@@ -37,6 +37,7 @@ use pumpkin_protocol::java::client::play::{CChangeDifficulty, CTabList};
 use pumpkin_protocol::{ClientPacket, java::client::config::CPluginMessage};
 use pumpkin_util::Difficulty;
 use pumpkin_util::GameMode;
+use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::text::TextComponent;
 use pumpkin_world::world_info::anvil::{
@@ -80,6 +81,9 @@ pub use server_test_manager::{GameTestBatchReport, GameTestRetryOptions, GameTes
 use crate::data::advancement_data::AdvancementManager;
 
 /// Name suffix of the nether that belongs to a world made through `create_world`.
+/// Player data key naming the world a player is in, next to vanilla's `Dimension`.
+pub const PLAYER_WORLD_KEY: &str = "PumpkinWorld";
+
 const NETHER_WORLD_SUFFIX: &str = "_nether";
 /// Name suffix of the end that belongs to a world made through `create_world`.
 const END_WORLD_SUFFIX: &str = "_the_end";
@@ -794,8 +798,59 @@ impl Server {
     /// # Note
     ///
     /// You still have to spawn the `Player` in a `World` to let them join and make them visible.
+    /// The world called `name` in `dimension`, loading it if it is a world made through
+    /// `create_world` that is not loaded yet. `None` if there is no such world.
+    pub fn find_or_load_world(
+        self: &Arc<Self>,
+        name: &str,
+        dimension: &Dimension,
+    ) -> Option<Arc<World>> {
+        let loaded = self
+            .worlds
+            .load()
+            .iter()
+            .find(|world| {
+                world.get_world_name() == name
+                    && world.dimension.minecraft_name == dimension.minecraft_name
+            })
+            .cloned();
+        if loaded.is_some() {
+            return loaded;
+        }
+        let world_path = self.basic_config.get_world_path();
+        // Only a plain folder name inside the world folder can be a world.
+        let is_world = std::path::Path::new(name)
+            .file_name()
+            .is_some_and(|file_name| file_name == name)
+            && world_path.join(name).is_dir();
+        is_world.then(|| self.create_world(name.to_string(), dimension.clone()))
+    }
+
+    /// Where a player who dies without a bed or anchor in `from` respawns, if the world that
+    /// `from` belongs to has its own spawn: a `spawn.txt` holding `x y z` in its folder.
+    pub fn own_world_spawn(self: &Arc<Self>, from: &World) -> Option<(Arc<World>, BlockPos)> {
+        let world_path = self.basic_config.get_world_path();
+        if from.level.level_folder.root_folder == world_path {
+            return None;
+        }
+        let name = linked_world_name(
+            from.get_world_name(),
+            &from.dimension,
+            &Dimension::OVERWORLD,
+        );
+        let text = std::fs::read_to_string(world_path.join(&name).join("spawn.txt")).ok()?;
+        let mut parts = text.split_whitespace().map(str::parse::<i32>);
+        let (Some(Ok(x)), Some(Ok(y)), Some(Ok(z))) = (parts.next(), parts.next(), parts.next())
+        else {
+            warn!("Ignoring spawn.txt of world {name}: expected `x y z`");
+            return None;
+        };
+        let world = self.find_or_load_world(&name, &Dimension::OVERWORLD)?;
+        Some((world, BlockPos::new(x, y, z)))
+    }
+
     fn load_player_world(
-        &self,
+        self: &Arc<Self>,
         id: &uuid::Uuid,
     ) -> Option<(Arc<World>, Option<pumpkin_nbt::compound::NbtCompound>)> {
         let first_world = self.worlds.load().first().cloned()?;
@@ -809,7 +864,13 @@ impl Server {
             warn!("Invalid dimension key in player data: {dimension_key}");
             return Some((first_world, Some(data)));
         };
-        Some((self.get_world_from_dimension(dimension), Some(data)))
+        // Worlds made by plugins share their dimension with the main worlds.
+        let own_world = data
+            .get_string(PLAYER_WORLD_KEY)
+            .filter(|name| *name != first_world.get_world_name())
+            .and_then(|name| self.find_or_load_world(name, dimension));
+        let world = own_world.unwrap_or_else(|| self.get_world_from_dimension(dimension));
+        Some((world, Some(data)))
     }
 
     pub fn add_player(
