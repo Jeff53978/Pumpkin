@@ -5,6 +5,7 @@ pub mod mask;
 use crate::ProtoChunk;
 use crate::biome::BiomeSupplier;
 use crate::generation::GlobalRandomConfig;
+use crate::generation::blender::Blender;
 use crate::generation::generator::VanillaGenerator;
 use crate::generation::noise::aquifer_sampler::CarverAquiferSampler;
 use crate::generation::noise::perlin::DoublePerlinNoiseSampler;
@@ -301,11 +302,13 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
             generation_shape.max_y() as i32,
             generation_shape.vertical_cell_block_count() as usize,
         );
+        let blender = generator.blender(chunk_x, chunk_z);
         let surface_height_sampler = SurfaceHeightEstimateSampler::generate_with_cache(
             &generator.base_router.surface_estimator,
             &surface_config,
             existing_height_cache,
-        );
+        )
+        .with_blender(blender.clone());
         let carver_aquifer = generator.settings.aquifers_enabled.then(|| {
             CarverAquiferSampler::new_for_carving(
                 chunk_x,
@@ -315,6 +318,7 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
                 generator.settings,
                 existing_aquifer,
             )
+            .with_blender(blender.clone())
         });
 
         let mut context = CarvingContext {
@@ -338,11 +342,11 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
             ids: CarverBlockIds::new(),
         };
 
-        apply_carving_mask(&mut run, &mask);
+        apply_carving_mask(&mut run, &mask, blender.as_deref());
     }
 }
 
-fn apply_carving_mask(run: &mut CarveRun, mask: &mask::CarvingMask) {
+fn apply_carving_mask(run: &mut CarveRun, mask: &mask::CarvingMask, blender: Option<&Blender>) {
     let chunk_x = run.chunk.x;
     let chunk_z = run.chunk.z;
     let overworld = run.ctx.carver_aquifer.is_some();
@@ -358,7 +362,10 @@ fn apply_carving_mask(run: &mut CarveRun, mask: &mask::CarvingMask) {
             let current_state_id = run
                 .chunk
                 .get_block_state(&Vector3::new(world_x, world_y, world_z));
-            if current_state_id == bedrock_id {
+            if current_state_id == bedrock_id
+                || blender
+                    .is_some_and(|blender| blender.blocks_carving(x as i32, world_y, z as i32))
+            {
                 continue;
             }
             if current_state_id == grass_block_id || current_state_id == mycelium_id {
@@ -731,7 +738,7 @@ mod tests {
             mask.set(5, 10, 5);
             mask.set(5, 11, 5);
 
-            apply_carving_mask(run, &mask);
+            apply_carving_mask(run, &mask, None);
 
             // Bedrock must not be carved
             assert_eq!(

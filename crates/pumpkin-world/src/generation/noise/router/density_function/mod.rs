@@ -4,6 +4,7 @@ use pumpkin_util::math::vector3::Vector3;
 use super::density_volume::DensityVolume;
 
 pub(crate) mod beardifier;
+pub(crate) mod blend;
 pub(crate) mod math;
 pub(crate) mod misc;
 pub(crate) mod noise;

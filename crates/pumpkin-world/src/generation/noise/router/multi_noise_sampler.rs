@@ -220,6 +220,7 @@ impl<'a> MultiNoiseSampler<'a> {
                 ProtoNoiseFunctionComponent::PassThrough(pass_through) => {
                     ChunkNoiseFunctionComponent::PassThrough(pass_through.clone())
                 }
+                ProtoNoiseFunctionComponent::Blend(blend) => blend.bind(None),
                 ProtoNoiseFunctionComponent::Beardifier(_) => {
                     ChunkNoiseFunctionComponent::Independent(&BEARDIFIER_ZERO_CONSTANT)
                 }

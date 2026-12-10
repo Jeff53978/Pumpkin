@@ -14,7 +14,7 @@ use std::{
 };
 
 use pumpkin_plugin_api::{
-    Context, Plugin, PluginMetadata, Screen, Server,
+    Context, Dimension, Plugin, PluginMetadata, Screen, Server,
     command::{
         Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, CommandSuggestion,
         CommandSuggestions, ConsumedArgs, StringType, SuggestionRequest,
@@ -302,7 +302,11 @@ fn tell(player: &Player, message: &str, color: NamedColor) {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Home {
+    /// Dimension of the home.
     world: String,
+    /// World folder; `None` for homes set before it was stored, which are in the main world.
+    #[serde(default)]
+    world_name: Option<String>,
     x: f64,
     y: f64,
     z: f64,
@@ -325,6 +329,10 @@ enum Target {
 struct RtpSearch {
     attempts: u32,
     probes: Vec<Probe>,
+    /// The plugin-made world the player asked from; empty for the main world.
+    own_world: String,
+    /// The world chunks were force-loaded in, to release them there.
+    world: Option<World>,
     /// Rotation of the player when they asked; fiw-warp keeps it for the teleport.
     rotation: (f32, f32),
     /// The safe spot once found, and whether this plugin force-loaded its chunk.
@@ -492,7 +500,41 @@ fn find_world(server: &Server, dimension: &str) -> Option<World> {
     worlds.into_iter().nth(index)
 }
 
-fn rtp_world(server: &Server, config: &Config) -> Option<World> {
+/// The plugin-made world `world` belongs to, or an empty string for the main world.
+fn own_world(server: &Server, world: &World) -> String {
+    let name = world.get_name();
+    if server
+        .get_world_by_name("minecraft:overworld")
+        .is_some_and(|main| main.get_name() == name)
+    {
+        return String::new();
+    }
+    name.strip_suffix("_nether")
+        .or_else(|| name.strip_suffix("_the_end"))
+        .unwrap_or(&name)
+        .to_string()
+}
+
+/// A named world, loading it if nobody has been there since the server started.
+fn named_world(server: &Server, name: &str, dimension: &str) -> World {
+    server
+        .get_all_worlds()
+        .into_iter()
+        .find(|world| world.get_name() == name && world.get_dimension() == dimension)
+        .unwrap_or_else(|| {
+            let dimension = match dimension {
+                "minecraft:the_nether" => Dimension::Nether,
+                "minecraft:the_end" => Dimension::End,
+                _ => Dimension::Overworld,
+            };
+            server.create_world(name, dimension)
+        })
+}
+
+fn rtp_world(server: &Server, config: &Config, own_world: &str) -> Option<World> {
+    if !own_world.is_empty() {
+        return Some(named_world(server, own_world, "minecraft:overworld"));
+    }
     find_world(server, &config.rtp.world).or_else(|| server.get_all_worlds().into_iter().next())
 }
 
@@ -890,11 +932,13 @@ fn cancel_pending(state: &mut State, player: &Player, id: &str, message: &str) {
 }
 
 fn start_rtp(shared: &Shared, config: &Config, server: &Server, player: &Player) -> bool {
-    if rtp_world(server, config).is_none() {
+    let own = own_world(server, &player.get_world());
+    if rtp_world(server, config, &own).is_none() {
         player.send_system_message(legacy(&config.messages.rtp_no_safe_location, &[]), false);
         return false;
     }
     let search = RtpSearch {
+        own_world: own,
         rotation: (player.get_yaw(), player.get_pitch()),
         ..RtpSearch::default()
     };
@@ -977,6 +1021,7 @@ fn set_home(shared: &Shared, config: &Config, player: &Player, requested: Option
         name.clone(),
         Home {
             world: player.get_world().get_dimension(),
+            world_name: Some(player.get_world().get_name()),
             x: position.0,
             y: position.1,
             z: position.2,
@@ -1712,12 +1757,16 @@ fn tick_pending(state: &mut State, config: &Config, server: &Server, deferred: &
         }
         let destination = match &pending.target {
             Target::Rtp(search) => match search.found {
-                Some((position, _, _)) => rtp_world(server, config)
+                Some((position, _, _)) => rtp_world(server, config, &search.own_world)
                     .map(|world| (position, Some(search.rotation), world)),
                 // Still searching: teleport as soon as a spot turns up.
                 None => continue,
             },
-            Target::Home(home) => find_world(server, &home.world)
+            Target::Home(home) => home
+                .world_name
+                .as_deref()
+                .map(|name| named_world(server, name, &home.world))
+                .or_else(|| find_world(server, &home.world))
                 .map(|world| ((home.x, home.y, home.z), Some((home.yaw, home.pitch)), world)),
         };
         let Some(pending) = state.pending.remove(&id) else {
@@ -1871,6 +1920,7 @@ fn release_in(world: &World, target: &Target) {
     let Target::Rtp(search) = target else {
         return;
     };
+    let world = search.world.as_ref().unwrap_or(world);
     for probe in &search.probes {
         if probe.forced {
             world.set_chunk_force_loaded(probe.chunk.0, probe.chunk.1, false);
@@ -1883,7 +1933,14 @@ fn release_in(world: &World, target: &Target) {
 
 /// One step of the search. Returns true once every attempt is used up without a spot.
 fn advance_search(state: &mut State, config: &Config, server: &Server, id: &str) -> bool {
-    let Some(world) = rtp_world(server, config) else {
+    let own = match state.pending.get(id) {
+        Some(Pending {
+            target: Target::Rtp(search),
+            ..
+        }) => search.own_world.clone(),
+        _ => String::new(),
+    };
+    let Some(world) = rtp_world(server, config, &own) else {
         return true;
     };
     let tick = state.tick;
@@ -1894,6 +1951,9 @@ fn advance_search(state: &mut State, config: &Config, server: &Server, id: &str)
     else {
         return false;
     };
+    if search.world.is_none() {
+        search.world = rtp_world(server, config, &own);
+    }
     if search.found.is_some() {
         return false;
     }

@@ -55,6 +55,9 @@ pub struct DedicatedServerOptions {
     pub convert_world: Option<String>,
     #[arg(long = "init-settings", alias = "initSettings")]
     pub init_settings: bool,
+    /// Marks every existing overworld chunk as old terrain that new chunks blend into, then exits.
+    #[arg(long = "blend-existing-chunks")]
+    pub blend_existing_chunks: bool,
 }
 
 fn parse_dedicated_args(
@@ -74,7 +77,7 @@ fn parse_dedicated_args(
                     known.extend(args.next_if(|value| !value.starts_with('-')));
                 }
             }
-            "--init-settings" | "--initSettings" => known.push(arg),
+            "--init-settings" | "--initSettings" | "--blend-existing-chunks" => known.push(arg),
             _ => warn_unknown(&arg),
         }
     }

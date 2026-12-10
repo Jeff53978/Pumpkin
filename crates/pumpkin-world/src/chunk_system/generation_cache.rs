@@ -730,6 +730,8 @@ impl Cache {
                         block_registry,
                         &noise_gen.random_config,
                     );
+                    let chunk = self.chunks[mid].get_proto_chunk_mut();
+                    chunk.schedule_blending_border_ticks(&noise_gen.blending_index);
                 }
                 generator::WorldGenerator::Flat(_) => {
                     self.chunks[mid].get_proto_chunk_mut().stage = StagedChunkEnum::Features;

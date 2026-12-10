@@ -47,6 +47,7 @@ macro_rules! build_function_stack {
                 ProtoNoiseFunctionComponent::Independent(independent) => {
                     ChunkNoiseFunctionComponent::Independent(&independent)
                 }
+                ProtoNoiseFunctionComponent::Blend(blend) => blend.bind(None),
                 ProtoNoiseFunctionComponent::Beardifier(beardifier) => {
                     ChunkNoiseFunctionComponent::Chunk(
                         crate::generation::noise::router::chunk_density_function::ChunkSpecificNoiseFunctionComponent::Beardifier(

@@ -138,12 +138,14 @@ impl<'a> ChunkNoiseGenerator<'a> {
             crate::generation::noise::router::density_function::beardifier::BeardifierJunction,
         >,
         affected_box: Option<pumpkin_util::math::block_box::BlockBox>,
+        blender: Option<std::sync::Arc<crate::generation::blender::Blender>>,
     ) -> Self {
         let builder_options = ChunkNoiseFunctionBuilderOptions::new(
             beardifier_structures,
             beardifier_junctions,
             affected_box,
-        );
+        )
+        .with_blender(blender);
 
         let aquifer_sampler = if aquifers {
             let section_x = section_coords::block_to_section(volume.min_block_x);

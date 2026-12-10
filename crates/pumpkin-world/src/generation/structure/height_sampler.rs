@@ -80,6 +80,7 @@ impl<'a> NoiseHeightSampler<'a> {
             Vec::new(),
             Vec::new(),
             None,
+            None,
         );
 
         let densities = noise.sample_density();

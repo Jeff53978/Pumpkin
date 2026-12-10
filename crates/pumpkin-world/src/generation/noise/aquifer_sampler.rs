@@ -1,3 +1,4 @@
+use crate::generation::blender::Blender;
 use pumpkin_data::{Block, BlockState, noise_settings::NoiseSettings};
 use pumpkin_util::{
     math::{clamped_map, floor_div, vector3::Vector3},
@@ -65,6 +66,7 @@ pub struct CarverAquiferSampler<'a> {
     base_router: &'a ProtoNoiseRouter,
     router: Option<ChunkNoiseRouter<'a>>,
     height_estimator: Option<SurfaceHeightEstimateSampler<'a>>,
+    blender: Option<std::sync::Arc<Blender>>,
 }
 
 impl<'a> CarverAquiferSampler<'a> {
@@ -102,6 +104,7 @@ impl<'a> CarverAquiferSampler<'a> {
             ),
             base_router: &base_router.noise,
             router: None,
+            blender: None,
             height_estimator: Some(SurfaceHeightEstimateSampler::generate(
                 &base_router.surface_estimator,
                 &surface_config,
@@ -145,7 +148,16 @@ impl<'a> CarverAquiferSampler<'a> {
             base_router: &base_router.noise,
             router: None,
             height_estimator: None,
+            blender: None,
         }
+    }
+
+    /// Blends this aquifer like the rest of the chunk's terrain.
+    #[must_use]
+    pub fn with_blender(mut self, blender: Option<std::sync::Arc<Blender>>) -> Self {
+        self.blender = blender;
+        self.router = None;
+        self
     }
 
     pub fn compute(&mut self, pos: &Vector3<i32>, density: f32) -> CarverAquiferResult {
@@ -155,9 +167,10 @@ impl<'a> CarverAquiferSampler<'a> {
                 should_schedule_fluid_update: false,
             };
         };
-        let router = self
-            .router
-            .get_or_insert_with(|| ChunkNoiseRouter::generate_aquifer(self.base_router));
+        let blender = &self.blender;
+        let router = self.router.get_or_insert_with(|| {
+            ChunkNoiseRouter::generate_aquifer(self.base_router, blender.clone())
+        });
         let (state, should_schedule_fluid_update) =
             self.aquifer
                 .apply_internal(router, pos, height_estimator, density);
@@ -174,9 +187,10 @@ impl<'a> CarverAquiferSampler<'a> {
         density: f32,
         height_estimator: &mut SurfaceHeightEstimateSampler<'a>,
     ) -> CarverAquiferResult {
-        let router = self
-            .router
-            .get_or_insert_with(|| ChunkNoiseRouter::generate_aquifer(self.base_router));
+        let blender = &self.blender;
+        let router = self.router.get_or_insert_with(|| {
+            ChunkNoiseRouter::generate_aquifer(self.base_router, blender.clone())
+        });
         let (state, should_schedule_fluid_update) =
             self.aquifer
                 .apply_internal(router, pos, height_estimator, density);
@@ -948,6 +962,7 @@ mod random_positions_and_hypot {
             true,
             Vec::new(),
             Vec::new(),
+            None,
             None,
         );
         let mut samplers_vec = noise.state_sampler.samplers.into_vec();

@@ -1,3 +1,7 @@
+use std::sync::Arc;
+
+use crate::generation::blender::Blender;
+use crate::generation::noise::router::density_function::blend::BlendSampler;
 use pumpkin_util::math::{block_box::BlockBox, lerp, vector3::Vector3};
 
 use super::{
@@ -13,6 +17,7 @@ pub struct ChunkNoiseFunctionBuilderOptions {
     pub beardifier_structures: Vec<BeardifierStructure>,
     pub beardifier_junctions: Vec<BeardifierJunction>,
     pub affected_box: Option<BlockBox>,
+    pub blender: Option<Arc<Blender>>,
 }
 
 impl ChunkNoiseFunctionBuilderOptions {
@@ -26,7 +31,14 @@ impl ChunkNoiseFunctionBuilderOptions {
             beardifier_structures,
             beardifier_junctions,
             affected_box,
+            blender: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_blender(mut self, blender: Option<Arc<Blender>>) -> Self {
+        self.blender = blender;
+        self
     }
 }
 
@@ -372,6 +384,7 @@ pub enum ChunkSpecificNoiseFunctionComponent {
     Cache(Cache),
     Interpolated(Interpolated),
     Beardifier(Beardifier),
+    Blend(BlendSampler),
 }
 
 impl NoiseFunctionComponentRange for ChunkSpecificNoiseFunctionComponent {
@@ -381,6 +394,7 @@ impl NoiseFunctionComponentRange for ChunkSpecificNoiseFunctionComponent {
             Self::Cache(c) => c.min(),
             Self::Interpolated(i) => i.min(),
             Self::Beardifier(b) => b.min(),
+            Self::Blend(b) => b.min(),
         }
     }
 
@@ -390,6 +404,7 @@ impl NoiseFunctionComponentRange for ChunkSpecificNoiseFunctionComponent {
             Self::Cache(c) => c.max(),
             Self::Interpolated(i) => i.max(),
             Self::Beardifier(b) => b.max(),
+            Self::Blend(b) => b.max(),
         }
     }
 }
@@ -405,6 +420,7 @@ impl MutableChunkNoiseFunctionComponentImpl for ChunkSpecificNoiseFunctionCompon
             Self::Cache(c) => c.sample(component_stack, pos),
             Self::Interpolated(i) => i.sample(component_stack, pos),
             Self::Beardifier(b) => b.sample(component_stack, pos),
+            Self::Blend(b) => b.sample(component_stack, pos),
         }
     }
 
@@ -419,6 +435,7 @@ impl MutableChunkNoiseFunctionComponentImpl for ChunkSpecificNoiseFunctionCompon
             Self::Cache(c) => c.sample_volume(component_stack, buffer, volume),
             Self::Interpolated(i) => i.sample_volume(component_stack, buffer, volume),
             Self::Beardifier(b) => b.sample_volume(component_stack, buffer, volume),
+            Self::Blend(b) => b.sample_volume(component_stack, buffer, volume),
         }
     }
 }
