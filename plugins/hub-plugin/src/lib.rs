@@ -143,8 +143,35 @@ struct Config {
     rank_names: HashMap<String, String>,
     /// Superflat world for staff, reached from the server selector.
     test_world: TestWorldConfig,
+    /// Further survival worlds with their own entry in the server selector. Players keep one
+    /// inventory across them and return to where they last were in each.
+    extra_worlds: Vec<ExtraWorld>,
     messages: Messages,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ExtraWorld {
+    /// World folder inside the server's world folder.
+    world: String,
+    /// Where a player arrives the first time.
+    spawn: Spot,
+    entry: SelectorEntry,
+}
+
+/// A player's place in a survival world.
+#[derive(Clone, Serialize, Deserialize)]
+struct Location {
+    world: String,
+    dimension: String,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+}
+
+/// Key of the main survival world in `positions.json`.
+const MAIN_GROUP: &str = "";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -580,6 +607,7 @@ impl Default for Config {
             time_of_day: 12_500,
             snowfall: true,
             test_world: TestWorldConfig::default(),
+            extra_worlds: Vec::new(),
             globe: GlobeConfig::default(),
             npcs: default_npcs(),
             npc_look_range: 8.0,
@@ -869,6 +897,9 @@ struct StoredEffect {
 #[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
     world: String,
+    /// Empty in snapshots written before it was stored.
+    #[serde(default)]
+    dimension: String,
     x: f64,
     y: f64,
     z: f64,
@@ -1025,6 +1056,7 @@ fn take_snapshot(player: &Player) -> Result<Snapshot, String> {
     let (x, y, z) = player.get_position();
     Ok(Snapshot {
         world: player.get_world().get_name(),
+        dimension: player.get_world().get_dimension(),
         x,
         y,
         z,
@@ -1253,6 +1285,75 @@ fn hub_world(server: &Server, config: &Config) -> World {
         .into_iter()
         .find(|world| world.get_name() == config.world)
         .unwrap_or_else(|| server.create_world(&config.world, Dimension::Overworld))
+}
+
+fn dimension_from(name: &str) -> Dimension {
+    match name {
+        "minecraft:the_nether" => Dimension::Nether,
+        "minecraft:the_end" => Dimension::End,
+        _ => Dimension::Overworld,
+    }
+}
+
+/// The loaded world with this name and dimension.
+fn loaded_world(server: &Server, name: &str, dimension: &str) -> Option<World> {
+    server.get_all_worlds().into_iter().find(|world| {
+        world.get_name() == name && (dimension.is_empty() || world.get_dimension() == dimension)
+    })
+}
+
+/// The extra world that `world` belongs to, or [`MAIN_GROUP`].
+fn survival_group(config: &Config, world: &str) -> String {
+    config
+        .extra_worlds
+        .iter()
+        .find(|extra| world_in_group(world, &extra.world))
+        .map_or_else(|| MAIN_GROUP.to_string(), |extra| extra.world.clone())
+}
+
+/// Where to put a player who asked for `target`, and what to remember about the world they
+/// were in last. `target` is `None` for wherever they were last.
+fn survival_destination(
+    shared: &Shared,
+    config: &Config,
+    id: &str,
+    snapshot: &Snapshot,
+    target: Option<&str>,
+) -> Location {
+    let last = Location {
+        world: snapshot.world.clone(),
+        dimension: snapshot.dimension.clone(),
+        x: snapshot.x,
+        y: snapshot.y,
+        z: snapshot.z,
+        yaw: snapshot.yaw,
+        pitch: snapshot.pitch,
+    };
+    let group = survival_group(config, &snapshot.world);
+    let mut positions: HashMap<String, HashMap<String, Location>> =
+        read_json(&shared.data_dir, "positions.json");
+    let stored = positions.entry(id.to_string()).or_default();
+    stored.insert(group.clone(), last.clone());
+    let destination = match target {
+        Some(target) if target != group => stored.get(target).cloned().or_else(|| {
+            config
+                .extra_worlds
+                .iter()
+                .find(|extra| extra.world == target)
+                .map(|extra| Location {
+                    world: extra.world.clone(),
+                    dimension: "minecraft:overworld".into(),
+                    x: extra.spawn.x,
+                    y: extra.spawn.y,
+                    z: extra.spawn.z,
+                    yaw: extra.spawn.yaw,
+                    pitch: extra.spawn.pitch,
+                })
+        }),
+        _ => None,
+    };
+    shared.save_json("positions.json", &positions);
+    destination.unwrap_or(last)
 }
 
 /// Whether a world is `base` or its own nether or end, which the server makes as `<base>_nether`
@@ -1509,7 +1610,7 @@ impl CommandHandler for HubCommand {
             },
             Destination::Survival => match player {
                 Some(player) if self.shared.has_snapshot(&player.get_id().to_string()) => {
-                    connect_to_survival(&self.shared, &server, &player);
+                    connect_to_survival(&self.shared, &server, &player, None);
                 }
                 // Velocity's `/server` answer when already there.
                 Some(player) => player.send_system_message(
@@ -1877,7 +1978,7 @@ fn spawn_firework(server: &Server, player: &Player) {
 }
 
 /// Sends a player from the lobby back to survival, where they were.
-fn connect_to_survival(shared: &Shared, server: &Server, player: &Player) {
+fn connect_to_survival(shared: &Shared, server: &Server, player: &Player, target: Option<&str>) {
     let config = shared.config();
     let id = player.get_id().to_string();
     let Some(snapshot) = shared.read_snapshot(&id) else {
@@ -1899,16 +2000,22 @@ fn connect_to_survival(shared: &Shared, server: &Server, player: &Player) {
     player.set_gamemode(gamemode);
     player.clear_effects();
     apply_snapshot_items(player, &snapshot);
-    let world = server
-        .get_all_worlds()
-        .into_iter()
-        .find(|world| world.get_name() == snapshot.world && world.get_name() != config.world)
+    let destination = survival_destination(shared, &config, &id, &snapshot, target);
+    let extra = survival_group(&config, &destination.world) != MAIN_GROUP;
+    let world = loaded_world(server, &destination.world, &destination.dimension)
+        .filter(|world| world.get_name() != config.world)
+        .or_else(|| {
+            // After a restart an extra world is only loaded once somebody goes there.
+            extra.then(|| {
+                server.create_world(&destination.world, dimension_from(&destination.dimension))
+            })
+        })
         .or_else(|| server.get_world_by_name(&config.survival_world));
     match world {
         Some(world) => player.teleport(
-            (snapshot.x, snapshot.y, snapshot.z),
-            Some(snapshot.yaw),
-            Some(snapshot.pitch),
+            (destination.x, destination.y, destination.z),
+            Some(destination.yaw),
+            Some(destination.pitch),
             world,
         ),
         None => warn!(world = %snapshot.world, "Survival world of a hub snapshot is gone"),
@@ -3150,7 +3257,7 @@ impl EventHandler<PlayerInteractEntityEvent> for EntityInteractHandler {
                 let uuid = player.get_id();
                 schedule_delayed_task(1, move |server| {
                     if let Some(player) = server.get_player_by_uuid(uuid) {
-                        connect_to_survival(&shared, &server, &player);
+                        connect_to_survival(&shared, &server, &player, None);
                     }
                 });
             }
@@ -3218,6 +3325,13 @@ fn open_selector(shared: &Shared, config: &Config, player: &Player) {
             .entries
             .iter()
             .find(|entry| entry.slot == slot)
+            .or_else(|| {
+                config
+                    .extra_worlds
+                    .iter()
+                    .map(|extra| &extra.entry)
+                    .find(|entry| entry.slot == slot)
+            })
             .or(test_entry.filter(|entry| entry.slot == slot));
         let stack = match entry {
             Some(entry) => item(
@@ -3266,10 +3380,16 @@ impl EventHandler<InventoryClickEvent> for ClickHandler {
         let slot = u32::try_from(event.slot).ok();
         let is_entry =
             slot.is_some_and(|slot| config.selector.entries.iter().any(|entry| entry.slot == slot));
+        let extra = config
+            .extra_worlds
+            .iter()
+            .find(|extra| slot == Some(extra.entry.slot))
+            .map(|extra| extra.world.clone());
         let is_test = !is_entry
+            && extra.is_none()
             && slot == Some(config.test_world.entry.slot)
             && can_use_test_world(&config, &event.player);
-        if !is_entry && !is_test {
+        if !is_entry && !is_test && extra.is_none() {
             return event;
         }
         let shared = Arc::clone(&self.0);
@@ -3282,7 +3402,9 @@ impl EventHandler<InventoryClickEvent> for ClickHandler {
             if is_test {
                 enter_test_world(&shared, &server, &player);
             } else {
-                connect_to_survival(&shared, &server, &player);
+                // The main entry always leads to the main world, an extra one to its own.
+                let target = extra.as_deref().unwrap_or(MAIN_GROUP);
+                connect_to_survival(&shared, &server, &player, Some(target));
             }
         });
         event
