@@ -21,7 +21,6 @@ use rustc_hash::FxHashMap;
 
 use super::{
     GlobalRandomConfig, biome_coords,
-    blender::{Blender, BlenderImpl},
     feature::placed_features::PLACED_FEATURES,
     feature_order::select_features,
     noise::router::{
@@ -890,6 +889,59 @@ impl ProtoChunk {
         self.stage = StagedChunkEnum::Biomes;
     }
 
+    /// Vanilla `Blender.generateBorderTicks`: update fluids and leaves along the sides
+    /// of a new chunk that touch old chunks.
+    pub(crate) fn schedule_blending_border_ticks(
+        &mut self,
+        index: &super::blender::index::BlendingIndex,
+    ) {
+        if index.is_empty() || index.get(self.x, self.z).is_some() {
+            return;
+        }
+        let start_x = start_block_x(self.x);
+        let start_z = start_block_z(self.z);
+        let bottom = i32::from(self.bottom_y());
+        let top = bottom + i32::from(self.height()) - 1;
+
+        for (step_x, step_z) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+            let Some(data) = index.get(self.x + step_x, self.z + step_z) else {
+                continue;
+            };
+            let x_range = if step_x == 1 {
+                15..=15
+            } else if step_x == -1 {
+                0..=0
+            } else {
+                0..=15
+            };
+            let z_range = if step_z == 1 {
+                15..=15
+            } else if step_z == -1 {
+                0..=0
+            } else {
+                0..=15
+            };
+            for x in x_range {
+                for z in z_range.clone() {
+                    for y in data.min_y().max(bottom)..=data.max_y().min(top) {
+                        self.schedule_border_tick(start_x + x, y, start_z + z);
+                    }
+                }
+            }
+        }
+    }
+
+    fn schedule_border_tick(&mut self, x: i32, y: i32, z: i32) {
+        let state_id = self.get_block_state_raw(x & 15, y - i32::from(self.bottom_y()), z & 15);
+        let block = Block::from_state_id(state_id);
+        if pumpkin_data::tag::Taggable::has_tag(block, &tag::Block::MINECRAFT_LEAVES) {
+            self.schedule_block_tick(x, y, z, block, 1);
+        }
+        if let Some(fluid) = Fluid::from_state_id(state_id) {
+            self.schedule_fluid_tick(x, y, z, fluid);
+        }
+    }
+
     #[expect(clippy::too_many_lines)]
     pub fn step_to_noise(&mut self, generator: &super::generator::VanillaGenerator) {
         debug_assert_eq!(self.stage, StagedChunkEnum::StructureReferences);
@@ -1039,6 +1091,7 @@ impl ProtoChunk {
             beardifier_structures,
             beardifier_junctions,
             affected_box,
+            generator.blender(self.x, self.z),
         );
 
         let surface_config = SurfaceHeightSamplerBuilderOptions::new(
@@ -1046,11 +1099,13 @@ impl ProtoChunk {
             generation_shape.max_y() as i32,
             generation_shape.vertical_cell_block_count() as usize,
         );
-        let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::generate_with_cache(
-            &generator.base_router.surface_estimator,
-            &surface_config,
-            std::mem::take(&mut self.surface_height_cache),
-        );
+        let mut surface_height_estimate_sampler =
+            SurfaceHeightEstimateSampler::generate_with_cache(
+                &generator.base_router.surface_estimator,
+                &surface_config,
+                std::mem::take(&mut self.surface_height_cache),
+            )
+            .with_blender(generator.blender(self.x, self.z));
         self.populate_noise(
             generator,
             &mut noise_sampler,
@@ -1075,11 +1130,13 @@ impl ProtoChunk {
             generation_shape.max_y() as i32,
             generation_shape.vertical_cell_block_count() as usize,
         );
-        let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::generate_with_cache(
-            &generator.base_router.surface_estimator,
-            &surface_config,
-            std::mem::take(&mut self.surface_height_cache),
-        );
+        let mut surface_height_estimate_sampler =
+            SurfaceHeightEstimateSampler::generate_with_cache(
+                &generator.base_router.surface_estimator,
+                &surface_config,
+                std::mem::take(&mut self.surface_height_cache),
+            )
+            .with_blender(generator.blender(self.x, self.z));
 
         self.build_surface(
             generator,
@@ -1138,6 +1195,7 @@ impl ProtoChunk {
                     biome_step,
                 ));
 
+                let blender = generator.blender(self.x, self.z);
                 let biomes_per_section = biome_coords::from_block(CHUNK_DIM as i32);
                 for i in bottom_section..=top_section {
                     let start_block_y = section_coords::section_to_block(i);
@@ -1145,12 +1203,21 @@ impl ProtoChunk {
                     for x in 0..biomes_per_section {
                         for y in 0..biomes_per_section {
                             for z in 0..biomes_per_section {
-                                let biome = multi.biome(
-                                    start_biome_x + x,
-                                    start_biome_y + y,
-                                    start_biome_z + z,
-                                    multi_noise_sampler,
-                                );
+                                let blended = blender.as_ref().and_then(|blender| {
+                                    blender.blend_biome(
+                                        start_biome_x + x,
+                                        start_biome_y + y,
+                                        start_biome_z + z,
+                                    )
+                                });
+                                let biome = blended.unwrap_or_else(|| {
+                                    multi.biome(
+                                        start_biome_x + x,
+                                        start_biome_y + y,
+                                        start_biome_z + z,
+                                        multi_noise_sampler,
+                                    )
+                                });
                                 let index = self.local_biome_pos_to_biome_index(
                                     x,
                                     start_biome_y + y - min_biome_y,
@@ -1838,8 +1905,7 @@ impl ProtoChunk {
         let seed = random_config.seed as i64;
 
         let base_supplier: &dyn BiomeSupplier = &generator.biome_supplier;
-        let blender = Blender::empty();
-        let biome_supplier = blender.get_biome_supplier(base_supplier);
+        let biome_supplier = base_supplier;
         let mut multi_noise_sampler = None;
         let mut height_sampler = None;
 
@@ -1951,7 +2017,7 @@ impl ProtoChunk {
                                 &entry.structure,
                                 structure,
                                 context,
-                                &biome_supplier,
+                                biome_supplier,
                                 mns,
                             )
                         },
