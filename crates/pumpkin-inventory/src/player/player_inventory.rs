@@ -824,4 +824,20 @@ mod tests {
         );
         assert_eq!(inv.off_hand_item().item_count, 64);
     }
+
+    #[test]
+    fn scratch_full_inventory_pickup() {
+        let inv = create_test_inventory();
+        for i in 0..36 {
+            inv.set_stack(i, ItemStack::new(64, &Item::COBBLESTONE));
+        }
+        let mut dirt = ItemStack::new(5, &Item::DIRT);
+        println!("SCRATCH can_hold_any={}", inv.can_hold_any(&dirt));
+        let inserted = inv.insert_stack_anywhere(&mut dirt);
+        println!("SCRATCH inserted={inserted} left={}", dirt.item_count);
+        let mut cobble = ItemStack::new(5, &Item::COBBLESTONE);
+        println!("SCRATCH cobble can_hold_any={}", inv.can_hold_any(&cobble));
+        let inserted = inv.insert_stack_anywhere(&mut cobble);
+        println!("SCRATCH cobble inserted={inserted} left={}", cobble.item_count);
+    }
 }
