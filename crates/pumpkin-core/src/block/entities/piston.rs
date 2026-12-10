@@ -411,7 +411,20 @@ impl BlockEntity for PistonBlockEntity {
             world.remove_block_entity(&pos);
             if world.get_block(&pos) == &Block::MOVING_PISTON {
                 let moved = self.pushed_block_state;
-                let mut new_state = world.update_from_neighbor_shapes(moved.id, &pos);
+                // Moving blocks that are already at the end of their travel count as their block.
+                let finished_neighbors = BlockDirection::all()
+                    .into_iter()
+                    .filter_map(|direction| {
+                        let neighbor = pos.offset(direction.to_offset());
+                        let block_entity = world.get_block_entity(&neighbor)?;
+                        let piston = block_entity.as_any().downcast_ref::<Self>()?;
+                        (piston.current_progress.load() >= 1.0)
+                            .then_some((neighbor, piston.pushed_block_state.id))
+                    })
+                    .collect();
+                let mut new_state = world.with_moved_block_support(finished_neighbors, || {
+                    world.update_from_neighbor_shapes(moved.id, &pos)
+                });
                 if new_state.to_state().is_air() {
                     // Vanilla places the moved block and then `updateOrDestroy` breaks it,
                     // dropping it, because it can't stay where it ended up.
