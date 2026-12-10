@@ -106,6 +106,7 @@ plugins/*
 !plugins/roles-plugin/
 !plugins/hub-plugin/
 !plugins/graves-plugin/
+!plugins/leaf-decay-plugin/
 plugins/*/target/
 plugins/*/target-*/
 plugins/*/*.wasm
