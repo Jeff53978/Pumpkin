@@ -500,19 +500,24 @@ fn find_world(server: &Server, dimension: &str) -> Option<World> {
     worlds.into_iter().nth(index)
 }
 
-/// The plugin-made world `world` belongs to, or an empty string for the main world.
-fn own_world(server: &Server, world: &World) -> String {
-    let name = world.get_name();
+/// The plugin-made world the folder `name` belongs to, or an empty string for the main world.
+fn survival_world_of(server: &Server, name: &str) -> String {
+    let base = name
+        .strip_suffix("_nether")
+        .or_else(|| name.strip_suffix("_the_end"))
+        .unwrap_or(name);
     if server
         .get_world_by_name("minecraft:overworld")
-        .is_some_and(|main| main.get_name() == name)
+        .is_some_and(|main| main.get_name() == base)
     {
-        return String::new();
+        String::new()
+    } else {
+        base.to_string()
     }
-    name.strip_suffix("_nether")
-        .or_else(|| name.strip_suffix("_the_end"))
-        .unwrap_or(&name)
-        .to_string()
+}
+
+fn own_world(server: &Server, world: &World) -> String {
+    survival_world_of(server, &world.get_name())
 }
 
 /// A named world, loading it if nobody has been there since the server started.
@@ -530,6 +535,10 @@ fn named_world(server: &Server, name: &str, dimension: &str) -> World {
             server.create_world(name, dimension)
         })
 }
+
+/// Survival worlds keep separate inventories, so nothing may carry a player from one into
+/// another except the server selector, which swaps them.
+const OTHER_WORLD: &str = "&cThat is in another world. Switch with the server selector first.";
 
 fn rtp_world(server: &Server, config: &Config, own_world: &str) -> Option<World> {
     if !own_world.is_empty() {
@@ -776,7 +785,7 @@ impl CommandHandler for Handler {
         let result = match self.action {
             Action::Rtp => start_rtp(&self.shared, &config, &server, &player),
             Action::Home => match name {
-                Some(name) => start_home(&self.shared, &config, &player, &name),
+                Some(name) => start_home(&self.shared, &config, &server, &player, &name),
                 None => open_home_menu(&self.shared, &player, false),
             },
             Action::SetHome => set_home(&self.shared, &config, &player, name.as_deref()),
@@ -952,7 +961,7 @@ fn start_rtp(shared: &Shared, config: &Config, server: &Server, player: &Player)
     )
 }
 
-fn start_home(shared: &Shared, config: &Config, player: &Player, name: &str) -> bool {
+fn start_home(shared: &Shared, config: &Config, server: &Server, player: &Player, name: &str) -> bool {
     let (_, id) = uuid_key(player);
     let home = shared
         .state()
@@ -967,6 +976,15 @@ fn start_home(shared: &Shared, config: &Config, player: &Player, name: &str) -> 
         );
         return false;
     };
+    // Homes set before the world was stored are in the main world.
+    let home_world = home
+        .world_name
+        .as_deref()
+        .map_or_else(String::new, |name| survival_world_of(server, name));
+    if home_world != own_world(server, &player.get_world()) {
+        player.send_system_message(legacy(OTHER_WORLD, &[]), false);
+        return false;
+    }
     request_teleport(shared, config, player, "home", Kind::Home, Target::Home(home))
 }
 
@@ -1139,7 +1157,7 @@ impl EventHandler<InventoryClickEvent> for MenuClickHandler {
             if delete {
                 delete_home(&shared, &config, &player, &home);
             } else {
-                start_home(&shared, &config, &player, &home);
+                start_home(&shared, &config, &server, &player, &home);
             }
         });
         event
@@ -1352,6 +1370,12 @@ fn accept_request(shared: &Shared, config: &Config, server: &Server, target: &Pl
         );
         return false;
     };
+    if own_world(server, &requester.get_world()) != own_world(server, &target.get_world()) {
+        for player in [&requester, target] {
+            player.send_system_message(legacy(OTHER_WORLD, &[]), false);
+        }
+        return false;
+    }
     let target_name = target.get_name();
     let requester_name = requester.get_name();
     tell(
@@ -1695,7 +1719,16 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                     complete_teleport(&player, &pending, position, rotation, world, &config);
                 }
                 Deferred::Expire(request) => expire(&server, &request),
-                Deferred::Tpa(requester, target) => complete_tpa(&requester, &target),
+                // Either of them may have changed worlds during the countdown.
+                Deferred::Tpa(requester, target) => {
+                    if own_world(&server, &requester.get_world())
+                        == own_world(&server, &target.get_world())
+                    {
+                        complete_tpa(&requester, &target);
+                    } else {
+                        requester.send_system_message(legacy(OTHER_WORLD, &[]), false);
+                    }
+                }
             }
         }
         event
