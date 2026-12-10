@@ -1,4 +1,5 @@
 mod behavior;
+pub(crate) use behavior::pushable_by;
 mod chest;
 pub mod command_block;
 pub(crate) mod container;

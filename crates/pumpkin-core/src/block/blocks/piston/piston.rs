@@ -35,6 +35,37 @@ impl BlockMetadata for PistonBlock {
 }
 
 impl PistonBlock {
+    /// Vanilla `PistonBaseBlock.isPushable`: the world limits first, then the block itself.
+    #[must_use]
+    pub fn is_pushable(
+        world: &World,
+        pos: &BlockPos,
+        block: &Block,
+        state: &BlockState,
+        dir: BlockDirection,
+        can_break: bool,
+        piston_dir: BlockDirection,
+    ) -> bool {
+        if !world.is_in_height_limit(pos.0.y)
+            || !world
+                .worldborder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_block(pos.0.x, pos.0.z)
+        {
+            return false;
+        }
+        if state.is_air() {
+            return true;
+        }
+        if (dir == BlockDirection::Down && pos.0.y == world.get_bottom_y())
+            || (dir == BlockDirection::Up && pos.0.y == world.get_top_y())
+        {
+            return false;
+        }
+        Self::is_movable(block, state, dir, can_break, piston_dir)
+    }
+
     #[must_use]
     pub fn is_movable(
         block: &Block,
@@ -43,7 +74,6 @@ impl PistonBlock {
         can_break: bool,
         piston_dir: BlockDirection,
     ) -> bool {
-        // TODO: more checks
         if state.is_air() {
             return true;
         }
@@ -249,7 +279,7 @@ impl PistonBlock {
                 let (block, state) = world.get_block_and_state(&pull_pos);
                 if r#type == 1
                     && !state.is_air()
-                    && Self::is_movable(block, state, dir.opposite(), false, dir)
+                    && Self::is_pushable(world, &pull_pos, block, state, dir.opposite(), false, dir)
                     && (state.piston_behavior == PistonBehavior::Normal
                         || block == &Block::PISTON
                         || block == &Block::STICKY_PISTON)

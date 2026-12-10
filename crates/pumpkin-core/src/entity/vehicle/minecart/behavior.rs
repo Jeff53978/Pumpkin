@@ -147,7 +147,7 @@ pub fn normalize(vector: Vector3<f64>) -> Vector3<f64> {
 }
 
 /// Vanilla `EntitySelector.pushableBy`.
-pub(super) fn pushable_by(own_id: i32, own_team: Option<&Team>, other: &dyn EntityBase) -> bool {
+pub fn pushable_by(own_id: i32, own_team: Option<&Team>, other: &dyn EntityBase) -> bool {
     other.get_entity().entity_id != own_id
         && !other.is_spectator()
         && other.is_pushable()
@@ -255,7 +255,7 @@ impl AbstractMinecart {
         clippy::needless_pass_by_value,
         reason = "callers pass the owned Arc from their entity query"
     )]
-    pub(super) fn start_riding(
+    pub(crate) fn start_riding(
         entity: &Entity,
         world: &World,
         passenger: Arc<dyn EntityBase>,

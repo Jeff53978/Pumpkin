@@ -2920,6 +2920,68 @@ impl World {
     }
 
     // For adjusting movement
+    /// Vanilla `BlockCollisions` also reads the cells around the box, skipping the corners,
+    /// because a moving piston's shape lies outside the cell it is in.
+    const EDGE_EPSILON: f64 = 1.0e-7;
+
+    fn collect_moving_piston_ring(
+        &self,
+        bounding_box: &BoundingBox,
+        main_range: (BlockPos, BlockPos),
+        collisions: &mut Vec<BoundingBox>,
+        positions: &mut Vec<(usize, BlockPos)>,
+    ) {
+        let (min, max) = main_range;
+        let ring_min = BlockPos::floored(
+            bounding_box.min.x - Self::EDGE_EPSILON,
+            bounding_box.min.y - Self::EDGE_EPSILON,
+            bounding_box.min.z - Self::EDGE_EPSILON,
+        )
+        .0
+        .add_raw(-1, -1, -1);
+        let ring_max = BlockPos::floored(
+            bounding_box.max.x + Self::EDGE_EPSILON,
+            bounding_box.max.y + Self::EDGE_EPSILON,
+            bounding_box.max.z + Self::EDGE_EPSILON,
+        )
+        .0
+        .add_raw(1, 1, 1);
+        for x in ring_min.x..=ring_max.x {
+            for y in ring_min.y..=ring_max.y {
+                for z in ring_min.z..=ring_max.z {
+                    let edges = i32::from(x == ring_min.x || x == ring_max.x)
+                        + i32::from(y == ring_min.y || y == ring_max.y)
+                        + i32::from(z == ring_min.z || z == ring_max.z);
+                    let pos = BlockPos::new(x, y, z);
+                    let in_main_range = (min.0.x..=max.0.x).contains(&x)
+                        && (min.0.y..=max.0.y).contains(&y)
+                        && (min.0.z..=max.0.z).contains(&z);
+                    if edges == 3 || in_main_range || self.get_block(&pos) != &Block::MOVING_PISTON
+                    {
+                        continue;
+                    }
+                    let Some(block_entity) = self.get_block_entity(&pos) else {
+                        continue;
+                    };
+                    let Some(piston) = block_entity.as_any().downcast_ref::<PistonBlockEntity>()
+                    else {
+                        continue;
+                    };
+                    let mut collided = false;
+                    for shape in piston.collision_shapes() {
+                        if shape.intersects(bounding_box) {
+                            collided = true;
+                            collisions.push(shape);
+                        }
+                    }
+                    if collided {
+                        positions.push((collisions.len(), pos));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn get_block_collisions(
         &self,
         bounding_box: BoundingBox,
@@ -2993,6 +3055,8 @@ impl World {
                 positions.push((collisions.len(), pos));
             }
         }
+
+        self.collect_moving_piston_ring(&bounding_box, (min, max), &mut collisions, &mut positions);
 
         (collisions, positions)
     }

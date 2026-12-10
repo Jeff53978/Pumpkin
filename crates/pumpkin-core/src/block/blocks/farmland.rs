@@ -10,6 +10,7 @@ use pumpkin_data::tag;
 use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
 use pumpkin_macros::pumpkin_block;
+use pumpkin_util::math::boundingbox::BoundingBox;
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::resource_location::ToResourceLocation;
@@ -20,18 +21,44 @@ use rand::RngExt;
 
 type FarmlandProperties = FarmlandLikeProperties;
 
+/// Vanilla `FarmBlock.turnToDirt`: the block becomes dirt and entities inside the 1/16 it gains
+/// are lifted onto the new top (`Block.pushEntitiesUp`).
+pub fn turn_to_dirt(world: &Arc<World>, pos: &BlockPos) {
+    const FARMLAND_HEIGHT: f64 = 15.0 / 16.0;
+    let gained = BoundingBox::new(
+        Vector3::new(
+            f64::from(pos.0.x),
+            f64::from(pos.0.y) + FARMLAND_HEIGHT,
+            f64::from(pos.0.z),
+        ),
+        Vector3::new(
+            f64::from(pos.0.x) + 1.0,
+            f64::from(pos.0.y) + 1.0,
+            f64::from(pos.0.z) + 1.0,
+        ),
+    );
+    let top = f64::from(pos.0.y) + 1.0;
+    world.set_block_state(pos, Block::DIRT.default_state.id, BlockFlags::NOTIFY_ALL);
+    for entity in world.get_all_at_box(&gained) {
+        let base = entity.get_entity();
+        let lift = top - base.bounding_box.load().min.y;
+        let current = base.pos.load();
+        entity.teleport(
+            Vector3::new(current.x, current.y + lift, current.z),
+            None,
+            None,
+            world.clone(),
+        );
+    }
+}
+
 #[pumpkin_block("minecraft:farmland")]
 pub struct FarmlandBlock;
 
 impl BlockBehaviour for FarmlandBlock {
     fn on_scheduled_tick(&self, args: OnScheduledTickArgs<'_>) {
-        // TODO: push up entities
         if !can_place_at(args.world.as_ref(), args.position) {
-            args.world.set_block_state(
-                args.position,
-                Block::DIRT.default_state.id,
-                BlockFlags::NOTIFY_ALL,
-            );
+            turn_to_dirt(args.world, args.position);
         }
     }
 
@@ -87,11 +114,7 @@ impl BlockBehaviour for FarmlandBlock {
                         )
                     })
                 {
-                    args.world.set_block_state(
-                        &pos,
-                        Block::DIRT.default_state.id,
-                        BlockFlags::NOTIFY_ALL,
-                    );
+                    turn_to_dirt(args.world, &pos);
                 }
             }
         }
@@ -133,12 +156,7 @@ impl BlockBehaviour for FarmlandBlock {
                 .get_block(&args.position.up())
                 .has_tag(&tag::Block::MINECRAFT_MAINTAINS_FARMLAND)
             {
-                //TODO push entities up
-                args.world.set_block_state(
-                    args.position,
-                    Block::DIRT.default_state.id,
-                    BlockFlags::NOTIFY_ALL,
-                );
+                turn_to_dirt(args.world, args.position);
             }
         } else {
             let mut new_moisture = (props.moisture as i32 - 1).clamp(0, 7);
