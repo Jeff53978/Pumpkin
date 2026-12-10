@@ -25,6 +25,7 @@ use rustc_hash::FxHashSet;
 use crate::{
     block::{ExplodeArgs, collect_loot},
     entity::{Entity, EntityBase, item::ItemEntity, projectile::is_redirectable, tnt::TNTEntity},
+    net::ClientPlatform,
     world::loot::LootContextParameters,
 };
 
@@ -382,6 +383,8 @@ pub struct Explosion<'a> {
     large_particle: Particle,
     sound: Sound,
     from_wind_charge: bool,
+    /// What each hit player's client adds to its own motion (`ClientboundExplodePacket.playerKnockback`).
+    player_knockback: std::sync::Mutex<Vec<(i32, Vector3<f64>)>>,
 }
 
 impl<'a> Explosion<'a> {
@@ -401,7 +404,18 @@ impl<'a> Explosion<'a> {
             large_particle: Particle::ExplosionEmitter,
             sound: Sound::EntityGenericExplode,
             from_wind_charge: false,
+            player_knockback: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// The knockback the explosion gave `player_id`, for the packet that tells their client.
+    pub fn player_knockback(&self, player_id: i32) -> Option<Vector3<f64>> {
+        self.player_knockback
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(id, _)| *id == player_id)
+            .map(|(_, knockback)| *knockback)
     }
 
     #[must_use]
@@ -794,9 +808,18 @@ impl<'a> Explosion<'a> {
                     Some(knockback)
                 };
                 if let Some(knockback) = knockback {
-                    // TODO vanilla sends a player's knockback in `ClientboundExplodePacket`, added to the client's
-                    // motion. Setting the motion here starts from the server's stale copy of a player's velocity.
-                    entity.add_velocity(knockback);
+                    if entity_base
+                        .get_player()
+                        .is_some_and(|player| matches!(player.client.as_ref(), ClientPlatform::Java(_)))
+                    {
+                        // The client adds it to its own motion; a set-motion packet would replace that
+                        // motion and drop all but the last of several simultaneous explosions.
+                        if let Ok(mut hit) = self.player_knockback.lock() {
+                            hit.push((entity.entity_id, knockback));
+                        }
+                    } else {
+                        entity.add_velocity(knockback);
+                    }
                 }
             }
 
