@@ -28,7 +28,7 @@ No player needs to be online. Commands work from the server console or in-game (
 
 | Command | Purpose |
 | --- | --- |
-| `/lod pregen <block-x> <block-z> <radius-in-chunks>` | Generate missing chunks in a circle (inside out) and cache their Voxy LOD columns. Maximum radius 512. |
+| `/lod pregen <block-x> <block-z> <radius-in-chunks> [lodonly or chunkonly]` | Generate missing chunks in a circle (inside out) and cache their Voxy LOD columns. `lodonly` only caches LOD columns and skips the final world save; `chunkonly` only generates chunks. Maximum radius 512. |
 | `/lod status` | Show progress of the running and queued jobs. |
 | `/lod cancel` | Stop all jobs and release their force-loaded chunks. |
 
