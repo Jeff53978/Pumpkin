@@ -410,3 +410,45 @@ pub(super) async fn test_observer_sees_piston_pushed_block(
         .then_succeed();
     Ok(())
 }
+
+pub(super) async fn test_sticky_piston_pane_pulses(test: GameTestContext) -> GameTestResult<()> {
+    test.set_dimensions(20, 6, 4).await?;
+    test.build_floor(19, 3, &Block::STONE).await?;
+    for length in 1..=8i32 {
+        let x = length * 2;
+        test.set_block(&BlockPos::new(x, 1, 1), piston_state(&Block::STICKY_PISTON, Facing::Up))
+            .await?;
+        test.set_block_default(&BlockPos::new(x, 2, 1), &Block::GLASS_PANE)
+            .await?;
+    }
+    for length in 1..=8i32 {
+        test.set_block_default(&BlockPos::new(length * 2, 1, 2), &Block::REDSTONE_BLOCK)
+            .await?;
+    }
+    let mut sequence = test.start_sequence();
+    for length in 1..=8i32 {
+        sequence = sequence.then_idle(1).then_execute(move |test| async move {
+            test.set_block_default(&BlockPos::new(length * 2, 1, 2), &Block::AIR)
+                .await
+        });
+    }
+    sequence
+        .then_idle(30)
+        .then_execute(move |test| async move {
+            let mut report = String::new();
+            for length in 1..=8i32 {
+                let x = length * 2;
+                let base = test.block_state_id(&BlockPos::new(x, 1, 1)).await;
+                let props = StickyPistonLikeProperties::from_state_id(base);
+                let low = Block::from_state_id(test.block_state_id(&BlockPos::new(x, 2, 1)).await);
+                let high = Block::from_state_id(test.block_state_id(&BlockPos::new(x, 3, 1)).await);
+                report.push_str(&format!(
+                    "[pulse {length}: extended={} y2={} y3={}] ",
+                    props.extended, low.name, high.name
+                ));
+            }
+            Err(test.fail(report))
+        })
+        .then_succeed();
+    Ok(())
+}
