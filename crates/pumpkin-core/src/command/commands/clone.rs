@@ -113,11 +113,9 @@ fn resolve_dimension(
         &ERROR_INVALID_DIMENSION,
     )?;
     let dimension_name = dimension_key.identifier.to_string();
-    let worlds = context.server().worlds.load();
-    worlds
-        .iter()
-        .find(|w| w.dimension.minecraft_name == dimension_name)
-        .cloned()
+    context
+        .server()
+        .world_by_key(&dimension_name)
         .ok_or_else(|| {
             ERROR_INVALID_DIMENSION.create_without_context(TextComponent::text(dimension_name))
         })
