@@ -1,4 +1,5 @@
 mod chunk_reload;
+mod respawn;
 mod embedded_stop;
 mod login_and_movement;
 mod peaceful_despawn;
@@ -31,6 +32,7 @@ pub async fn run_bot_tests(
     peaceful_despawn::run_late_peaceful_wither_test(server, &bot1, summary_lines)?;
 
     let mut bot1 = bot1;
+    respawn::run_respawn_test(server, &mut bot1, summary_lines).await?;
     chunk_reload::run_chunk_reload_test(server, &mut bot1, summary_lines).await?;
 
     drop(bot1);
