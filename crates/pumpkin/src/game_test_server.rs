@@ -432,6 +432,7 @@ fn copy_packs(source: Option<&Path>, world_dir: &Path) -> Result<Vec<String>, St
                 ));
             }
             copy_directory(&path, &destination).map_err(|error| error.to_string())?;
+            remove_pack_dimensions(&destination).map_err(|error| error.to_string())?;
             enabled.push(format!("file/{name}"));
         } else if path.extension().is_some_and(|extension| extension == "zip") {
             let name = path
@@ -447,12 +448,29 @@ fn copy_packs(source: Option<&Path>, world_dir: &Path) -> Result<Vec<String>, St
                 ));
             }
             extract_zip(&path, &destination).map_err(|error| error.to_string())?;
+            remove_pack_dimensions(&destination).map_err(|error| error.to_string())?;
             if destination.join("pack.mcmeta").is_file() {
                 enabled.push(format!("file/{name}"));
             }
         }
     }
     Ok(enabled)
+}
+
+/// Vanilla `GameTestServer` ignores the dimensions of data packs: tests always run in its own
+/// flat world.
+fn remove_pack_dimensions(pack: &Path) -> io::Result<()> {
+    let data = pack.join("data");
+    if !data.is_dir() {
+        return Ok(());
+    }
+    for namespace in fs::read_dir(data)? {
+        let dimensions = namespace?.path().join("dimension");
+        if dimensions.is_dir() {
+            fs::remove_dir_all(dimensions)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_flat_dimensions_pack(world_dir: &Path) -> Result<(), String> {

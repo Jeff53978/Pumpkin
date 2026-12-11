@@ -57,6 +57,9 @@ const MAX_CONTACT_BLOCKS: usize = 4096;
 
 // Cell operations and candidate visits allowed in each planning phase.
 const MAX_PLANNING_WORK: usize = 262_144;
+/// Work each entity adds to a large phase. A fixed limit alone turns parallel ticking off for
+/// exactly the crowds that need it, since even an even spread costs work per entity.
+const PLANNING_WORK_PER_ENTITY: usize = 256;
 
 struct PlanningBudget {
     remaining: usize,
@@ -71,6 +74,14 @@ impl Default for PlanningBudget {
 }
 
 impl PlanningBudget {
+    fn for_entities(count: usize) -> Self {
+        Self {
+            remaining: count
+                .saturating_mul(PLANNING_WORK_PER_ENTITY)
+                .max(MAX_PLANNING_WORK),
+        }
+    }
+
     fn spend(&mut self, work: usize) -> Option<()> {
         self.remaining = self.remaining.checked_sub(work)?;
         Some(())
@@ -454,7 +465,7 @@ pub fn resolve(reports: Vec<EntityReach>, config: &EntityIslandsConfig) -> Optio
     }) {
         return None;
     }
-    let mut budget = PlanningBudget::default();
+    let mut budget = PlanningBudget::for_entities(reports.len());
     budget.spend(reports.len())?;
     let mut pushers = Grid::default();
     let mut threats = Grid::default();
@@ -508,7 +519,7 @@ pub(crate) fn prune_block_writes(
     if reaches.iter().any(|reach| reach.global) {
         return Some(());
     }
-    let mut budget = PlanningBudget::default();
+    let mut budget = PlanningBudget::for_entities(reaches.len());
     budget.spend(reaches.len())?;
     let mut candidates = Vec::new();
     let mut contacts = Grid::default();
@@ -722,7 +733,7 @@ pub fn partition(
     if nodes.iter().any(|(_, reach)| reach.global) {
         return None;
     }
-    let mut budget = PlanningBudget::default();
+    let mut budget = PlanningBudget::for_entities(nodes.len() + idle_entities.len());
     budget.spend(nodes.len())?;
     budget.spend(idle_entities.len())?;
     budget.spend(players.len())?;

@@ -137,11 +137,13 @@ pub(super) async fn test_wither_pattern_spawns(test: GameTestContext) -> GameTes
 pub(super) async fn test_iron_farm_villagers_sleep_then_spawn_golem(
     test: GameTestContext,
 ) -> GameTestResult<()> {
-    test.set_dimensions(15, 10, 15).await?;
-    test.build_floor(15, 15, &Block::STONE).await?;
-    for x in 3..=9 {
-        for z in 5..=9 {
-            if (4..=8).contains(&x) && (6..=8).contains(&z) {
+    // A golem may spawn up to eight blocks from a villager. The floor covers all of that, as one
+    // landing outside the structure would go unseen and stop the villagers from making another.
+    test.set_dimensions(25, 10, 25).await?;
+    test.build_floor(25, 25, &Block::STONE).await?;
+    for x in 8..=14 {
+        for z in 10..=14 {
+            if (9..=13).contains(&x) && (11..=13).contains(&z) {
                 continue;
             }
             for y in 1..=2 {
@@ -150,8 +152,8 @@ pub(super) async fn test_iron_farm_villagers_sleep_then_spawn_golem(
             }
         }
     }
-    for x in [4, 6, 8] {
-        for (z, part) in [(7, BedPart::Head), (8, BedPart::Foot)] {
+    for x in [9, 11, 13] {
+        for (z, part) in [(12, BedPart::Head), (13, BedPart::Foot)] {
             let mut bed = BedProperties::default(&Block::WHITE_BED);
             bed.facing = HorizontalFacing::North;
             bed.part = part;
@@ -159,15 +161,15 @@ pub(super) async fn test_iron_farm_villagers_sleep_then_spawn_golem(
                 .await?;
         }
     }
-    test.set_block_default(&BlockPos::new(6, 6, 11), &Block::STONE)
+    test.set_block_default(&BlockPos::new(11, 6, 16), &Block::STONE)
         .await?;
     test.execute_command(&BlockPos::new(0, 1, 0), "time set 13000")
         .await?;
-    for x in [4.5, 6.5, 8.5] {
-        test.spawn_entity("minecraft:villager", Vector3::new(x, 1.0, 6.5))
+    for x in [9.5, 11.5, 13.5] {
+        test.spawn_entity("minecraft:villager", Vector3::new(x, 1.0, 11.5))
             .await?;
     }
-    test.spawn_entity("minecraft:zombie", Vector3::new(6.5, 7.0, 11.5))
+    test.spawn_entity("minecraft:zombie", Vector3::new(11.5, 7.0, 16.5))
         .await?
         .set_no_ai(true)?;
     test.start_sequence()

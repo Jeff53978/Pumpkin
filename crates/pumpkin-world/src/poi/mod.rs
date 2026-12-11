@@ -549,8 +549,10 @@ impl PoiStorage {
     }
 
     fn get_or_load_region(&mut self, rx: i32, rz: i32) -> &mut PoiRegion {
-        let path = self.region_path(rx, rz);
+        let folder = &self.folder;
         self.regions.entry((rx, rz)).or_insert_with(|| {
+            // Only on a miss: villagers look regions up many times each tick.
+            let path = folder.join(format!("r.{rx}.{rz}.mca"));
             PoiRegion::load(&path).unwrap_or_else(|e| {
                 if path.exists() {
                     warn!("Failed to load POI region {}: {}", path.display(), e);
