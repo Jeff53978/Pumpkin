@@ -380,6 +380,19 @@ fn clip_fluid(
     intersects_aabb_with_hit(from, to, world_min, world_max)
 }
 
+/// Blocks whose vanilla visual shape is empty (`TransparentBlock`, `IronBarsBlock`,
+/// `PowderSnowBlock`).
+fn has_empty_visual_shape(block: &Block) -> bool {
+    let name = block.name;
+    name == "glass"
+        || name == "tinted_glass"
+        || name.ends_with("_stained_glass")
+        || name.ends_with("glass_pane")
+        || name.ends_with("_bars")
+        || name.ends_with("copper_grate")
+        || name == "powder_snow"
+}
+
 fn check_block(
     accessor: &(impl BlockAccessor + ?Sized),
     block_pos: &BlockPos,
@@ -390,6 +403,9 @@ fn check_block(
     let state = accessor.get_block_state(block_pos);
 
     let block_hit = match context.block {
+        // Vanilla `getVisualShape` is empty for glass, panes, bars, grates and powder snow:
+        // mobs see through them (villagers spotting a zombie behind glass, for one).
+        ClipBlock::Visual if has_empty_visual_shape(Block::from_state_id(state.id)) => None,
         ClipBlock::Collider | ClipBlock::Visual => clip_block_shapes(
             state.get_block_collision_shapes_at(block_pos),
             state,
@@ -710,6 +726,23 @@ mod tests {
         ));
         assert!(hit_stone.is_hit());
         assert_eq!(hit_stone.block_pos, BlockPos::new(2, 0, 0));
+
+        // Glass does not block sight, only movement.
+        world.set_block(BlockPos::new(2, 0, 0), &Block::GLASS);
+        let through_glass = world.clip(&ClipContext::new(
+            from,
+            to,
+            ClipBlock::Visual,
+            ClipFluid::None,
+        ));
+        assert!(through_glass.is_miss());
+        let glass_collides = world.clip(&ClipContext::new(
+            from,
+            to,
+            ClipBlock::Collider,
+            ClipFluid::None,
+        ));
+        assert!(glass_collides.is_hit());
     }
 }
 
