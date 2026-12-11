@@ -128,7 +128,7 @@ fn execute_in_modifier(context: &CommandContext) -> crate::command::node::Redire
         || Err(ERROR_INVALID_DIMENSION.create_without_context(TextComponent::text(dimension_name))),
         |target_world| {
             let mut source = context.source.as_ref().clone();
-            source.world = Some(target_world.clone());
+            source.world = Some(target_world);
             Ok(vec![Arc::new(source)])
         },
     )
