@@ -50,7 +50,16 @@ impl BlockDirectionExt for BlockDirection {
     }
 }
 
-const SHULKER_HUNTS: &[Hunt] = &[Hunt::new(2, TargetMatch::Type(&EntityType::PLAYER), true)];
+const SHULKER_HUNTS: &[Hunt] = &[
+    Hunt::new(2, TargetMatch::Type(&EntityType::PLAYER), true),
+    // Vanilla `ShulkerDefenseAttackGoal`: a shulker on a team defends it against every
+    // `Enemy`, which is what shulker farms rely on to make shulkers shoot each other.
+    Hunt::new(3, TargetMatch::Enemy, true).gated_by(on_a_team),
+];
+
+fn on_a_team(mob: &dyn Mob) -> bool {
+    mob.get_team_name().is_some()
+}
 
 pub struct ShulkerEntity {
     pub mob_entity: MobEntity,
@@ -102,7 +111,7 @@ impl ShulkerEntity {
                 ),
             );
             hunting::apply(target_selector, &mob_arc.mob_entity, SHULKER_HUNTS);
-            // TODO: search box flattened to 4 along the attach face; ShulkerDefenseAttackGoal at 3.
+            // TODO: search box flattened to 4 along the attach face.
         };
 
         mob_arc
