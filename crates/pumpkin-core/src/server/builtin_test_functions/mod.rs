@@ -26,6 +26,7 @@ mod loot_tables;
 mod note_and_comparators;
 mod pistons;
 mod pistons_extended;
+mod vanilla_parity_regressions;
 mod plants_and_support_blocks;
 mod polar_bear;
 mod rails;
@@ -350,5 +351,21 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:iron_golem_pattern_clears_all_four_blocks", commands_and_entities_extended::test_iron_golem_clears_all_four_pattern_blocks);
         register_test_function("pumpkin:different_item_entities_do_not_merge", commands_and_entities_extended::test_item_entities_different_types_do_not_merge);
         register_test_function("pumpkin:item_entities_stack_up_to_combined_count", commands_and_entities_extended::test_falling_anvil_lands_and_preserves_block);
+
+        // vanilla_parity_regressions
+        register_test_function("pumpkin:sticky_piston_pane_pulses", vanilla_parity_regressions::test_sticky_piston_pane_pulses);
+        register_test_function("pumpkin:squid_needs_two_water_layers", vanilla_parity_regressions::test_squid_needs_two_water_layers);
+        register_test_function("pumpkin:slime_does_not_drag_honey", vanilla_parity_regressions::test_slime_does_not_drag_honey);
+        register_test_function("pumpkin:piston_destroys_dandelion", vanilla_parity_regressions::test_piston_destroys_dandelion);
+        register_test_function("pumpkin:leaves_drop_saplings_without_tool", vanilla_parity_regressions::test_leaves_drop_saplings_without_tool);
+        register_test_function("pumpkin:sticky_piston_pane_pulse_lengths", vanilla_parity_regressions::test_sticky_piston_pane_pulse_lengths);
+        register_test_function("pumpkin:piston_pushes_twelve_blocks", vanilla_parity_regressions::test_piston_pushes_twelve_blocks);
+        register_test_function("pumpkin:piston_cannot_push_thirteen_blocks", vanilla_parity_regressions::test_piston_cannot_push_thirteen_blocks);
+        register_test_function("pumpkin:piston_cannot_push_chest", vanilla_parity_regressions::test_piston_cannot_push_chest);
+        register_test_function("pumpkin:piston_cannot_push_furnace", vanilla_parity_regressions::test_piston_cannot_push_furnace);
+        register_test_function("pumpkin:sticky_piston_pulls_slime_with_attached_block", vanilla_parity_regressions::test_sticky_piston_pulls_slime_with_attached_block);
+        register_test_function("pumpkin:sticky_piston_leaves_glazed_terracotta", vanilla_parity_regressions::test_sticky_piston_leaves_glazed_terracotta);
+        register_test_function("pumpkin:portals_link_to_their_own_nether", vanilla_parity_regressions::test_portals_link_to_their_own_nether);
+        register_test_function("pumpkin:leaves_drop_sticks_without_tool", vanilla_parity_regressions::test_leaves_drop_sticks_without_tool);
     });
 }

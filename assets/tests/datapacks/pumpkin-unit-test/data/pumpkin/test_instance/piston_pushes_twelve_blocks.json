@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:piston_pushes_twelve_blocks",
+  "max_ticks": 60,
+  "setup_ticks": 0
+}

@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:slime_does_not_drag_honey",
+  "max_ticks": 60,
+  "setup_ticks": 0
+}
