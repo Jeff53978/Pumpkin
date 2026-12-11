@@ -56,6 +56,7 @@ pub mod hanging_sign;
 pub mod potent_sulfur;
 pub mod sculk_catalyst;
 pub mod sculk_sensor;
+pub mod vibration;
 pub mod sculk_shrieker;
 pub mod shelf;
 pub mod skull;

@@ -1444,6 +1444,17 @@ impl ServerGameTestWorld {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        // A vanilla chunk only ticks entities once everything within two chunks of it is fully
+        // loaded, so a test never sees ungenerated terrain next to it. The forced chunks'
+        // tickets load those; the test waits tick by tick until they have.
+        for chunk_x in min_chunk_x - 2..=max_chunk_x + 2 {
+            for chunk_z in min_chunk_z - 2..=max_chunk_z + 2 {
+                if !self.world.level.is_chunk_loaded(&Vector2::new(chunk_x, chunk_z)) {
+                    return false;
+                }
+            }
+        }
+
         for chunk_x in min_chunk_x..=max_chunk_x {
             for chunk_z in min_chunk_z..=max_chunk_z {
                 let chunk = Vector2::new(chunk_x, chunk_z);

@@ -14,7 +14,7 @@
 )]
 
 use crate::command::argument_builder::{
-    ArgumentBuilder, RequiredArgumentBuilder, argument, command, literal,
+    ArgumentBuilder, LiteralArgumentBuilder, RequiredArgumentBuilder, argument, command, literal,
 };
 use crate::command::argument_types::argument_type::JavaClientArgumentType;
 use crate::command::argument_types::block_predicate::BlockPredicateArgumentType;
@@ -27,6 +27,7 @@ use crate::command::argument_types::core::string::StringArgumentType;
 use crate::command::argument_types::entity::EntityArgumentType;
 use crate::command::argument_types::entity_anchor::{EntityAnchorArgumentType, EntityAnchorExt};
 use crate::command::argument_types::identifier::IdentifierArgumentType;
+use crate::command::argument_types::item_predicate::{ItemPredicate, ItemPredicateArgumentType};
 use crate::command::argument_types::nbt_path::{NbtPath, NbtPathArgumentType};
 use crate::command::argument_types::objective::ObjectiveArgumentType;
 use crate::command::argument_types::range::{FloatRangeArgumentType, IntRangeArgumentType};
@@ -36,6 +37,7 @@ use crate::command::argument_types::resource_key::{
 };
 use crate::command::argument_types::resource_or_tag::{ResourceOrTag, ResourceOrTagArgument};
 use crate::command::argument_types::score_holder::ScoreHolderArgumentType;
+use crate::command::argument_types::slot::SlotsArgumentType;
 use crate::command::commands::data::{
     BlockDataAccessor, DataAccessor, EntityDataAccessor, StorageDataAccessor,
 };
@@ -49,9 +51,12 @@ use crate::command::node::{
     CommandExecutor, CommandExecutorResult, RedirectModifier, RedirectModifierResult, Redirection,
 };
 use crate::entity::EntityBase;
+use pumpkin_inventory::Inventory;
 use crate::entity::r#type::from_type;
 use crate::world::scoreboard::Scoreboard;
 use crate::world::stopwatches::Stopwatches;
+use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::translation;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::PermissionLvl;
@@ -217,6 +222,134 @@ fn execute_unless_entity_modifier(
     } else {
         Ok(vec![])
     }
+}
+
+/// Vanilla `Entity.getSlot` for the slot ids of `pumpkin_data::slot_ranges`.
+fn entity_slot(entity: &dyn EntityBase, slot: usize) -> Option<ItemStack> {
+    if let Some(item) = entity.get_item_entity() {
+        return (slot == 0).then(|| {
+            item.get_item_stack()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
+    }
+    if let Some(inventory) = entity.get_container_inventory() {
+        return (slot < inventory.size()).then(|| inventory.get_stack(slot));
+    }
+    let equipment = match slot {
+        98 => Some(EquipmentSlot::MAIN_HAND),
+        99 => Some(EquipmentSlot::OFF_HAND),
+        100 => Some(EquipmentSlot::FEET),
+        101 => Some(EquipmentSlot::LEGS),
+        102 => Some(EquipmentSlot::CHEST),
+        103 => Some(EquipmentSlot::HEAD),
+        105 => Some(EquipmentSlot::BODY),
+        106 => Some(EquipmentSlot::SADDLE),
+        _ => None,
+    };
+    if let Some(player) = entity.get_player() {
+        if slot < 36 {
+            return Some(player.inventory().get_stack(slot));
+        }
+        if (200..227).contains(&slot) {
+            return Some(player.ender_chest_inventory.get_stack(slot - 200));
+        }
+    }
+    let living = entity.get_living_entity()?;
+    let equipment = equipment?;
+    if equipment == EquipmentSlot::MAIN_HAND {
+        return Some(living.held_item(entity));
+    }
+    Some(
+        living
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&equipment),
+    )
+}
+
+fn matching_count(stack: &ItemStack, predicate: &ItemPredicate) -> i32 {
+    if !stack.is_empty() && predicate.test(stack) {
+        i32::from(stack.item_count)
+    } else {
+        0
+    }
+}
+
+/// Vanilla `execute if items`: the number of matching items, `None` when there are none.
+fn count_block_items(context: &CommandContext) -> Result<Option<i32>, CommandSyntaxError> {
+    let pos = BlockPosArgumentType::get_block_pos(context, "pos")?;
+    let slots = SlotsArgumentType::get(context, "slots")?;
+    let predicate = ItemPredicateArgumentType::get(context, "item_predicate")?;
+    let inventory = context
+        .source
+        .world
+        .as_ref()
+        .and_then(|world| world.get_block_entity(&pos))
+        .and_then(|block_entity| block_entity.get_inventory())
+        .ok_or_else(|| ERROR_CONDITIONAL_FAILED.create_without_context())?;
+    let count = slots
+        .iter()
+        .filter(|&&slot| slot < inventory.size())
+        .map(|&slot| matching_count(&inventory.get_stack(slot), &predicate))
+        .sum::<i32>();
+    Ok((count > 0).then_some(count))
+}
+
+fn count_entity_items(context: &CommandContext) -> Result<Option<i32>, CommandSyntaxError> {
+    let targets = EntityArgumentType::get_optional_entities(context, "entities")?;
+    let slots = SlotsArgumentType::get(context, "slots")?;
+    let predicate = ItemPredicateArgumentType::get(context, "item_predicate")?;
+    let count = targets
+        .iter()
+        .flat_map(|target| {
+            slots
+                .iter()
+                .filter_map(|&slot| entity_slot(target.as_ref(), slot))
+        })
+        .map(|stack| matching_count(&stack, &predicate))
+        .sum::<i32>();
+    Ok((count > 0).then_some(count))
+}
+
+fn execute_items_modifier(
+    context: &CommandContext,
+    expected: bool,
+    count: fn(&CommandContext) -> Result<Option<i32>, CommandSyntaxError>,
+) -> crate::command::node::RedirectModifierResult {
+    Ok(if count(context)?.is_some() == expected {
+        vec![context.source.clone()]
+    } else {
+        vec![]
+    })
+}
+
+/// The `items (block <pos> | entity <targets>) <slots> <item_predicate>` branch.
+fn items_condition(expected: bool) -> LiteralArgumentBuilder {
+    let leaf = |count: fn(&CommandContext) -> Result<Option<i32>, CommandSyntaxError>| {
+        argument("slots", SlotsArgumentType).then(
+            argument("item_predicate", ItemPredicateArgumentType)
+                .fork(
+                    Redirection::Root,
+                    RedirectModifier::Custom(Arc::new(move |context: &CommandContext| {
+                        execute_items_modifier(context, expected, count)
+                    })),
+                )
+                .executes(NumericConditionalExecutor { expected, count }),
+        )
+    };
+    literal("items")
+        .then(
+            literal("block")
+                .then(argument("pos", BlockPosArgumentType).then(leaf(count_block_items))),
+        )
+        .then(
+            literal("entity").then(
+                argument("entities", EntityArgumentType::Entities).then(leaf(count_entity_items)),
+            ),
+        )
 }
 
 fn execute_align_modifier(
@@ -1253,6 +1386,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         )
         .then(
             literal("if")
+                .then(items_condition(true))
                 .then(
                     literal("entity").then(
                         argument("entities", EntityArgumentType::Entities)
@@ -1464,6 +1598,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         )
         .then(
             literal("unless")
+                .then(items_condition(false))
                 .then(
                     literal("entity").then(
                         argument("entities", EntityArgumentType::Entities)

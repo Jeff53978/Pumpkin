@@ -8,6 +8,7 @@ use crate::block::{
     OnStateReplacedArgs, PathComputationType, PlacedArgs,
 };
 use crate::world::World;
+use crate::world::game_event::{GameEventContext, is_occluded, vibration_allowed};
 use pumpkin_data::block_properties::{
     CalibratedSculkSensorLikeProperties, HorizontalFacing, SculkSensorLikeProperties,
     SculkSensorPhase,
@@ -17,6 +18,7 @@ use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::{Block, BlockDirection, BlockId, BlockState, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
 
@@ -71,7 +73,68 @@ fn get_calibrated_sculk_sensor_input_strength(
 }
 
 impl SculkSensorBlock {
-    pub fn trigger(world: &Arc<World>, pos: &BlockPos, block: &Block, power: u8) {
+    /// Vanilla `getListenerRadius`.
+    fn listener_radius(block: &Block) -> i32 {
+        if block.id == BlockId::CALIBRATED_SCULK_SENSOR {
+            16
+        } else {
+            8
+        }
+    }
+
+    /// Vanilla `VibrationUser.canReceiveVibration` plus the listener's own checks.
+    pub fn hear(
+        world: &World,
+        pos: &BlockPos,
+        event: GameEvent,
+        context: &GameEventContext<'_>,
+        source: Vector3<f64>,
+    ) {
+        let (block, state_id) = world.get_block_and_state_id(pos);
+        if block.id != BlockId::SCULK_SENSOR && block.id != BlockId::CALIBRATED_SCULK_SENSOR {
+            return;
+        }
+        let source_block = BlockPos::floored_v(source);
+        let radius = Self::listener_radius(block);
+        if source_block.squared_distance(pos) > radius * radius
+            || sculk_sensor_phase(block, state_id) != SculkSensorPhase::Inactive
+            || (source_block == *pos
+                && matches!(event, GameEvent::BlockDestroy | GameEvent::BlockPlace))
+            || !vibration_allowed(event, context)
+        {
+            return;
+        }
+        let destination = pos.to_centered_f64();
+        if is_occluded(world, source, destination) {
+            return;
+        }
+        let Some(entity) = world.get_block_entity(pos) else {
+            return;
+        };
+        let distance = (source - destination).length() as f32;
+        let time = world.get_world_age();
+        if let Some(sensor) = entity.as_any().downcast_ref::<SculkSensorBlockEntity>() {
+            sensor.vibration.offer(event, source, distance, time);
+        } else if let Some(sensor) = entity
+            .as_any()
+            .downcast_ref::<CalibratedSculkSensorBlockEntity>()
+        {
+            sensor.vibration.offer(event, source, distance, time);
+        }
+    }
+
+    /// Vanilla `onReceiveVibration`: the signal is weaker the farther the vibration came.
+    pub fn hear_arrived(world: &Arc<World>, pos: &BlockPos, distance: f32, frequency: u8) {
+        let block = world.get_block(pos);
+        if block.id != BlockId::SCULK_SENSOR && block.id != BlockId::CALIBRATED_SCULK_SENSOR {
+            return;
+        }
+        let per_block = 15.0 / f64::from(Self::listener_radius(block));
+        let power = (15 - (per_block * f64::from(distance)).floor() as i32).max(1) as u8;
+        Self::trigger(world, pos, block, power, frequency);
+    }
+
+    pub fn trigger(world: &Arc<World>, pos: &BlockPos, block: &Block, power: u8, frequency: u8) {
         if block.id == BlockId::SCULK_SENSOR {
             let state = world.get_block_state(pos);
             let mut props = SculkSensorLikeProperties::from_state_id(state.id);
@@ -82,7 +145,7 @@ impl SculkSensorBlock {
                     *sensor_be
                         .last_vibration_frequency
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = power as i32;
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = i32::from(frequency);
                 }
 
                 props.sculk_sensor_phase = SculkSensorPhase::Active;
@@ -109,7 +172,7 @@ impl SculkSensorBlock {
                 let calibrated_freq =
                     get_calibrated_sculk_sensor_input_strength(world, pos, props.facing);
 
-                if calibrated_freq > 0 && calibrated_freq != power {
+                if calibrated_freq > 0 && calibrated_freq != frequency {
                     return;
                 }
 
@@ -121,7 +184,7 @@ impl SculkSensorBlock {
                     *cal_be
                         .last_vibration_frequency
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = power as i32;
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = i32::from(frequency);
                 }
 
                 props.sculk_sensor_phase = SculkSensorPhase::Active;

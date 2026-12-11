@@ -22,6 +22,9 @@ pub struct ChunkLoading {
 impl ChunkLoading {
     // pub const FULL_CHUNK_LEVEL: i8 = 33;
     pub const FULL_CHUNK_LEVEL: i8 = 43;
+    /// Vanilla gives a forced chunk the entity ticking level, two below full, so the chunks
+    /// up to two away from it are fully loaded too.
+    pub const FORCED_TICKET_LEVEL: i8 = Self::FULL_CHUNK_LEVEL - 2;
     pub const MAX_LEVEL: i8 = 49; // level 49 will be unloaded.
     fn debug_check_error(&self) -> bool {
         let mut temp = ChunkLevel::default();
@@ -178,20 +181,35 @@ impl ChunkLoading {
         }
     }
 
-    pub fn add_force_ticket(&mut self, pos: ChunkPos) {
-        // debug!("add force ticket at {pos:?}");
+    /// A short load of one chunk, served before the rest. Unlike a force ticket it does not
+    /// pull the neighbouring chunks in.
+    pub fn add_fetch_ticket(&mut self, pos: ChunkPos) {
         self.high_priority.push(pos);
         self.is_priority_dirty = true;
         self.add_ticket(pos, Self::FULL_CHUNK_LEVEL);
     }
 
+    pub fn remove_fetch_ticket(&mut self, pos: ChunkPos) {
+        self.remove_priority_ticket(pos, Self::FULL_CHUNK_LEVEL);
+    }
+
+    pub fn add_force_ticket(&mut self, pos: ChunkPos) {
+        // debug!("add force ticket at {pos:?}");
+        self.high_priority.push(pos);
+        self.is_priority_dirty = true;
+        self.add_ticket(pos, Self::FORCED_TICKET_LEVEL);
+    }
+
     pub fn remove_force_ticket(&mut self, pos: ChunkPos) {
-        // debug!("remove force ticket at {pos:?}");
+        self.remove_priority_ticket(pos, Self::FORCED_TICKET_LEVEL);
+    }
+
+    fn remove_priority_ticket(&mut self, pos: ChunkPos, level: i8) {
         if let Some(index) = self.high_priority.iter().position(|x| *x == pos) {
             self.high_priority.remove(index);
         }
         self.is_priority_dirty = true;
-        self.remove_ticket(pos, Self::FULL_CHUNK_LEVEL);
+        self.remove_ticket(pos, level);
     }
 
     /// A plugin's load ticket: it loads the chunk fully like a force ticket, but without the

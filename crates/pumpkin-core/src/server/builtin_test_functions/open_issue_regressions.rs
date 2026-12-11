@@ -181,11 +181,13 @@ pub(super) async fn test_sculk_sensor_detects_lever(test: GameTestContext) -> Ga
     test.build_floor(8, 5, &Block::STONE).await?;
     test.set_block_default(&BlockPos::new(1, 1, 2), &Block::SCULK_SENSOR)
         .await?;
-    test.spawn_entity("minecraft:zombie", Vector3::new(4.5, 4.0, 2.5))
-        .await?
-        .set_no_ai(true)?;
+    test.set_block_default(&BlockPos::new(5, 1, 2), &Block::LEVER)
+        .await?;
     test.start_sequence()
-        .then_idle(20)
+        .then_idle(5)
+        .then_execute(|test| async move { test.pull_lever(&BlockPos::new(5, 1, 2)).await })
+        // The vibration travels one block a tick.
+        .then_idle(8)
         .then_execute(|test| async move {
             test.execute_command(
                 &BlockPos::new(1, 1, 2),

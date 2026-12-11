@@ -552,6 +552,8 @@ impl EntityBase for BoatEntity {
 
         entity.update_last_pos();
         self.vehicle.tick();
+        // Vanilla `Entity.baseTick` reads the fluids the boat is in before anything uses them.
+        entity.update_fluid_state(caller);
 
         let player_drives = entity
             .passengers

@@ -874,7 +874,7 @@ impl Level {
                 .chunk_loading
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            lock.add_force_ticket(pos);
+            lock.add_fetch_ticket(pos);
             lock.send_change();
         };
 
@@ -887,7 +887,7 @@ impl Level {
                 .chunk_loading
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            lock.remove_force_ticket(pos);
+            lock.remove_fetch_ticket(pos);
             lock.send_change();
         };
 

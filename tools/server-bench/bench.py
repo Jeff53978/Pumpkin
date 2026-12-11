@@ -212,7 +212,7 @@ def flat_platform(server, size):
 def counted(server, selector):
     since = len(server.log)
     server.send(f"execute if entity @e[{selector}]")
-    match, _ = server.wait(r"Test (passed|failed)(?:, count: (\d+))?", since, 120)
+    match, _ = server.wait(r"Test (passed|failed)(?:\D*?Count: (\d+))?", since, 120)
     return int(match[2] or 0)
 
 
@@ -237,7 +237,6 @@ def bench_world(args, folder, results):
             alive = 0
             for count in args.counts:
                 # Spread evenly, so collisions grow with density and not with one pile.
-                since = len(server.log)
                 for index in range(alive, count):
                     x = 4 + (index * 7) % (size - 8)
                     z = 4 + (index * 7 // (size - 8)) * 3 % (size - 8)
@@ -254,7 +253,6 @@ def bench_world(args, folder, results):
                 row["alive"] = counted(server, f"type={kind}")
                 rows[str(count)] = row
                 print(f"  {kind} x{count}: {row}")
-                del since
             results["entities"][kind] = rows
             server.send(f"kill @e[type={kind}]")
             time.sleep(3)
@@ -319,6 +317,105 @@ def bench_generation(args, folder, results):
         results.setdefault("errors", []).extend(server.problems()[:10])
 
 
+def reset_world(folder):
+    for entry in Path(folder).iterdir():
+        if entry.name.startswith("world"):
+            shutil.rmtree(entry)
+
+
+def send_all(server, commands):
+    """Sends many commands and returns once the server has run the last of them."""
+    for index, command in enumerate(commands):
+        server.send(command)
+        if index % 500 == 499:
+            counted(server, "type=player")
+    counted(server, "type=player")
+
+
+def stress_server(args, folder):
+    reset_world(folder)
+    server = Server(args.binary, folder, args.cpus, args.memory)
+    server.started()
+    for rule in ("spawn_mobs false", "advance_time false"):
+        server.send(f"gamerule {rule}")
+    server.send("time set midnight")
+    flat_platform(server, args.area)
+    time.sleep(args.settle)
+    return server
+
+
+def spread(count, side):
+    """`count` positions evenly over a `side` x `side` area."""
+    step = (side - 8) / max(1, int(count ** 0.5) + 1)
+    columns = max(1, int((side - 8) / step))
+    for index in range(count):
+        yield (4 + (index % columns) * step, 4 + (index // columns % columns) * step)
+
+
+ITEMS = ["stone", "dirt", "cobblestone", "oak_log", "iron_ingot", "wheat", "arrow", "bone"]
+
+
+def bench_spread(args, folder, results):
+    """Thousands of dropped items, then mobs on top, over many loaded chunks."""
+    server = stress_server(args, folder)
+    try:
+        rows = results["spread"] = {"chunks": (args.area // 16) ** 2}
+        rows["empty"] = sample(server, args.seconds)
+        send_all(server, (
+            f"summon item {x:.2f} 201 {z:.2f} "
+            f'{{Item:{{id:"minecraft:{ITEMS[i % len(ITEMS)]}",count:1}},Age:-32768,PickupDelay:32767}}'
+            for i, (x, z) in enumerate(spread(args.spread_items, args.area))))
+        time.sleep(args.settle)
+        rows["items"] = sample(server, args.seconds)
+        rows["items"]["alive"] = counted(server, "type=item")
+        print(f"  items: {rows['items']}")
+        kinds = ["zombie", "cow", "villager", "skeleton", "sheep"]
+        send_all(server, (f"summon {kinds[i % len(kinds)]} {x:.2f} 200 {z:.2f}"
+                          for i, (x, z) in enumerate(spread(args.spread_mobs, args.area))))
+        time.sleep(args.settle)
+        rows["items_and_mobs"] = sample(server, args.seconds)
+        print(f"  items and mobs: {rows['items_and_mobs']}")
+        results["spread"]["peak_memory_mb"] = server.memory_mb("memory.peak")
+    finally:
+        server.stop()
+        results.setdefault("errors", []).extend(server.problems()[:10])
+
+
+def bench_tnt(args, folder, results):
+    """A bomber's worth of primed TNT going off over a few seconds."""
+    server = stress_server(args, folder)
+    try:
+        results["tnt"] = {}
+        for count in args.tnt:
+            server.ask(f"fill 0 196 0 {min(args.area, 128) - 1} 199 31 stone", r"filled|No blocks")
+            server.ask(f"fill 0 196 32 {min(args.area, 128) - 1} 199 63 stone", r"filled|No blocks")
+            time.sleep(args.settle)
+            # Frozen while placing, so every run starts the fuses together.
+            server.send("tick freeze")
+            send_all(server, (
+                f"summon tnt {x:.2f} 201 {z:.2f} {{fuse:{20 + i % 40}s}}"
+                for i, (x, z) in enumerate(spread(count, 64))))
+            cpu_start, start = server.cpu_seconds(), time.monotonic()
+            server.send("tick unfreeze")
+            while counted(server, "type=tnt"):
+                if time.monotonic() - start > 600:
+                    raise RuntimeError("the TNT never finished exploding")
+                time.sleep(0.2)
+            row = {"seconds": round(time.monotonic() - start, 2)}
+            # Primed TNT lasts 59 ticks at most, so the last 100 ticks hold every explosion.
+            row.update({f"mspt_{k}": v for k, v in tick_query(server).items()})
+            if cpu_start is not None:
+                row["cpu_seconds"] = round(server.cpu_seconds() - cpu_start, 2)
+            row["items_left"] = counted(server, "type=item")
+            results["tnt"][str(count)] = row
+            print(f"  tnt x{count}: {row}")
+            server.send("kill @e[type=item]")
+            time.sleep(3)
+    finally:
+        server.stop()
+        results.setdefault("errors", []).extend(server.problems()[:10])
+
+
 # --------------------------------------------------------------------------- report
 
 def flatten(value, prefix=""):
@@ -366,12 +463,17 @@ def main():
     parser.add_argument("--counts", default="100,250,500,1000")
     parser.add_argument("--hoppers", type=int, default=500)
     parser.add_argument("--generate", type=int, default=48, help="side of the area in chunks")
-    parser.add_argument("--only", default="startup,world,generation")
+    parser.add_argument("--area", type=int, default=256, help="side of the stress area in blocks")
+    parser.add_argument("--spread-items", type=int, default=5000)
+    parser.add_argument("--spread-mobs", type=int, default=1000)
+    parser.add_argument("--tnt", default="100,500,1000", help="amounts of primed TNT")
+    parser.add_argument("--only", default="startup,world,spread,tnt,generation")
     args = parser.parse_args()
     args.binary = str(Path(args.binary).resolve())
     os.chmod(args.binary, 0o755)
     args.entities = [e for e in args.entities.split(",") if e]
     args.counts = sorted(int(c) for c in args.counts.split(","))
+    args.tnt = sorted(int(c) for c in args.tnt.split(","))
     args.repeat, args.seconds, args.settle = 5, 30, 8
     if args.quick:
         args.repeat, args.seconds, args.settle = 2, 10, 4
@@ -393,6 +495,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pumpkin-bench-") as folder:
         prepare_config(args.binary, folder)
         for name, run in (("startup", bench_startup), ("world", bench_world),
+                          ("spread", bench_spread), ("tnt", bench_tnt),
                           ("generation", bench_generation)):
             if name in args.only.split(","):
                 print(f"[{name}]")

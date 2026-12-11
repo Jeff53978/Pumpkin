@@ -1,11 +1,15 @@
 use super::BlockEntity;
+use super::vibration::PendingVibration;
+use crate::block::blocks::redstone::sculk_sensor::SculkSensorBlock;
+use crate::world::World;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub struct SculkSensorBlockEntity {
     pub position: BlockPos,
     pub last_vibration_frequency: Mutex<i32>,
+    pub vibration: PendingVibration,
 }
 
 impl BlockEntity for SculkSensorBlockEntity {
@@ -25,6 +29,7 @@ impl BlockEntity for SculkSensorBlockEntity {
         Self {
             position,
             last_vibration_frequency: Mutex::new(last_vibration_frequency),
+            vibration: PendingVibration::default(),
         }
     }
 
@@ -43,6 +48,12 @@ impl BlockEntity for SculkSensorBlockEntity {
         Some(nbt)
     }
 
+    fn tick(&self, world: &Arc<World>) {
+        if let Some((distance, frequency)) = self.vibration.tick(world, &self.position) {
+            SculkSensorBlock::hear_arrived(world, &self.position, distance, frequency);
+        }
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -51,10 +62,11 @@ impl BlockEntity for SculkSensorBlockEntity {
 impl SculkSensorBlockEntity {
     pub const ID: &'static str = "minecraft:sculk_sensor";
     #[must_use]
-    pub const fn new(position: BlockPos) -> Self {
+    pub fn new(position: BlockPos) -> Self {
         Self {
             position,
             last_vibration_frequency: Mutex::new(0),
+            vibration: PendingVibration::default(),
         }
     }
 }
