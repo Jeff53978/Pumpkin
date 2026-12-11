@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:xp_add_negative_levels_clamps_to_zero",
+  "max_ticks": 20,
+  "setup_ticks": 0,
+  "required": false
+}

@@ -292,6 +292,10 @@ impl EntitySelectorOption {
                     parser.reader.set_cursor(start);
                     return Err(self.inapplicable_error(parser.reader));
                 }
+                let is_tag = parser.reader.peek() == Some('#');
+                if is_tag {
+                    parser.reader.skip();
+                }
                 let type_start = parser.reader.cursor();
                 while let Some(c) = parser.reader.peek()
                     && Identifier::is_valid_char(c)
@@ -299,6 +303,28 @@ impl EntitySelectorOption {
                     parser.reader.skip();
                 }
                 let string = parser.reader.string()[type_start..parser.reader.cursor()].to_string();
+
+                if is_tag {
+                    let tag = Identifier::parse(&string).ok().map(|id| id.to_string());
+                    let known = tag.as_ref().filter(|tag| {
+                        pumpkin_data::tag::get_tag_ids(
+                            pumpkin_data::tag::RegistryKey::EntityType,
+                            tag,
+                        )
+                        .is_some()
+                    });
+                    return if let Some(tag) = known {
+                        parser.add_predicate(EntitySelectorPredicate::EntityTypeTag(
+                            tag.clone(),
+                            invert,
+                        ));
+                        Ok(())
+                    } else {
+                        parser.reader.set_cursor(start);
+                        Err(TYPE_INVALID_ERROR_TYPE
+                            .create(parser.reader, TextComponent::text(format!("#{string}"))))
+                    };
+                }
 
                 let entity_type = Identifier::parse(&string)
                     .ok()

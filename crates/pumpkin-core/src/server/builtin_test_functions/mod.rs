@@ -26,6 +26,7 @@ mod loot_tables;
 mod note_and_comparators;
 mod pistons;
 mod pistons_extended;
+mod open_issue_regressions;
 mod vanilla_parity_regressions;
 mod plants_and_support_blocks;
 mod polar_bear;
@@ -355,6 +356,15 @@ pub fn ensure_builtin_test_functions_registered() {
         // vanilla_parity_regressions
         register_test_function("pumpkin:sticky_piston_pane_pulses", vanilla_parity_regressions::test_sticky_piston_pane_pulses);
         register_test_function("pumpkin:squid_needs_two_water_layers", vanilla_parity_regressions::test_squid_needs_two_water_layers);
+        register_test_function("pumpkin:water_spreads_seven_blocks", open_issue_regressions::test_water_spreads_seven_blocks);
+        register_test_function("pumpkin:soul_sand_makes_bubble_column", open_issue_regressions::test_soul_sand_makes_bubble_column);
+        register_test_function("pumpkin:xp_add_negative_levels_clamps_to_zero", open_issue_regressions::test_xp_add_negative_levels_clamps_to_zero);
+        register_test_function("pumpkin:data_modify_insert_with_index", open_issue_regressions::test_data_modify_insert_with_index);
+        register_test_function("pumpkin:execute_if_items", open_issue_regressions::test_execute_if_items);
+        register_test_function("pumpkin:selector_type_tag", open_issue_regressions::test_selector_type_tag);
+        register_test_function("pumpkin:unopened_loot_chest_drops_loot", open_issue_regressions::test_unopened_loot_chest_drops_loot);
+        register_test_function("pumpkin:sculk_sensor_detects_lever", open_issue_regressions::test_sculk_sensor_detects_lever);
+        register_test_function("pumpkin:lava_destroys_boat", open_issue_regressions::test_lava_destroys_boat);
         register_test_function("pumpkin:slime_does_not_drag_honey", vanilla_parity_regressions::test_slime_does_not_drag_honey);
         register_test_function("pumpkin:piston_destroys_dandelion", vanilla_parity_regressions::test_piston_destroys_dandelion);
         register_test_function("pumpkin:leaves_drop_saplings_without_tool", vanilla_parity_regressions::test_leaves_drop_saplings_without_tool);

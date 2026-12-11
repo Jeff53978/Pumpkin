@@ -381,6 +381,8 @@ pub enum EntitySelectorPredicate {
     Distance(DoubleBounds, Vector3<f64>),
     /// A predicate to check the entity type. This check can also be inverted.
     EntityType(&'static EntityType, bool),
+    /// A predicate to check that the entity type is in a built-in entity type tag.
+    EntityTypeTag(String, bool),
     /// A predicate to check the entity's name (custom or profile name).
     Name(String, bool),
     /// A predicate to check the entity's scoreboard tags.
@@ -507,6 +509,15 @@ impl EntitySelectorPredicate {
             Self::EntityType(expected_type, invert) => {
                 let actual_type = entity.get_entity().entity_type;
                 (actual_type.id == expected_type.id) ^ invert
+            }
+            Self::EntityTypeTag(tag, invert) => {
+                let actual_type = entity.get_entity().entity_type;
+                let in_tag = pumpkin_data::tag::get_tag_ids(
+                    pumpkin_data::tag::RegistryKey::EntityType,
+                    tag,
+                )
+                .is_some_and(|ids| ids.contains(&actual_type.id));
+                in_tag ^ invert
             }
             Self::Name(expected_name, invert) => {
                 let actual_name = entity_actual_name(entity);

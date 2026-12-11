@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:sculk_sensor_detects_lever",
+  "max_ticks": 80,
+  "setup_ticks": 0,
+  "required": false
+}
