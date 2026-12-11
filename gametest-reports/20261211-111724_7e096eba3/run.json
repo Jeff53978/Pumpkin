@@ -1,0 +1,11 @@
+{
+  "commit": "7e096eba3",
+  "subject": "merge upstream Pumpkin-MC/master up to 08e8db0cd",
+  "when": "2026-12-11 11:17:24",
+  "dirty": false,
+  "total": 268,
+  "failed": 0,
+  "passed": 268,
+  "failing": [],
+  "dir": "20261211-111724_7e096eba3"
+}
