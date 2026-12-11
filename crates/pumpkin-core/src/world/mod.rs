@@ -323,7 +323,6 @@ pub struct World {
     pub(crate) entity_index: Arc<EntityIndex>,
     island_schedule: std::sync::Mutex<entity_islands::Schedule>,
     /// Tick time per entity type of the current tick, for the slow tick warning.
-    entity_tick_profile: std::sync::Mutex<FxHashMap<&'static str, (u32, std::time::Duration)>>,
     /// The world's scoreboard, used for tracking scores, objectives, and display information.
     pub scoreboard: std::sync::Mutex<Scoreboard>,
     /// The world's worldborder, defining the playable area and controlling its expansion or contraction.
@@ -537,7 +536,6 @@ impl World {
             entities: ArcSwap::new(Arc::new(Vec::new())),
             entity_index: Arc::default(),
             island_schedule: std::sync::Mutex::default(),
-            entity_tick_profile: std::sync::Mutex::default(),
             scoreboard: std::sync::Mutex::new(Scoreboard::default()),
             worldborder: std::sync::Mutex::new(Worldborder::new(
                 0.0,
@@ -2130,16 +2128,20 @@ impl World {
         } else {
             None
         };
-        self.entity_tick_profile
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        // One shard for each worker and one for this thread, so that island workers do not
+        // queue on one lock after every entity.
+        let profile_shards: Vec<std::sync::Mutex<FxHashMap<_, (u32, std::time::Duration)>>> =
+            (0..=rayon::current_num_threads())
+                .map(|_| std::sync::Mutex::default())
+                .collect();
         let timed_tick = |entity: &dyn EntityBase| {
             let started = std::time::Instant::now();
             tick_entity(entity, server);
             let elapsed = started.elapsed();
-            let mut profile = self
-                .entity_tick_profile
+            let shard = rayon::current_thread_index()
+                .unwrap_or(profile_shards.len() - 1)
+                .min(profile_shards.len() - 1);
+            let mut profile = profile_shards[shard]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let slot = profile
@@ -2331,12 +2333,18 @@ impl World {
         }
         if total_elapsed >= std::time::Duration::from_millis(100) && should_log_slow_tick_warning()
         {
-            let mut heaviest: Vec<_> = self
-                .entity_tick_profile
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .map(|(name, (count, time))| (*name, *count, *time))
+            let mut totals = FxHashMap::<_, (u32, std::time::Duration)>::default();
+            for shard in &profile_shards {
+                let shard = shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (name, (count, time)) in shard.iter() {
+                    let total = totals.entry(*name).or_default();
+                    total.0 += count;
+                    total.1 += *time;
+                }
+            }
+            let mut heaviest: Vec<_> = totals
+                .into_iter()
+                .map(|(name, (count, time))| (name, count, time))
                 .collect();
             heaviest.sort_by_key(|(_, _, time)| std::cmp::Reverse(*time));
             heaviest.truncate(4);
