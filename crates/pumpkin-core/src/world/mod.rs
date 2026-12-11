@@ -550,6 +550,7 @@ impl World {
         }
         chunk_loading.send_change();
         drop(chunk_loading);
+        let scoreboard = Scoreboard::load(&level.level_folder.dim_folder);
 
         Self {
             uuid: Uuid::new_v4(),
@@ -559,7 +560,7 @@ impl World {
             entities: ArcSwap::new(Arc::new(Vec::new())),
             entity_index: Arc::default(),
             island_schedule: std::sync::Mutex::default(),
-            scoreboard: std::sync::Mutex::new(Scoreboard::default()),
+            scoreboard: std::sync::Mutex::new(scoreboard),
             worldborder: std::sync::Mutex::new(Worldborder::new(
                 0.0,
                 0.0,
@@ -9339,9 +9340,24 @@ impl World {
         }
     }
 
+    async fn save_scoreboard(&self) {
+        let data = self
+            .scoreboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_nbt();
+        let folder = self.level.level_folder.dim_folder.clone();
+        match tokio::task::spawn_blocking(move || Scoreboard::write(&folder, data)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!("Failed to save the scoreboard: {error}"),
+            Err(error) => warn!("Failed to save the scoreboard: {error}"),
+        }
+    }
+
     pub async fn save(&self) {
         self.save_forced_chunks().await;
         self.save_raids().await;
+        self.save_scoreboard().await;
         let entities = self.entities.load_full();
         self.save_entities_by_chunk(&entities, self.level.live_entity_chunk_positions(), false)
             .await;

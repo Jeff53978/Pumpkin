@@ -1328,6 +1328,292 @@ impl BedrockScoreboardBuilder {
     }
 }
 
+/// Saving and loading, so objectives, scores and teams (and so the mobs that joined a team)
+/// outlive a restart. Kept next to the world's other data as `data/minecraft/scoreboard.dat`.
+mod persist {
+    use std::path::Path;
+
+    use pumpkin_data::scoreboard::ScoreboardDisplaySlot;
+    use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
+    use pumpkin_protocol::{codec::var_int::VarInt, java::client::play::RenderType};
+    use pumpkin_util::text::{TextComponent, color::NamedColor};
+    use tracing::warn;
+
+    use super::{
+        CollisionRule, NameTagVisibility, Scoreboard, ScoreboardObjective, ScoreboardScore, Team,
+    };
+
+    const FILE: &str = "scoreboard.dat";
+
+    const SLOTS: [ScoreboardDisplaySlot; 19] = [
+        ScoreboardDisplaySlot::List,
+        ScoreboardDisplaySlot::Sidebar,
+        ScoreboardDisplaySlot::BelowName,
+        ScoreboardDisplaySlot::TeamBlack,
+        ScoreboardDisplaySlot::TeamDarkBlue,
+        ScoreboardDisplaySlot::TeamDarkGreen,
+        ScoreboardDisplaySlot::TeamDarkAqua,
+        ScoreboardDisplaySlot::TeamDarkRed,
+        ScoreboardDisplaySlot::TeamDarkPurple,
+        ScoreboardDisplaySlot::TeamGold,
+        ScoreboardDisplaySlot::TeamGray,
+        ScoreboardDisplaySlot::TeamDarkGray,
+        ScoreboardDisplaySlot::TeamBlue,
+        ScoreboardDisplaySlot::TeamGreen,
+        ScoreboardDisplaySlot::TeamAqua,
+        ScoreboardDisplaySlot::TeamRed,
+        ScoreboardDisplaySlot::TeamLightPurple,
+        ScoreboardDisplaySlot::TeamYellow,
+        ScoreboardDisplaySlot::TeamWhite,
+    ];
+
+    fn text_to_string(text: &TextComponent) -> String {
+        serde_json::to_string(text).unwrap_or_default()
+    }
+
+    fn text_from(compound: &NbtCompound, key: &str, fallback: &str) -> TextComponent {
+        compound
+            .get_string(key)
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_else(|| TextComponent::text(fallback.to_string()))
+    }
+
+    fn color_name(color: NamedColor) -> String {
+        serde_json::to_value(color)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "white".to_string())
+    }
+
+    fn visibility(name: &str) -> NameTagVisibility {
+        match name {
+            "never" => NameTagVisibility::Never,
+            "hideForOtherTeams" => NameTagVisibility::HideForOtherTeams,
+            "hideForOwnTeam" => NameTagVisibility::HideForOwnTeam,
+            _ => NameTagVisibility::Always,
+        }
+    }
+
+    fn collision(name: &str) -> CollisionRule {
+        match name {
+            "never" => CollisionRule::Never,
+            "pushOtherTeams" => CollisionRule::PushOtherTeams,
+            "pushOwnTeam" => CollisionRule::PushOwnTeam,
+            _ => CollisionRule::Always,
+        }
+    }
+
+    impl Scoreboard {
+        #[must_use]
+        pub fn to_nbt(&self) -> NbtCompound {
+            let mut data = NbtCompound::new();
+            let objectives = self
+                .objectives
+                .values()
+                .map(|o| {
+                    let mut c = NbtCompound::new();
+                    c.put_string("Name", o.name.clone());
+                    c.put_string("CriteriaName", o.criterion.clone());
+                    c.put_string("DisplayName", text_to_string(&o.display_name));
+                    let render = match o.render_type {
+                        RenderType::Integer => "integer",
+                        RenderType::Hearts => "hearts",
+                    };
+                    c.put_string("RenderType", render.to_string());
+                    NbtTag::Compound(c)
+                })
+                .collect();
+            data.put_list("Objectives", objectives);
+
+            let scores = self
+                .scores
+                .values()
+                .flat_map(|by_objective| by_objective.values())
+                .map(|s| {
+                    let mut c = NbtCompound::new();
+                    c.put_string("Name", s.entity_name.clone());
+                    c.put_string("Objective", s.objective_name.clone());
+                    c.put_int("Score", s.value.0);
+                    c.put_bool("Locked", s.locked);
+                    if let Some(name) = &s.display_name {
+                        c.put_string("display", text_to_string(name));
+                    }
+                    NbtTag::Compound(c)
+                })
+                .collect();
+            data.put_list("PlayerScores", scores);
+
+            let teams = self
+                .teams
+                .values()
+                .map(|t| {
+                    let mut c = NbtCompound::new();
+                    c.put_string("Name", t.name.clone());
+                    c.put_string("DisplayName", text_to_string(&t.display_name));
+                    c.put_string("TeamColor", color_name(t.color));
+                    c.put_bool("AllowFriendlyFire", t.is_allow_friendly_fire());
+                    c.put_bool("SeeFriendlyInvisibles", t.can_see_friendly_invisibles());
+                    c.put_string("NameTagVisibility", t.nametag_visibility.to_str().to_string());
+                    c.put_string("CollisionRule", t.collision_rule.to_str().to_string());
+                    c.put_string("MemberNamePrefix", text_to_string(&t.player_prefix));
+                    c.put_string("MemberNameSuffix", text_to_string(&t.player_suffix));
+                    c.put_list(
+                        "Players",
+                        t.players.iter().map(|p| NbtTag::String(p.as_str().into())).collect(),
+                    );
+                    NbtTag::Compound(c)
+                })
+                .collect();
+            data.put_list("Teams", teams);
+
+            let mut slots = NbtCompound::new();
+            for (i, slot) in SLOTS.iter().enumerate() {
+                if let Some(name) = self.display_slots.get(slot) {
+                    slots.put_string(&format!("slot_{i}"), name.clone());
+                }
+            }
+            data.put_compound("DisplaySlots", slots);
+            data
+        }
+
+        #[must_use]
+        pub fn from_nbt(data: &NbtCompound) -> Self {
+            let mut board = Self::default();
+            let compounds = |key: &str| {
+                data.get_list(key)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|tag| match tag {
+                        NbtTag::Compound(c) => Some(c.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for c in compounds("Objectives") {
+                let Some(name) = c.get_string("Name").map(str::to_string) else {
+                    continue;
+                };
+                let render_type = if c.get_string("RenderType") == Some("hearts") {
+                    RenderType::Hearts
+                } else {
+                    RenderType::Integer
+                };
+                let objective = ScoreboardObjective::new(
+                    name.clone(),
+                    text_from(&c, "DisplayName", &name),
+                    render_type,
+                    None,
+                    c.get_string("CriteriaName").unwrap_or("dummy"),
+                );
+                board.objectives.insert(name, objective);
+            }
+            for c in compounds("PlayerScores") {
+                let (Some(entity), Some(objective)) = (c.get_string("Name"), c.get_string("Objective"))
+                else {
+                    continue;
+                };
+                if !board.objectives.contains_key(objective) {
+                    continue;
+                }
+                let mut score = ScoreboardScore::new(
+                    entity,
+                    objective,
+                    VarInt(c.get_int("Score").unwrap_or(0)),
+                    c.get_string("display")
+                        .and_then(|json| serde_json::from_str(json).ok()),
+                    None,
+                );
+                score.locked = c.get_bool("Locked").unwrap_or(true);
+                // keyed by objective, then by score holder
+                board
+                    .scores
+                    .entry(objective.to_string())
+                    .or_default()
+                    .insert(entity.to_string(), score);
+            }
+            for c in compounds("Teams") {
+                let Some(name) = c.get_string("Name").map(str::to_string) else {
+                    continue;
+                };
+                let mut options = 0;
+                if c.get_bool("AllowFriendlyFire").unwrap_or(true) {
+                    options |= Team::ALLOW_FRIENDLY_FIRE;
+                }
+                if c.get_bool("SeeFriendlyInvisibles").unwrap_or(true) {
+                    options |= Team::SEE_FRIENDLY_INVISIBLES;
+                }
+                let color = c
+                    .get_string("TeamColor")
+                    .and_then(|n| serde_json::from_value(serde_json::Value::String(n.to_string())).ok())
+                    .unwrap_or(NamedColor::White);
+                let players = c
+                    .get_list("Players")
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|tag| match tag {
+                        NbtTag::String(p) => Some(p.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                let team = Team {
+                    display_name: text_from(&c, "DisplayName", &name),
+                    options,
+                    nametag_visibility: visibility(c.get_string("NameTagVisibility").unwrap_or("")),
+                    collision_rule: collision(c.get_string("CollisionRule").unwrap_or("")),
+                    color,
+                    player_prefix: text_from(&c, "MemberNamePrefix", ""),
+                    player_suffix: text_from(&c, "MemberNameSuffix", ""),
+                    players,
+                    name: name.clone(),
+                };
+                board.teams.insert(name, team);
+            }
+            if let Some(slots) = data.get_compound("DisplaySlots") {
+                for (i, slot) in SLOTS.iter().enumerate() {
+                    if let Some(name) = slots.get_string(&format!("slot_{i}"))
+                        && board.objectives.contains_key(name)
+                    {
+                        board.display_slots.insert(*slot, name.to_string());
+                    }
+                }
+            }
+            board
+        }
+
+        /// Reads the scoreboard saved in `dimension_folder`, or an empty one.
+        #[must_use]
+        pub fn load(dimension_folder: &Path) -> Self {
+            let path = pumpkin_world::world_info::data_files::minecraft_data_dir(dimension_folder)
+                .join(FILE);
+            let Ok(file) = std::fs::File::open(&path) else {
+                return Self::default();
+            };
+            match pumpkin_nbt::nbt_compress::read_gzip_compound_tag(std::io::BufReader::new(file)) {
+                Ok(root) => root.get_compound("data").map(Self::from_nbt).unwrap_or_default(),
+                Err(error) => {
+                    warn!("Failed to read {}: {error}", path.display());
+                    Self::default()
+                }
+            }
+        }
+
+        /// Writes `data` (from [`Self::to_nbt`]) to `dimension_folder`.
+        pub fn write(dimension_folder: &Path, data: NbtCompound) -> std::io::Result<()> {
+            let dir =
+                pumpkin_world::world_info::data_files::ensure_minecraft_data_dir(dimension_folder)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let mut root = NbtCompound::new();
+            root.put_compound("data", data);
+            let tmp = dir.join(format!("{FILE}.tmp"));
+            let file = std::fs::File::create(&tmp)?;
+            pumpkin_nbt::nbt_compress::write_gzip_compound_tag(root, file)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            std::fs::rename(tmp, dir.join(FILE))
+        }
+    }
+
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -1508,5 +1794,58 @@ mod tests {
             })
             .collect();
         assert_eq!(slots, ["list"]);
+    }
+
+    #[test]
+    fn scoreboard_survives_save_and_load() {
+        let mut board = Scoreboard::default();
+        board.objectives.insert(
+            "kills".to_string(),
+            ScoreboardObjective::new(
+                "kills",
+                TextComponent::text("Kills"),
+                RenderType::Hearts,
+                None,
+                "dummy",
+            ),
+        );
+        board.scores.entry("kills".to_string()).or_default().insert(
+            "Steve".to_string(),
+            ScoreboardScore::new("Steve", "kills", VarInt(7), None, None),
+        );
+        board
+            .display_slots
+            .insert(ScoreboardDisplaySlot::Sidebar, "kills".to_string());
+        board.teams.insert(
+            "guards".to_string(),
+            Team {
+                name: "guards".to_string(),
+                display_name: TextComponent::text("Guards"),
+                options: Team::SEE_FRIENDLY_INVISIBLES,
+                nametag_visibility: NameTagVisibility::HideForOtherTeams,
+                collision_rule: CollisionRule::PushOwnTeam,
+                color: NamedColor::Gold,
+                player_prefix: TextComponent::text("["),
+                player_suffix: TextComponent::text("]"),
+                players: vec!["0-0-0-0-1".to_string(), "Alex".to_string()],
+            },
+        );
+
+        let loaded = Scoreboard::from_nbt(&board.to_nbt());
+        let objective = loaded.get_objective("kills").expect("objective");
+        assert_eq!(objective.render_type, RenderType::Hearts);
+        assert_eq!(loaded.get_score_value("Steve", "kills"), Some(7));
+        assert_eq!(
+            loaded.get_display_objective(ScoreboardDisplaySlot::Sidebar),
+            Some("kills")
+        );
+        let team = loaded.get_entity_team("0-0-0-0-1").expect("team");
+        assert_eq!(team.name, "guards");
+        assert_eq!(team.color, NamedColor::Gold);
+        assert!(!team.is_allow_friendly_fire());
+        assert!(team.can_see_friendly_invisibles());
+        assert_eq!(team.nametag_visibility, NameTagVisibility::HideForOtherTeams);
+        assert_eq!(team.collision_rule, CollisionRule::PushOwnTeam);
+        assert_eq!(team.players.len(), 2);
     }
 }
