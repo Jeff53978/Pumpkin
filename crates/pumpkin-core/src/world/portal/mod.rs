@@ -43,6 +43,44 @@ pub enum PortalType {
 }
 
 impl PortalType {
+    /// Loads the chunks around the exit while the entity still waits in the portal, so the
+    /// teleport itself does not wait for chunk generation.
+    pub fn prewarm_destination(
+        &self,
+        current_level: &World,
+        dest_world: &Arc<World>,
+        entity_pos: Vector3<f64>,
+    ) {
+        if !matches!(self, Self::Nether) {
+            return;
+        }
+        let scale = current_level.dimension.coordinate_scale / dest_world.dimension.coordinate_scale;
+        let (x, z) = {
+            let worldborder = dest_world
+                .worldborder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            worldborder.clamp_block(
+                (entity_pos.x * scale).floor() as i32,
+                (entity_pos.z * scale).floor() as i32,
+            )
+        };
+        let center = Vector2::new(x >> 4, z >> 4);
+        let Some(server) = dest_world.server.upgrade() else {
+            return;
+        };
+        let dest_world = dest_world.clone();
+        server.spawn_task(async move {
+            futures::future::join_all((-2..=2).flat_map(|dx| {
+                let level = &dest_world.level;
+                (-2..=2).map(move |dz| {
+                    level.get_or_fetch_chunk(Vector2::new(center.x + dx, center.y + dz), |_| ())
+                })
+            }))
+            .await;
+        });
+    }
+
     pub fn get_portal_transition_time(
         &self,
         current_world: &World,
