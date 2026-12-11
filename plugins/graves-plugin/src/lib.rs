@@ -52,6 +52,8 @@ use config::{Config, Cost, Icon};
 
 const PLUGIN_NAME: &str = "universal-graves";
 const MAIN_SLOTS: u8 = 36;
+/// Main inventory, armor and off hand slots of the player inventory.
+const INVENTORY_SLOTS: u8 = 41;
 /// `Inventory.INVENTORY_SIZE`: boots, leggings, chest plate and helmet follow the main slots.
 const SLOT_BOOTS: i32 = 36;
 const SLOT_LEGGINGS: i32 = 37;
@@ -1465,7 +1467,7 @@ fn compass_grave_id(stack: &ItemStack) -> Option<u64> {
 /// The compasses that point at a grave that is gone.
 fn remove_compasses(server: &Server, id: u64) {
     for player in server.get_all_players() {
-        for slot in 0..MAIN_SLOTS {
+        for slot in 0..INVENTORY_SLOTS {
             if let Some(stack) = player.get_inventory_item(slot)
                 && compass_grave_id(&stack) == Some(id)
             {
@@ -1475,7 +1477,24 @@ fn remove_compasses(server: &Server, id: u64) {
     }
 }
 
+/// Takes the compasses of graves that no longer exist out of a player's inventory, for graves
+/// that were removed while the owner was offline.
+fn remove_stale_compasses(shared: &Shared, player: &Player) {
+    for slot in 0..INVENTORY_SLOTS {
+        let Some(stack) = player.get_inventory_item(slot) else {
+            continue;
+        };
+        let Some(id) = compass_grave_id(&stack) else {
+            continue;
+        };
+        if !shared.state().saved.graves.iter().any(|grave| grave.id == id) {
+            player.set_inventory_item(slot, None);
+        }
+    }
+}
+
 fn give_compass_if_needed(shared: &Shared, player: &Player) {
+    remove_stale_compasses(shared, player);
     let config = shared.config();
     if !config.interactions.give_death_compass {
         return;
