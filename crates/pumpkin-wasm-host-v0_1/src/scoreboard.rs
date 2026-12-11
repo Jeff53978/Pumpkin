@@ -382,7 +382,7 @@ impl scoreboard::HostScoreboard for PluginHostState {
                     .scoreboard
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .add_team(world.as_ref(), team);
+                    .create_or_update_team(world.as_ref(), team);
             }
             ScoreboardProvider::Player(player) => {
                 let mut custom_guard = player

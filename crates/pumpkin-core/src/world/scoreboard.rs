@@ -492,6 +492,27 @@ impl Scoreboard {
         self.add_team(target, team);
     }
 
+    /// Creates `team`, or, when a team of that name exists (saved scoreboards bring back
+    /// the teams a plugin makes at every start), applies its settings and keeps the members.
+    pub fn create_or_update_team(&mut self, target: &impl ScoreboardTarget, mut team: Team) {
+        let Some(existing) = self.teams.get(&team.name) else {
+            self.add_team(target, team);
+            return;
+        };
+        let new_members: Vec<String> = team
+            .players
+            .iter()
+            .filter(|player| !existing.players.contains(player))
+            .cloned()
+            .collect();
+        team.players.clone_from(&existing.players);
+        let name = team.name.clone();
+        self.update_team(target, team);
+        for member in new_members {
+            self.add_player_to_team(target, &name, member);
+        }
+    }
+
     pub fn update_team(&mut self, target: &impl ScoreboardTarget, team: Team) {
         if !self.teams.contains_key(&team.name) {
             warn!("Tried to update Team which does not exist, {}", team.name);
