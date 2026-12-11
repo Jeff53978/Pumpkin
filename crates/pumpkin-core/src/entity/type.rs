@@ -750,8 +750,18 @@ pub fn check_spawn_rules(
     if id == EntityType::COD.id || id == EntityType::PUFFERFISH.id || id == EntityType::SALMON.id {
         return mob::MobEntity::check_surface_water_animal_spawn_rules(world, pos);
     }
-    if id == EntityType::DOLPHIN.id || id == EntityType::SQUID.id {
+    if id == EntityType::DOLPHIN.id {
         return mob::MobEntity::check_surface_ageable_water_creature_spawn_rules(world, pos);
+    }
+    // Squid.checkSquidSpawnRules
+    if id == EntityType::SQUID.id {
+        let sea_level = world.world().sea_level;
+        return pos.0.y >= sea_level - 13
+            && pos.0.y <= sea_level
+            && world
+                .get_fluid(&pos.down())
+                .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER)
+            && world.get_block(&pos.up()) == &pumpkin_data::Block::WATER;
     }
     if id == EntityType::TROPICAL_FISH.id {
         let biome = world.get_biome(pos);
