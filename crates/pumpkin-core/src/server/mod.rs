@@ -858,6 +858,31 @@ impl Server {
     /// You still have to spawn the `Player` in a `World` to let them join and make them visible.
     /// The world called `name` in `dimension`, loading it if it is a world made through
     /// `create_world` that is not loaded yet. `None` if there is no such world.
+    /// The world a dimension key names in commands: `minecraft:overworld` and the other vanilla
+    /// keys name the main worlds, `pumpkin:<folder>` names a plugin world (its client level key).
+    #[must_use]
+    pub fn world_by_key(&self, key: &str) -> Option<Arc<World>> {
+        let worlds = self.worlds.load();
+        worlds
+            .iter()
+            .find(|world| world.client_level_name().as_deref() == Some(key))
+            .or_else(|| {
+                worlds.iter().find(|world| {
+                    world.dimension.minecraft_name == key && world.client_level_name().is_none()
+                })
+            })
+            .or_else(|| worlds.iter().find(|world| world.dimension.minecraft_name == key))
+            .cloned()
+    }
+
+    /// The command key of `world`, the inverse of [`Self::world_by_key`].
+    #[must_use]
+    pub fn world_key(world: &World) -> String {
+        world
+            .client_level_name()
+            .unwrap_or_else(|| world.dimension.minecraft_name.to_string())
+    }
+
     pub fn find_or_load_world(
         self: &Arc<Self>,
         name: &str,
