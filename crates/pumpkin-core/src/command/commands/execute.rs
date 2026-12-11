@@ -23,6 +23,7 @@ use crate::command::argument_types::coordinates::block_pos::BlockPosArgumentType
 use crate::command::argument_types::coordinates::rotation::RotationArgumentType;
 use crate::command::argument_types::coordinates::swizzle::SwizzleArgumentType;
 use crate::command::argument_types::coordinates::vec3::Vec3ArgumentType;
+use crate::command::argument_types::core::double::DoubleArgumentType;
 use crate::command::argument_types::core::string::StringArgumentType;
 use crate::command::argument_types::entity::EntityArgumentType;
 use crate::command::argument_types::entity_anchor::{EntityAnchorArgumentType, EntityAnchorExt};
@@ -39,7 +40,7 @@ use crate::command::argument_types::resource_or_tag::{ResourceOrTag, ResourceOrT
 use crate::command::argument_types::score_holder::ScoreHolderArgumentType;
 use crate::command::argument_types::slot::SlotsArgumentType;
 use crate::command::commands::data::{
-    BlockDataAccessor, DataAccessor, EntityDataAccessor, StorageDataAccessor,
+    BlockDataAccessor, DataAccessor, EntityDataAccessor, StorageDataAccessor, TargetKind,
 };
 use crate::command::context::command_context::CommandContext;
 use crate::command::errors::command_syntax_error::CommandSyntaxError;
@@ -1239,6 +1240,181 @@ fn execute_on_passengers_modifier(
 }
 
 #[allow(clippy::too_many_lines)]
+/// Writes the result (or success flag) of the commands that run below an `execute store`.
+struct StoreCallback {
+    use_result: bool,
+    store: Box<dyn Fn(i32) + Send + Sync>,
+}
+
+impl pumpkin_command::source::ReturnValueCallable for StoreCallback {
+    fn call(&self, value: pumpkin_command::source::ReturnValue) {
+        let number = if self.use_result {
+            value.result_value()
+        } else {
+            i32::from(value.success_value())
+        };
+        (self.store)(number);
+    }
+}
+
+fn with_store_callback(
+    context: &CommandContext,
+    use_result: bool,
+    store: Box<dyn Fn(i32) + Send + Sync>,
+) -> crate::command::node::RedirectModifierResult {
+    let callback: pumpkin_command::source::ReturnValueCallback =
+        Arc::new(StoreCallback { use_result, store });
+    let source = context.source.as_ref().clone().merge_command_result_taker(
+        &crate::command::context::command_source::ResultValueTaker(vec![callback]),
+    );
+    Ok(vec![Arc::new(source)])
+}
+
+fn execute_store_score_modifier(
+    context: &CommandContext,
+    use_result: bool,
+) -> crate::command::node::RedirectModifierResult {
+    let holders = ScoreHolderArgumentType::get_score_holders(context, "targets")?;
+    let objective = ObjectiveArgumentType::get(context, "objective")?.to_string();
+    let world = context.world().clone();
+    ObjectiveArgumentType::writable_objective_or_error(
+        &world
+            .scoreboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        &objective,
+    )?;
+    let names: Vec<String> = holders.iter().map(|holder| holder.name.clone()).collect();
+    with_store_callback(
+        context,
+        use_result,
+        Box::new(move |value| {
+            let mut scoreboard = world
+                .scoreboard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for name in &names {
+                scoreboard.set_score_value(&world, name.clone(), objective.clone(), value);
+            }
+        }),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum StoreNumberType {
+    Byte,
+    Short,
+    Int,
+    Long,
+    Float,
+    Double,
+}
+
+impl StoreNumberType {
+    #[allow(clippy::cast_possible_truncation)]
+    const fn tag(self, value: f64) -> NbtTag {
+        match self {
+            Self::Byte => NbtTag::Byte(value as i32 as i8),
+            Self::Short => NbtTag::Short(value as i32 as i16),
+            Self::Int => NbtTag::Int(value as i32),
+            Self::Long => NbtTag::Long(value as i64),
+            Self::Float => NbtTag::Float(value as f32),
+            Self::Double => NbtTag::Double(value),
+        }
+    }
+}
+
+fn execute_store_data_modifier(
+    context: &CommandContext,
+    use_result: bool,
+    target_kind: TargetKind,
+    number_type: StoreNumberType,
+) -> crate::command::node::RedirectModifierResult {
+    let accessor: Arc<dyn DataAccessor> = Arc::from(target_kind.access(context, "target")?);
+    let path = context.get_argument::<NbtPath>("path")?.clone();
+    let scale = DoubleArgumentType::get(context, "scale")?;
+    with_store_callback(
+        context,
+        use_result,
+        Box::new(move |value| {
+            let Ok(data) = accessor.get_data() else {
+                return;
+            };
+            let mut root = NbtTag::Compound(data);
+            if path
+                .set(&mut root, number_type.tag(f64::from(value) * scale))
+                .is_err()
+            {
+                return;
+            }
+            if let NbtTag::Compound(updated) = root {
+                let _ = accessor.set_data(&updated);
+            }
+        }),
+    )
+}
+
+fn store_data_branch(
+    use_result: bool,
+    name: &'static str,
+    target_kind: TargetKind,
+    target: crate::command::argument_builder::RequiredArgumentBuilder,
+) -> crate::command::argument_builder::LiteralArgumentBuilder {
+    let mut types = literal(name);
+    let mut path = argument("path", NbtPathArgumentType);
+    for (type_name, number_type) in [
+        ("byte", StoreNumberType::Byte),
+        ("short", StoreNumberType::Short),
+        ("int", StoreNumberType::Int),
+        ("long", StoreNumberType::Long),
+        ("float", StoreNumberType::Float),
+        ("double", StoreNumberType::Double),
+    ] {
+        path = path.then(literal(type_name).then(
+            argument("scale", DoubleArgumentType::any()).redirect_with_modifier(
+                Redirection::Root,
+                RedirectModifier::Custom(Arc::new(move |context| {
+                    execute_store_data_modifier(context, use_result, target_kind, number_type)
+                })),
+            ),
+        ));
+    }
+    types = types.then(target.then(path));
+    types
+}
+
+fn store_branch(use_result: bool) -> crate::command::argument_builder::LiteralArgumentBuilder {
+    literal(if use_result { "result" } else { "success" })
+        .then(
+            literal("score").then(argument("targets", ScoreHolderArgumentType::Multiple).then(
+                argument("objective", ObjectiveArgumentType).redirect_with_modifier(
+                    Redirection::Root,
+                    RedirectModifier::Custom(Arc::new(move |context| {
+                        execute_store_score_modifier(context, use_result)
+                    })),
+                ),
+            )),
+        )
+        .then(store_data_branch(
+            use_result,
+            "entity",
+            TargetKind::Entity,
+            argument("target", EntityArgumentType::Entity),
+        ))
+        .then(store_data_branch(
+            use_result,
+            "block",
+            TargetKind::Block,
+            argument("target", BlockPosArgumentType),
+        ))
+        .then(store_data_branch(
+            use_result,
+            "storage",
+            TargetKind::Storage,
+            argument("target", IdentifierArgumentType),
+        ))
+}
+
 pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistry) {
     registry.register_permission_or_panic(Permission::new(
         PERMISSION,
@@ -1249,6 +1425,11 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
     let builder = command("execute", DESCRIPTION)
         .requires(PERMISSION)
         .then(literal("run").redirect(Redirection::Root))
+        .then(
+            literal("store")
+                .then(store_branch(true))
+                .then(store_branch(false)),
+        )
         .then(
             literal("as").then(argument("targets", EntityArgumentType::Entities).fork(
                 Redirection::Root,
