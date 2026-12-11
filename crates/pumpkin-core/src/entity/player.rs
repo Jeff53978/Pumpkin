@@ -5226,9 +5226,14 @@ impl Player {
                 .await;
             level.clean_entity_chunks(&entity_chunks_to_clean);
         }
-        for chunk in &chunks_to_clean {
-            self.send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y))
-                .await;
+        // Only called before a world change: a Java client drops every chunk on `CRespawn`, so
+        // a forget packet per watched chunk (thousands at a high view distance) only stalls it.
+        // Bedrock keeps its chunks when the dimension id stays the same.
+        if matches!(self.client.as_ref(), ClientPlatform::Bedrock(_)) {
+            for chunk in &chunks_to_clean {
+                self.send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y))
+                    .await;
+            }
         }
 
         self.watched_section.store(Cylindrical::new(
