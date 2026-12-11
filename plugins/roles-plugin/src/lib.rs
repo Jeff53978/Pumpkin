@@ -42,6 +42,8 @@ const LAYOUT_REFRESH_TICKS: u64 = 10;
 /// TAB's skin cache entry for `mineskin:37e93c8e12cd426cb28fce31969e0674`.
 const LAYOUT_DEFAULT_SKIN_VALUE: &str = "ewogICJ0aW1lc3RhbXAiIDogMTY0NDcwNTExNjQ2OCwKICAicHJvZmlsZUlkIiA6ICJmZDQ3Y2I4YjgzNjQ0YmY3YWIyYmUxODZkYjI1ZmMwZCIsCiAgInByb2ZpbGVOYW1lIiA6ICJDVUNGTDEyIiwKICAic2lnbmF0dXJlUmVxdWlyZWQiIDogdHJ1ZSwKICAidGV4dHVyZXMiIDogewogICAgIlNLSU4iIDogewogICAgICAidXJsIiA6ICJodHRwOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2ZmOWJiOWU1NjEyNWM4MjI3Yjk0YmJkYTlmNmUwZjg2MjkzMWMyMjkyNTViYThmMTIwNWQxM2M0NGMxYmI1NjEiCiAgICB9CiAgfQp9";
 const LAYOUT_DEFAULT_SKIN_SIGNATURE: &str = "D24yzbg+aBETxe5e+acQR8xJwBkhf8+CdkNYi1ufu3NgXk6YK67dIij8o3QtMx/y3rR6xupRq7bKHUGGgkw+joCC/mtG6yDdLbD32s//VAhA+VVDbIQq/CJrJ8oYarerElTjOF08zxQCw8n97cfI10gkoZvdTDouRfTfQYIIo6vvG9kTGyAJv7mIriTvxE/nwP3m6WlwRmtKWOqDhiMRNoWwo9btCp5JTZR9HVFaZdsNQvh6gUmjBqHoKtr/xWOVveEhQ5mc8WZh0dAiiC3Astfr0VIx7HW1+xNu+Z7xvRMgbZ+SbKuRwotW2KHCN+BDymTbiQ3GBljjXDjwFao0sBHQ24DjafWQcuEEWNsDnhDHtmG3tKdvGQbZ1bYhh97EjRYKXG+eZKMrFGG4jr9oCg0JD3JMBc88Z0mJWyKzPF9B+klFocmrFBF/UgkQnzkNShfkpC6RjUfCymrnAFAoV6XBcznbKQzyKKAMeNE3LPFZ3iS2Tygbrqo2Sjmq9zGpjva04RxWHJ1oeKzROQkge0z96AOO7ChTFTXqnNnAjdkfW2TjK7pSIwS0vMGsUgm1C/amzMpZdJuI0FXFEzz1jhFi5cdwHXSQY1gVpa4VTLNQvu1xgcnbOVJaV0Ty+AebI2s6CLt6OcpI3QKY+KPlITuwj5HydMiQvfYldhiHPjc=";
+/// Ticks after joining at which the nametag team is sent again.
+const NAMETAG_RESEND_DELAYS: [u64; 3] = [10, 40, 120];
 const TEAM_PREFIX: &str = "role_";
 const MAX_ROLE_NAME_LENGTH: usize = 16;
 
@@ -375,6 +377,8 @@ struct State {
     applied: HashMap<String, Vec<String>>,
     tick: u64,
     layouts: layout::Layouts,
+    /// Players whose nametag team is sent again at the given tick after they joined.
+    pending_nametags: HashMap<String, Vec<u64>>,
 }
 
 struct Shared {
@@ -466,9 +470,8 @@ fn apply(server: &Server, state: &mut State, player: &Player) {
     let team = team_name(&role_name);
     for world in server.get_all_worlds() {
         let scoreboard = world.get_scoreboard();
-        if scoreboard.get_player_team(&name).as_deref() != Some(team.as_str()) {
-            scoreboard.add_player_to_team(&team, &name);
-        }
+        // Always resend: a joining client may not have processed the team packets yet.
+        scoreboard.add_player_to_team(&team, &name);
     }
 
     player.set_tab_list_name(Some(legacy(&tab_name(state, &id, &name))));
@@ -583,6 +586,7 @@ impl Plugin for RolesPlugin {
                 applied: HashMap::new(),
                 tick: 0,
                 layouts: layout::Layouts::default(),
+                pending_nametags: HashMap::new(),
             }),
         });
         shared.load();
@@ -640,6 +644,11 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         sync_teams(&server, &state.config, &state.data);
         apply(&server, &mut state, &event.player);
         update_tab(&server, &state, &event.player);
+        let tick = state.tick;
+        state.pending_nametags.insert(
+            event.player.get_id().to_string(),
+            NAMETAG_RESEND_DELAYS.iter().map(|delay| tick + delay).collect(),
+        );
         event
     }
 }
@@ -656,6 +665,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
         let nodes = {
             let mut state = self.0.state();
             state.layouts.forget(&id);
+            state.pending_nametags.remove(&id);
             state.applied.remove(&id).unwrap_or_default()
         };
         for node in nodes {
@@ -758,6 +768,7 @@ impl EventHandler<ServerTickEndEvent> for TabHandler {
     ) -> EventData<ServerTickEndEvent> {
         let mut state = self.0.state();
         state.tick += 1;
+        resend_nametags(&server, &mut state);
         if state.tick.is_multiple_of(LAYOUT_REFRESH_TICKS) {
             refresh_layout(&server, &mut state);
         }
@@ -771,6 +782,30 @@ impl EventHandler<ServerTickEndEvent> for TabHandler {
             update_tab(&server, &state, &player);
         }
         event
+    }
+}
+
+/// Sends the nametag team of freshly joined players again once their client is in the world.
+fn resend_nametags(server: &Server, state: &mut State) {
+    if state.pending_nametags.is_empty() {
+        return;
+    }
+    let tick = state.tick;
+    let mut due = Vec::new();
+    state.pending_nametags.retain(|id, ticks| {
+        if ticks.iter().any(|at| *at <= tick) {
+            due.push(id.clone());
+            ticks.retain(|at| *at > tick);
+        }
+        !ticks.is_empty()
+    });
+    if due.is_empty() {
+        return;
+    }
+    for player in server.get_all_players() {
+        if due.contains(&player.get_id().to_string()) {
+            apply(server, state, &player);
+        }
     }
 }
 
