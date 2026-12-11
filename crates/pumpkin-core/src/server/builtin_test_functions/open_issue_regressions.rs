@@ -38,11 +38,8 @@ pub(super) async fn test_soul_sand_makes_bubble_column(
         }
     }
     for y in 2..=4 {
-        test.execute_command(
-            &BlockPos::new(2, y, 2),
-            "setblock ~ ~ ~ minecraft:water",
-        )
-        .await?;
+        test.execute_command(&BlockPos::new(2, y, 2), "setblock ~ ~ ~ minecraft:water")
+            .await?;
     }
     test.execute_command(
         &BlockPos::new(2, 1, 2),
@@ -167,9 +164,12 @@ pub(super) async fn test_unopened_loot_chest_drops_loot(
     test.start_sequence()
         .then_idle(3)
         .then_execute(|test| async move {
-            test.execute_command(&ORIGIN, "execute if entity @e[type=minecraft:item,distance=..4]")
-                .await
-                .map(|_| ())
+            test.execute_command(
+                &ORIGIN,
+                "execute if entity @e[type=minecraft:item,distance=..4]",
+            )
+            .await
+            .map(|_| ())
         })
         .then_succeed();
     Ok(())

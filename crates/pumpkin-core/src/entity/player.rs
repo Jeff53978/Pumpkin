@@ -2368,12 +2368,15 @@ impl Player {
     }
 
     fn main_world_name(&self) -> String {
-        self.world().server.upgrade().map_or_else(String::new, |server| {
-            server
-                .get_world_from_dimension(&Dimension::OVERWORLD)
-                .get_world_name()
-                .to_string()
-        })
+        self.world()
+            .server
+            .upgrade()
+            .map_or_else(String::new, |server| {
+                server
+                    .get_world_from_dimension(&Dimension::OVERWORLD)
+                    .get_world_name()
+                    .to_string()
+            })
     }
 
     /// Makes the respawn point of the survival world that `world` belongs to the current one,

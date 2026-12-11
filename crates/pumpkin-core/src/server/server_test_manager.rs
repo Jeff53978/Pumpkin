@@ -1449,7 +1449,11 @@ impl ServerGameTestWorld {
         // tickets load those; the test waits tick by tick until they have.
         for chunk_x in min_chunk_x - 2..=max_chunk_x + 2 {
             for chunk_z in min_chunk_z - 2..=max_chunk_z + 2 {
-                if !self.world.level.is_chunk_loaded(&Vector2::new(chunk_x, chunk_z)) {
+                if !self
+                    .world
+                    .level
+                    .is_chunk_loaded(&Vector2::new(chunk_x, chunk_z))
+                {
                     return false;
                 }
             }
@@ -2206,6 +2210,18 @@ mod tests {
             .loaded_chunks
             .insert(chunk, ChunkData::empty_sync(0, 0));
         world.level.spawn_entity_generation(chunk);
+        // Ready also needs everything within two chunks, which this world never generates.
+        for x in -2..=2 {
+            for z in -2..=2 {
+                let neighbor = Vector2::new(x, z);
+                if neighbor != chunk {
+                    world
+                        .level
+                        .loaded_chunks
+                        .insert(neighbor, ChunkData::empty_sync(x, z));
+                }
+            }
+        }
 
         let adapter = ServerGameTestWorld {
             world: world.clone(),
@@ -2223,10 +2239,10 @@ mod tests {
             }
         })
         .await?;
-        assert!(world.level.clean_memory().is_empty());
+        assert!(!world.level.clean_memory().contains(&chunk));
 
         drop(adapter);
-        assert_eq!(world.level.clean_memory(), vec![chunk]);
+        assert!(world.level.clean_memory().contains(&chunk));
         world.level.shutdown().await;
         Ok(())
     }

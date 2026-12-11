@@ -94,10 +94,7 @@ fn bed_has_sleeper(poi_level: &World, poi_pos: BlockPos) -> bool {
     sleeping_entity
         || poi_level.players.load().iter().any(|player| {
             player.get_entity().pose.load() == EntityPose::Sleeping
-                && player
-                    .position()
-                    .squared_distance_to_vec(&poi_pos.to_f64())
-                    < 9.0
+                && player.position().squared_distance_to_vec(&poi_pos.to_f64()) < 9.0
         })
 }
 

@@ -12,6 +12,7 @@ use crate::pumpkin::plugin::common::Position as WitPosition;
 use crate::pumpkin::plugin::game_rules::{
     GameRule as WitGameRule, GameRuleValue as WitGameRuleValue,
 };
+use crate::pumpkin::plugin::item_stack::ItemStack as WitHostItemStack;
 use crate::pumpkin::plugin::world::{
     Block as WitBlock, BlockDirection as WitBlockDirection, BlockEntityType,
     BlockFlags as WitBlockFlags, BlockPos as WitBlockPos, BlockState as WitBlockState,
@@ -21,7 +22,6 @@ use crate::pumpkin::plugin::world::{
     RayTraceEntityResult as WitRayTraceEntityResult, WorldBorder as WitWorldBorder,
     WorldSpawnLocation as WitWorldSpawnLocation,
 };
-use crate::pumpkin::plugin::item_stack::ItemStack as WitHostItemStack;
 use crate::pumpkin::{self, plugin::world::World};
 use pumpkin_core::block::entities::banner::BannerBlockEntity as InternalBannerBlockEntity;
 use pumpkin_core::block::entities::barrel::BarrelBlockEntity as InternalBarrelBlockEntity;

@@ -3703,7 +3703,7 @@ impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
             if let Some(game_mode) = entry.game_mode {
                 flags |= PlayerInfoFlags::UPDATE_GAME_MODE;
                 actions.push(PlayerAction::UpdateGameMode(VarInt(
-                    from_wasm_game_mode(game_mode) as i32
+                    from_wasm_game_mode(game_mode) as i32,
                 )));
             }
             if let Some(listed) = entry.listed {
@@ -3748,9 +3748,7 @@ impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
             return Err(wasmtime::Error::msg("Not a java player"));
         };
         let ids: Vec<uuid::Uuid> = ids.iter().map(Uuid::from_wit).collect();
-        client.try_send_packet(&pumpkin_protocol::java::client::play::CRemovePlayerInfo::new(
-            &ids,
-        ));
+        client.try_send_packet(&pumpkin_protocol::java::client::play::CRemovePlayerInfo::new(&ids));
         Ok(())
     }
 

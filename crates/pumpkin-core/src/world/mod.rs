@@ -322,7 +322,6 @@ pub struct World {
     pub entities: ArcSwap<Vec<Arc<dyn EntityBase>>>,
     pub(crate) entity_index: Arc<EntityIndex>,
     island_schedule: std::sync::Mutex<entity_islands::Schedule>,
-    /// Tick time per entity type of the current tick, for the slow tick warning.
     /// The world's scoreboard, used for tracking scores, objectives, and display information.
     pub scoreboard: std::sync::Mutex<Scoreboard>,
     /// The world's worldborder, defining the playable area and controlling its expansion or contraction.
@@ -2130,10 +2129,10 @@ impl World {
         };
         // One shard for each worker and one for this thread, so that island workers do not
         // queue on one lock after every entity.
-        let profile_shards: Vec<std::sync::Mutex<FxHashMap<_, (u32, std::time::Duration)>>> =
-            (0..=rayon::current_num_threads())
-                .map(|_| std::sync::Mutex::default())
-                .collect();
+        let profile_shards: Vec<std::sync::Mutex<FxHashMap<_, (u32, std::time::Duration)>>> = (0
+            ..=rayon::current_num_threads())
+            .map(|_| std::sync::Mutex::default())
+            .collect();
         let timed_tick = |entity: &dyn EntityBase| {
             let started = std::time::Instant::now();
             tick_entity(entity, server);
@@ -2176,10 +2175,14 @@ impl World {
             // A late switch to Peaceful can require removals with unbounded effects.
             // Skip the mob's turn. Other entities can still find, damage, or kill it
             // before the serial discard runs.
+            // Large islands get a job each, since they start first. Thousands of lone entities
+            // share jobs, as one each costs more to hand out than to tick.
+            let islands_per_job =
+                (islands.islands.len() / (rayon::current_num_threads() * 32)).max(1);
             let mut deferred: Vec<_> = islands
                 .islands
                 .par_iter()
-                .with_max_len(1)
+                .with_max_len(islands_per_job)
                 .flat_map_iter(|island| {
                     let mut deferred = Vec::new();
                     for &index in island {
@@ -2303,6 +2306,10 @@ impl World {
         self.flush_comparator_updates(&block_entities);
         let block_entity_elapsed = t_be.elapsed();
 
+        // Explosions and other changes by entities queue light after the schedule above. Start it
+        // now, so it runs between ticks rather than inside the next tick's flush.
+        pumpkin_world::lighting::DynamicLightEngine::schedule_updates(&self.level);
+
         self.level
             .chunk_loading
             .lock()
@@ -2335,7 +2342,9 @@ impl World {
         {
             let mut totals = FxHashMap::<_, (u32, std::time::Duration)>::default();
             for shard in &profile_shards {
-                let shard = shard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let shard = shard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for (name, (count, time)) in shard.iter() {
                     let total = totals.entry(*name).or_default();
                     total.0 += count;

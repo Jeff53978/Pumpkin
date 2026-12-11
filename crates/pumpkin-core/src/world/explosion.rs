@@ -808,10 +808,9 @@ impl<'a> Explosion<'a> {
                     Some(knockback)
                 };
                 if let Some(knockback) = knockback {
-                    if entity_base
-                        .get_player()
-                        .is_some_and(|player| matches!(player.client.as_ref(), ClientPlatform::Java(_)))
-                    {
+                    if entity_base.get_player().is_some_and(|player| {
+                        matches!(player.client.as_ref(), ClientPlatform::Java(_))
+                    }) {
                         // The client adds it to its own motion; a set-motion packet would replace that
                         // motion and drop all but the last of several simultaneous explosions.
                         if let Ok(mut hit) = self.player_knockback.lock() {

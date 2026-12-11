@@ -3,8 +3,8 @@ use crate::{
     server::Server,
 };
 use crossbeam::atomic::AtomicCell;
-use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_data::item_stack::ItemStack;
+use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage};
 use std::sync::Arc;
@@ -240,7 +240,9 @@ impl ServerPlayerData {
                 continue;
             };
             if let Some(stack) = ItemStack::read_item_stack(compound)
-                && let Some(entry) = usize::try_from(slot).ok().and_then(|slot| items.get_mut(slot))
+                && let Some(entry) = usize::try_from(slot)
+                    .ok()
+                    .and_then(|slot| items.get_mut(slot))
             {
                 *entry = stack;
             }

@@ -51,13 +51,13 @@ use crate::command::node::{
     CommandExecutor, CommandExecutorResult, RedirectModifier, RedirectModifierResult, Redirection,
 };
 use crate::entity::EntityBase;
-use pumpkin_inventory::Inventory;
 use crate::entity::r#type::from_type;
 use crate::world::scoreboard::Scoreboard;
 use crate::world::stopwatches::Stopwatches;
 use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::translation;
+use pumpkin_inventory::Inventory;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::identifier::Identifier;
@@ -288,7 +288,7 @@ fn count_block_items(context: &CommandContext) -> Result<Option<i32>, CommandSyn
         .world
         .as_ref()
         .and_then(|world| world.get_block_entity(&pos))
-        .and_then(|block_entity| block_entity.get_inventory())
+        .and_then(crate::block::entities::BlockEntity::get_inventory)
         .ok_or_else(|| ERROR_CONDITIONAL_FAILED.create_without_context())?;
     let count = slots
         .iter()
@@ -345,11 +345,9 @@ fn items_condition(expected: bool) -> LiteralArgumentBuilder {
             literal("block")
                 .then(argument("pos", BlockPosArgumentType).then(leaf(count_block_items))),
         )
-        .then(
-            literal("entity").then(
-                argument("entities", EntityArgumentType::Entities).then(leaf(count_entity_items)),
-            ),
-        )
+        .then(literal("entity").then(
+            argument("entities", EntityArgumentType::Entities).then(leaf(count_entity_items)),
+        ))
 }
 
 fn execute_align_modifier(

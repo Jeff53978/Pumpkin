@@ -573,7 +573,10 @@ impl EntityBase for BoatEntity {
         entity.tick_block_collisions(caller);
         entity.tick_block_collisions(caller);
         // Vanilla `Entity.baseTick` runs `lavaHurt` for every entity in lava.
-        if entity.touching_lava.load(std::sync::atomic::Ordering::SeqCst) && !entity.is_fire_immune()
+        if entity
+            .touching_lava
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && !entity.is_fire_immune()
         {
             caller.set_on_fire_for(15.0);
             caller.damage(caller, 4.0, DamageType::LAVA);

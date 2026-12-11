@@ -1677,9 +1677,12 @@ impl Mob for VillagerEntity {
                 .sleeping_pos
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bed);
-            self.get_entity().set_pose(pumpkin_data::entity::EntityPose::Sleeping);
             self.get_entity()
-                .set_synced_data(pumpkin_data::tracked_data::villager::SLEEPING_POS_ID, Some(bed));
+                .set_pose(pumpkin_data::entity::EntityPose::Sleeping);
+            self.get_entity().set_synced_data(
+                pumpkin_data::tracked_data::villager::SLEEPING_POS_ID,
+                Some(bed),
+            );
         }
         if let Some(food) = nbt.get_int("FoodLevel") {
             self.food_level.store(food, Ordering::Relaxed);

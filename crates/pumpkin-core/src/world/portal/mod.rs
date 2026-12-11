@@ -54,7 +54,8 @@ impl PortalType {
         if !matches!(self, Self::Nether) {
             return;
         }
-        let scale = current_level.dimension.coordinate_scale / dest_world.dimension.coordinate_scale;
+        let scale =
+            current_level.dimension.coordinate_scale / dest_world.dimension.coordinate_scale;
         let (x, z) = {
             let worldborder = dest_world
                 .worldborder

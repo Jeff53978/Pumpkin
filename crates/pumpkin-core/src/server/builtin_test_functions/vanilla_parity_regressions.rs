@@ -35,7 +35,8 @@ pub(super) async fn test_sticky_piston_pane_pulses(test: GameTestContext) -> Gam
             })
             .then_idle(10)
             .then_execute(move |test| async move {
-                test.assert_block_present(&pushed, &Block::GLASS_PANE).await?;
+                test.assert_block_present(&pushed, &Block::GLASS_PANE)
+                    .await?;
                 test.set_block_default(&power, &Block::AIR).await
             })
             .then_idle(10)
@@ -49,9 +50,7 @@ pub(super) async fn test_sticky_piston_pane_pulses(test: GameTestContext) -> Gam
 }
 
 /// `Squid.checkSquidSpawnRules` needs water above the spawn position, so one layer never works.
-pub(super) async fn test_squid_needs_two_water_layers(
-    test: GameTestContext,
-) -> GameTestResult<()> {
+pub(super) async fn test_squid_needs_two_water_layers(test: GameTestContext) -> GameTestResult<()> {
     test.set_dimensions(5, 5, 5).await?;
     test.build_floor(5, 5, &Block::STONE).await?;
     let world = server_world(&test)?;
@@ -265,7 +264,10 @@ pub(super) async fn test_portals_link_to_their_own_nether(
         "lobby nether is a nether",
     )?;
     test.assert_true(
-        !std::sync::Arc::ptr_eq(&lobby_nether, &server.get_world_from_dimension(&Dimension::THE_NETHER)),
+        !std::sync::Arc::ptr_eq(
+            &lobby_nether,
+            &server.get_world_from_dimension(&Dimension::THE_NETHER),
+        ),
         "lobby nether is not the survival nether",
     )?;
     let back = server.get_linked_world(&lobby_nether, &Dimension::OVERWORLD);
@@ -324,7 +326,12 @@ pub(super) async fn test_leaves_drop_sticks_without_tool(
             for expected in 1..=80 {
                 // 1000 leaves at 2% average 20 sticks, 1.5 per drop; any count from 5 to 80 fits.
                 if test
-                    .assert_item_entity_count("minecraft:stick", &BlockPos::new(5, 5, 5), 12.0, expected)
+                    .assert_item_entity_count(
+                        "minecraft:stick",
+                        &BlockPos::new(5, 5, 5),
+                        12.0,
+                        expected,
+                    )
                     .await
                     .is_ok()
                 {
@@ -358,15 +365,15 @@ pub(super) async fn test_sticky_piston_pane_pulse_lengths(
     test.set_block_default(&pane, &Block::GLASS_PANE).await?;
 
     let mut sequence = test.start_sequence();
-    for length in [5_u32, 6, 8, 12] {
+    for length in [5u32, 6, 8, 12] {
         sequence = sequence
             .then_execute(move |test| async move {
                 test.set_block_default(&power, &Block::REDSTONE_BLOCK).await
             })
             .then_idle(length)
-            .then_execute(move |test| async move {
-                test.set_block_default(&power, &Block::AIR).await
-            })
+            .then_execute(
+                move |test| async move { test.set_block_default(&power, &Block::AIR).await },
+            )
             .then_idle(10)
             .then_execute(move |test| async move {
                 test.assert_block_present(&pane, &Block::GLASS_PANE).await?;

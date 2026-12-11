@@ -69,20 +69,26 @@ impl<'a> Access<'a> {
     }
 
     /// Vanilla `LightEngine.getChunk`.
-    fn chunk(&mut self, chunk_pos: Vector2<i32>) -> Option<SyncChunk> {
-        for (pos, chunk) in self.cache.iter().flatten() {
-            if *pos == chunk_pos {
-                return chunk.clone();
-            }
-        }
-        let chunk = self
-            .level
-            .loaded_chunks
-            .get(&chunk_pos)
-            .map(|chunk| chunk.value().clone());
-        self.cache[1] = self.cache[0].take();
-        self.cache[0] = Some((chunk_pos, chunk.clone()));
-        chunk
+    /// Borrowed from the cache: this runs for every block touched, too often to count references.
+    fn chunk(&mut self, chunk_pos: Vector2<i32>) -> Option<&SyncChunk> {
+        let hit = |entry: &Option<(Vector2<i32>, Option<SyncChunk>)>| {
+            entry.as_ref().is_some_and(|(pos, _)| *pos == chunk_pos)
+        };
+        let slot = if hit(&self.cache[0]) {
+            0
+        } else if hit(&self.cache[1]) {
+            1
+        } else {
+            let chunk = self
+                .level
+                .loaded_chunks
+                .get(&chunk_pos)
+                .map(|chunk| chunk.value().clone());
+            self.cache[1] = self.cache[0].take();
+            self.cache[0] = Some((chunk_pos, chunk));
+            0
+        };
+        self.cache[slot].as_ref()?.1.as_ref()
     }
 
     /// Vanilla `getState`: blocks in unloaded chunks act as bedrock (`None`).

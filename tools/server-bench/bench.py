@@ -386,14 +386,18 @@ def bench_tnt(args, folder, results):
     server = stress_server(args, folder)
     try:
         results["tnt"] = {}
+        # In the middle of the loaded area: blasts throw TNT far, and TNT that lands outside
+        # stops ticking, which would measure something else.
+        corner = max(args.area // 2 - 32, 0)
         for count in args.tnt:
-            server.ask(f"fill 0 196 0 {min(args.area, 128) - 1} 199 31 stone", r"filled|No blocks")
-            server.ask(f"fill 0 196 32 {min(args.area, 128) - 1} 199 63 stone", r"filled|No blocks")
+            for z in (corner, corner + 32):
+                server.ask(f"fill {corner} 196 {z} {corner + 63} 199 {z + 31} stone",
+                           r"filled|No blocks")
             time.sleep(args.settle)
             # Frozen while placing, so every run starts the fuses together.
             server.send("tick freeze")
             send_all(server, (
-                f"summon tnt {x:.2f} 201 {z:.2f} {{fuse:{20 + i % 40}s}}"
+                f"summon tnt {corner + x:.2f} 201 {corner + z:.2f} {{fuse:{20 + i % 40}s}}"
                 for i, (x, z) in enumerate(spread(count, 64))))
             cpu_start, start = server.cpu_seconds(), time.monotonic()
             server.send("tick unfreeze")

@@ -840,10 +840,9 @@ impl BlockRegistry {
 
         // A bed also fills the block its head goes in.
         if buildable && placed_block.has_tag(&pumpkin_data::tag::Block::MINECRAFT_BEDS) {
-            let facing = pumpkin_data::block_properties::WhiteBedLikeProperties::from_state_id(
-                new_state,
-            )
-            .facing;
+            let facing =
+                pumpkin_data::block_properties::WhiteBedLikeProperties::from_state_id(new_state)
+                    .facing;
             let head_pos = final_block_pos.offset(facing.to_offset());
             for shape in state.get_block_collision_shapes_at(&head_pos) {
                 if Self::has_blocking_entity_in_box(world.as_ref(), &shape.at_pos(head_pos)) {

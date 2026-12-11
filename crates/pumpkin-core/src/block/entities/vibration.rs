@@ -4,7 +4,9 @@ use std::sync::Mutex;
 
 use pumpkin_data::game_event::{GameEvent, PositionSourceType};
 use pumpkin_data::particle::Particle;
-use pumpkin_protocol::{codec::var_int::VarInt, java::client::play::CParticle, ser::NetworkWriteExt};
+use pumpkin_protocol::{
+    codec::var_int::VarInt, java::client::play::CParticle, ser::NetworkWriteExt,
+};
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 
 use crate::world::World;
@@ -33,7 +35,10 @@ impl PendingVibration {
     /// the higher frequency. Nothing is heard while one is already travelling.
     pub fn offer(&self, event: GameEvent, source: Vector3<f64>, distance: f32, time: i64) {
         let frequency = event.vibration_frequency();
-        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.current.is_some() {
             return;
         }
@@ -56,7 +61,10 @@ impl PendingVibration {
 
     /// Advances one tick. Returns the distance and frequency of a vibration that just arrived.
     pub fn tick(&self, world: &World, sensor: &BlockPos) -> Option<(f32, u8)> {
-        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.current.is_none()
             && let Some((vibration, source, tick)) = state.candidate
             && tick < world.get_world_age()

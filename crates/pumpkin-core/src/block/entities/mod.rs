@@ -56,7 +56,6 @@ pub mod hanging_sign;
 pub mod potent_sulfur;
 pub mod sculk_catalyst;
 pub mod sculk_sensor;
-pub mod vibration;
 pub mod sculk_shrieker;
 pub mod shelf;
 pub mod skull;
@@ -65,6 +64,7 @@ pub mod test_block;
 pub mod test_instance_block;
 pub mod trial_spawner;
 pub mod vault;
+pub mod vibration;
 
 pub use furnace_like_block_entity::ExperienceContainer;
 pub use pumpkin_inventory::PropertyDelegate;

@@ -544,10 +544,6 @@ impl PoiStorage {
         (chunk_x >> 5, chunk_z >> 5)
     }
 
-    fn region_path(&self, rx: i32, rz: i32) -> PathBuf {
-        self.folder.join(format!("r.{rx}.{rz}.mca"))
-    }
-
     fn get_or_load_region(&mut self, rx: i32, rz: i32) -> &mut PoiRegion {
         let folder = &self.folder;
         self.regions.entry((rx, rz)).or_insert_with(|| {

@@ -512,11 +512,9 @@ impl EntitySelectorPredicate {
             }
             Self::EntityTypeTag(tag, invert) => {
                 let actual_type = entity.get_entity().entity_type;
-                let in_tag = pumpkin_data::tag::get_tag_ids(
-                    pumpkin_data::tag::RegistryKey::EntityType,
-                    tag,
-                )
-                .is_some_and(|ids| ids.contains(&actual_type.id));
+                let in_tag =
+                    pumpkin_data::tag::get_tag_ids(pumpkin_data::tag::RegistryKey::EntityType, tag)
+                        .is_some_and(|ids| ids.contains(&actual_type.id));
                 in_tag ^ invert
             }
             Self::Name(expected_name, invert) => {
