@@ -293,14 +293,55 @@ impl ShulkerEntity {
         false
     }
 
-    pub fn on_shulker_damage(&self) {
+    /// Vanilla `Shulker.hurtServer` aftermath: teleport when badly hurt, otherwise a hit by a
+    /// shulker bullet may duplicate the shulker.
+    pub fn on_shulker_damage(&self, source: Option<&dyn EntityBase>) {
         let living = &self.mob_entity.living_entity;
         let health = living.health.load();
         let max = living.get_max_health();
 
         if health < max * 0.5 && rand::rng().random_range(0..4) == 0 {
             self.teleport_somewhere();
+        } else if source
+            .is_some_and(|source| source.get_entity().entity_type == &EntityType::SHULKER_BULLET)
+        {
+            self.hit_by_shulker_bullet();
         }
+    }
+
+    /// Vanilla `Shulker.hitByShulkerBullet`: an open shulker teleports away and leaves a clone
+    /// behind, less likely the more shulkers are already around.
+    fn hit_by_shulker_bullet(&self) {
+        let entity = &self.mob_entity.living_entity.entity;
+        let old_pos = entity.pos.load();
+        let old_box = entity.bounding_box.load();
+        if self.is_closed() || !self.teleport_somewhere() {
+            return;
+        }
+        let world = entity.world.load_full();
+        let nearby = world
+            .get_entities_at_box(&old_box.expand(8.0, 8.0, 8.0))
+            .iter()
+            .filter(|other| {
+                other.get_entity().entity_type == &EntityType::SHULKER
+                    && other.get_entity().is_alive()
+            })
+            .count();
+        #[allow(clippy::cast_precision_loss)]
+        let chance = (nearby as f32 - 1.0) / 5.0;
+        if rand::rng().random::<f32>() < chance {
+            return;
+        }
+        let clone = crate::entity::r#type::from_type(
+            &EntityType::SHULKER,
+            old_pos,
+            &world,
+            uuid::Uuid::new_v4(),
+        );
+        if let Some(shulker) = clone.cast_any().downcast_ref::<Self>() {
+            shulker.set_color(self.get_color());
+        }
+        world.spawn_entity(clone);
     }
 }
 
@@ -357,8 +398,8 @@ impl Mob for ShulkerEntity {
         }
     }
 
-    fn on_damage(&self, _damage_type: DamageType, _source: Option<&dyn EntityBase>) {
-        self.on_shulker_damage();
+    fn on_damage(&self, _damage_type: DamageType, source: Option<&dyn EntityBase>) {
+        self.on_shulker_damage(source);
     }
 
     fn pre_damage(&self, damage_type: DamageType, _source: Option<&dyn EntityBase>) -> bool {
