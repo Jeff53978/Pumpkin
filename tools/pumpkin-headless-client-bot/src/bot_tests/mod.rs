@@ -1,3 +1,4 @@
+mod chunk_reload;
 mod embedded_stop;
 mod login_and_movement;
 mod peaceful_despawn;
@@ -28,6 +29,9 @@ pub async fn run_bot_tests(
     peaceful_despawn::run_peaceful_despawn_test(server, &bot1, summary_lines)?;
     peaceful_despawn::run_mid_tick_difficulty_test(server, &bot1, summary_lines)?;
     peaceful_despawn::run_late_peaceful_wither_test(server, &bot1, summary_lines)?;
+
+    let mut bot1 = bot1;
+    chunk_reload::run_chunk_reload_test(server, &mut bot1, summary_lines).await?;
 
     drop(bot1);
     drop(bot2);
