@@ -32,7 +32,7 @@ fn hopper_state(facing: FacingHopper) -> BlockStateId {
 }
 
 /// Answers whatever the server sends so chunk sending and teleports keep going.
-async fn pump(bot: &mut HeadlessBot, server: &Arc<Server>, ticks: usize) -> Result<(), String> {
+pub async fn pump(bot: &mut HeadlessBot, server: &Arc<Server>, ticks: usize) -> Result<(), String> {
     let batch_end = CChunkBatchEnd::to_id(CURRENT_MC_VERSION);
     let position = CPlayerPosition::to_id(CURRENT_MC_VERSION);
     for _ in 0..ticks {
@@ -57,6 +57,7 @@ async fn pump(bot: &mut HeadlessBot, server: &Arc<Server>, ticks: usize) -> Resu
                             pitch: p.pitch,
                         })
                         .await?;
+                        bot.move_to(p.position, false).await?;
                     }
                 }
                 Ok(Err(e)) => return Err(format!("bot read: {e}")),
@@ -93,7 +94,7 @@ pub async fn run_chunk_reload_test(
     let world = player.world();
     let origin = player.position();
     // Far enough from the other bot at spawn that this area can really unload.
-    let site = Vector3::new(origin.x + 96.0, origin.y + 10.0, origin.z);
+    let site = Vector3::new(origin.x + 480.0, origin.y + 10.0, origin.z + 480.0);
     let base = BlockPos::new(site.x as i32, site.y as i32, site.z as i32);
     let chunk = Vector2::new(base.0.x >> 4, base.0.z >> 4);
     let stand = Vector3::new(site.x + 0.5, site.y + 2.0, site.z - 3.5);
@@ -150,6 +151,32 @@ pub async fn run_chunk_reload_test(
     inv.set_stack(0, ItemStack::new(1, item));
     inv.mark_dirty();
 
+    // A sealed dark room, like a mob farm spawning platform.
+    let room = BlockPos::new(base.0.x - 5, base.0.y + 1, base.0.z - 6);
+    for dx in 0..5 {
+        for dy in 0..5 {
+            for dz in 0..5 {
+                let edge = dx == 0 || dx == 4 || dy == 0 || dy == 4 || dz == 0 || dz == 4;
+                world.set_block_state(
+                    &BlockPos::new(room.0.x + dx, room.0.y + dy, room.0.z + dz),
+                    if edge {
+                        Block::STONE.default_state.id
+                    } else {
+                        Block::AIR.default_state.id
+                    },
+                    BlockFlags::NOTIFY_ALL,
+                );
+            }
+        }
+    }
+    let inside = BlockPos::new(room.0.x + 2, room.0.y + 2, room.0.z + 2);
+    pump(bot, server, 100).await?;
+    let light_before = (
+        world.get_sky_light_level(&inside),
+        world.get_block_light_level(&inside),
+    );
+    println!("room light before: {light_before:?}");
+
     // Before: the clock must cycle.
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..60 {
@@ -188,6 +215,16 @@ pub async fn run_chunk_reload_test(
         for i in item_hopper(&world, &positions) {
             seen.insert(i);
         }
+    }
+    let light_after = (
+        world.get_sky_light_level(&inside),
+        world.get_block_light_level(&inside),
+    );
+    println!("room light after: {light_after:?}");
+    if light_after != light_before {
+        return Err(format!(
+            "room light changed over a chunk reload: {light_before:?} -> {light_after:?}"
+        ));
     }
     println!("after reload: item seen in hoppers {seen:?}");
     if seen.len() < 3 {
