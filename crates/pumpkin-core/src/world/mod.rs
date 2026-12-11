@@ -645,6 +645,7 @@ impl World {
         let mut newly_active = Vec::new();
         let mut migrations = Vec::new();
         let mut loaded_for_poi = FxHashSet::default();
+        let mut unloaded_chunks = FxHashSet::default();
         let mut current_players = FxHashSet::default();
 
         let spectators_generate_chunks =
@@ -691,19 +692,39 @@ impl World {
             match change {
                 pumpkin_world::level::LoadedChunkChange::Loaded(pos) => {
                     loaded_for_poi.insert(pos);
-                    if active_chunks.contains(&pos)
-                        && self.level.is_chunk_loaded(&pos)
-                        && tracker.loaded_active_chunks.insert(pos)
-                    {
+                    // A reload is a fresh chunk even when its `Unloaded` change was seen while
+                    // it was already loaded again, so always wake its block entities.
+                    if active_chunks.contains(&pos) && self.level.is_chunk_loaded(&pos) {
+                        tracker.loaded_active_chunks.insert(pos);
                         migrations.push(pos);
                     }
                 }
                 pumpkin_world::level::LoadedChunkChange::Unloaded(pos) => {
                     if !self.level.is_chunk_loaded(&pos) {
                         tracker.loaded_active_chunks.remove(&pos);
+                        if !self.level.is_chunk_retained(&pos) {
+                            unloaded_chunks.insert(pos);
+                        }
                     }
                 }
             }
+        }
+        // Entities left in a chunk that unloaded without ever being watched (spawned in the
+        // corners of simulation distance, or pushed there) would stay in memory forever,
+        // counting towards the mob cap. Save them into their chunk, like vanilla.
+        if !unloaded_chunks.is_empty()
+            && self
+                .entities
+                .load()
+                .iter()
+                .any(|entity| unloaded_chunks.contains(&saved_chunk_pos(entity.as_ref())))
+        {
+            let world = self.clone();
+            let chunks: Vec<_> = unloaded_chunks.into_iter().collect();
+            let _ = self.level.spawn_task(async move {
+                world.remove_entities_in_chunks(&chunks).await;
+                world.level.clean_entity_chunks(&chunks);
+            });
         }
         let mut pending_migrations = FxHashSet::default();
         while let Some(pos) = self.pending_block_entity_migrations.pop() {
@@ -6684,12 +6705,44 @@ impl World {
             }
         }
 
+        let active_chunks = self
+            .active_chunks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         for chunk_pos in &chunks_set {
             // Flush what changed into the chunk, then drop the live entities and their order.
             self.save_block_entities(*chunk_pos);
+            // Chunks within simulation distance but outside the watched circle (its corners, or
+            // past a lower client render distance) keep ticking, like vanilla: dropping their
+            // hoppers and pistons here left them dead, as such a chunk is never "newly active"
+            // when the player comes back. Unloading the chunk itself drops them.
+            if active_chunks.contains(chunk_pos) && self.level.is_chunk_loaded(chunk_pos) {
+                continue;
+            }
             if let Some((_, removed)) = self.block_entities.remove(chunk_pos) {
                 for pos in removed.keys() {
                     self.block_entity_order.remove(pos);
+                }
+            }
+            // Woken again next tick if the chunk turns out to be active after all.
+            self.pending_block_entity_migrations.push(*chunk_pos);
+        }
+        drop(active_chunks);
+
+        // A player may have come back while the entities were being saved: their activation
+        // then saw a live chunk and did nothing, so bring the saved entities back now.
+        let rewatched: Vec<_> = chunks_set
+            .iter()
+            .filter(|pos| self.level.is_chunk_retained(pos))
+            .copied()
+            .collect();
+        if !rewatched.is_empty()
+            && let Some(world) = self.weak_self().and_then(|weak| weak.upgrade())
+        {
+            for pos in rewatched {
+                if let Some(chunk) = self.level.get_entity_chunk_sync(&pos) {
+                    world.activate_entity_chunk(&chunk);
                 }
             }
         }

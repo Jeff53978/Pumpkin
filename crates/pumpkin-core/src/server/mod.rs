@@ -896,15 +896,21 @@ impl Server {
             &from.dimension,
             &Dimension::OVERWORLD,
         );
-        let text = std::fs::read_to_string(world_path.join(&name).join("spawn.txt")).ok()?;
-        let mut parts = text.split_whitespace().map(str::parse::<i32>);
-        let (Some(Ok(x)), Some(Ok(y)), Some(Ok(z))) = (parts.next(), parts.next(), parts.next())
-        else {
-            warn!("Ignoring spawn.txt of world {name}: expected `x y z`");
-            return None;
-        };
         let world = self.find_or_load_world(&name, &Dimension::OVERWORLD)?;
-        Some((world, BlockPos::new(x, y, z)))
+        if let Ok(text) = std::fs::read_to_string(world_path.join(&name).join("spawn.txt")) {
+            let mut parts = text.split_whitespace().map(str::parse::<i32>);
+            if let (Some(Ok(x)), Some(Ok(y)), Some(Ok(z))) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                return Some((world, BlockPos::new(x, y, z)));
+            }
+            warn!("Ignoring spawn.txt of world {name}: expected `x y z`");
+        }
+        // Otherwise its own world spawn (`/setworldspawn` there), not the main world's.
+        let info = world.level_info.load();
+        let spawn = BlockPos::new(info.spawn_x, info.spawn_y, info.spawn_z);
+        drop(info);
+        Some((world, spawn))
     }
 
     fn load_player_world(

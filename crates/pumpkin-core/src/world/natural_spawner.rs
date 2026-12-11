@@ -453,6 +453,10 @@ impl SpawnState {
                 continue;
             }
             let chunk_pos = base_entity.chunk_pos.load();
+            // Vanilla `createState` only counts entities in loaded chunks (`getFullChunk`).
+            if !world.level.is_chunk_loaded(&chunk_pos) {
+                continue;
+            }
             let entity_pos = base_entity.block_pos.load();
             let biome = base_entity.current_biome.load();
             if let Some(cost) = biome.spawn_costs.get(entity_type.resource_name) {
@@ -1321,14 +1325,14 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn spawn_state_counts_entities_outside_active_chunks()
+    async fn spawn_state_skips_entities_in_unloaded_chunks()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::entity::{ai::test_support::world, r#type::from_type};
 
         let folder = tempfile::tempdir()?;
         let world = world(&folder);
-        // Nothing has been marked active, so the entity's chunk is outside the
-        // simulation-distance set. Vanilla still counts it through `getFullChunk`.
+        // Nothing has been marked active or loaded. Vanilla only counts entities whose chunk
+        // `getFullChunk` returns, so one left in an unloaded chunk does not fill the mob cap.
         assert!(
             world
                 .active_chunks
@@ -1344,12 +1348,13 @@ mod tests {
         );
         let entities = ArcSwap::from_pointee(vec![entity]);
 
+        // An entity left behind in an unloaded chunk does not fill the mob cap.
         let state = SpawnState::new(289, &entities, &world);
-
         assert_eq!(
             state.mob_category_counts.0[MobCategory::MONSTER.id].load(Relaxed),
-            1
+            0
         );
+
         world.level.shutdown().await;
         Ok(())
     }

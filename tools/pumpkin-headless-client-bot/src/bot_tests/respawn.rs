@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use pumpkin_core::{
     command::{CommandSender, CommandSource},
-    entity::EntityBase,
     server::Server,
     world::BlockFlags,
 };
@@ -98,20 +97,14 @@ pub async fn run_respawn_test(
     foot.part = pumpkin_data::block_properties::BedPart::Foot;
     let mut head = foot;
     head.part = pumpkin_data::block_properties::BedPart::Head;
-    world.set_block_state(&bed, foot.to_state_id(&Block::RED_BED), BlockFlags::NOTIFY_ALL);
     world.set_block_state(
         &BlockPos::new(bed.0.x, bed.0.y, bed.0.z + 1),
         head.to_state_id(&Block::RED_BED),
-        BlockFlags::NOTIFY_ALL,
+        BlockFlags::FORCE_STATE,
     );
+    world.set_block_state(&bed, foot.to_state_id(&Block::RED_BED), BlockFlags::FORCE_STATE);
     let player = server.get_player_by_name(&name).ok_or("missing player")?;
     player.set_respawn_point(Dimension::OVERWORLD, BlockPos::new(bed.0.x, bed.0.y, bed.0.z + 1), 0.0, 0.0, false);
-    {
-        let head_pos = BlockPos::new(bed.0.x, bed.0.y, bed.0.z + 1);
-        println!("bed head block: {} point: {:?}", world.get_block(&head_pos).name, player.respawn_point.lock().unwrap().as_ref().map(|p| (p.position, p.world.clone(), p.force)));
-        let calc = player.calculate_respawn_point().await;
-        println!("calculated before death: {:?}", calc.map(|c| c.position));
-    }
     let at = die_and_respawn(server, bot, &name).await?;
     println!("bed {bed:?} -> respawned at {at:?}");
     let bed_ok = (at.x - f64::from(bed.0.x)).abs() < 3.0 && (at.z - f64::from(bed.0.z)).abs() < 3.0;
