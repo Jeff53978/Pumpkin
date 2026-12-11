@@ -861,9 +861,9 @@ impl Server {
     /// The world a dimension key names in commands: `minecraft:overworld` and the other vanilla
     /// keys name the main worlds, `pumpkin:<folder>` names a plugin world (its client level key).
     #[must_use]
-    pub fn world_by_key(&self, key: &str) -> Option<Arc<World>> {
+    pub fn world_by_key(self: &Arc<Self>, key: &str) -> Option<Arc<World>> {
         let worlds = self.worlds.load();
-        worlds
+        let found = worlds
             .iter()
             .find(|world| world.client_level_name().as_deref() == Some(key))
             .or_else(|| {
@@ -872,7 +872,15 @@ impl Server {
                 })
             })
             .or_else(|| worlds.iter().find(|world| world.dimension.minecraft_name == key))
-            .cloned()
+            .cloned();
+        drop(worlds);
+        // A plugin world that nobody has visited since the start is not loaded yet:
+        // `pumpkin:<folder>` loads it, like joining it would.
+        found.or_else(|| {
+            let folder = key.strip_prefix("pumpkin:")?;
+            self.find_or_load_world(folder, &Dimension::OVERWORLD)
+                .filter(|world| world.client_level_name().as_deref() == Some(key))
+        })
     }
 
     /// The command key of `world`, the inverse of [`Self::world_by_key`].
