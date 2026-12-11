@@ -51,6 +51,12 @@ use tokio_util::task::TaskTracker;
 pub type SyncChunk = Arc<ChunkData>;
 pub type SyncEntityChunk = Arc<ChunkEntityData>;
 
+/// Flushes world-owned chunk state (such as live block entities) into `chunk`
+/// immediately before it is persisted or unloaded.
+pub trait ChunkSaveHook: Send + Sync {
+    fn before_chunk_save(&self, chunk: &ChunkData, unloading: bool);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadedChunkChange {
     Loaded(Vector2<i32>),
@@ -95,6 +101,7 @@ pub type EntitySaver = LevelFileIO<ChunkEntityData>;
 pub struct Level {
     pub seed: Seed,
     pub world_portal: ArcSwap<Option<Arc<dyn WorldPortalExt>>>,
+    pub chunk_save_hook: ArcSwap<Option<Weak<dyn ChunkSaveHook>>>,
     pub level_folder: Arc<LevelFolder>,
     pub lighting_config: LightingEngineConfig,
 
@@ -191,6 +198,7 @@ impl Level {
         dimension: Dimension,
         generator: Option<&Generator>,
     ) -> Arc<Self> {
+        crate::chunk::io::init_io_pool(level_config.chunk_io_threads);
         let (namespace, name) = match dimension.minecraft_name.split_once(':') {
             Some((ns, n)) => (ns, n),
             None => ("minecraft", dimension.minecraft_name),
@@ -357,6 +365,7 @@ impl Level {
         let level_ref = Arc::new(Self {
             seed,
             world_portal: ArcSwap::new(Arc::new(None)),
+            chunk_save_hook: ArcSwap::new(Arc::new(None)),
             world_gen: ArcSwap::new(world_gen),
             level_folder,
             lighting_config: level_config.lighting,
@@ -399,6 +408,14 @@ impl Level {
         );
 
         level_ref
+    }
+
+    pub(crate) fn chunk_save_hook(&self) -> Option<Arc<dyn ChunkSaveHook>> {
+        self.chunk_save_hook
+            .load()
+            .as_ref()
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     pub fn set_world_gen(&self, generator: Arc<WorldGenerator>) {

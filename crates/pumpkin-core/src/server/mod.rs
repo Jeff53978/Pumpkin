@@ -531,6 +531,7 @@ impl Server {
                 );
             let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
             level.world_portal.store(Arc::new(Some(portal)));
+            world.attach_level_hooks();
             worlds_vec.push(world);
         }
 
@@ -604,6 +605,15 @@ impl Server {
     }
 
     pub fn create_world(self: &Arc<Self>, name: String, dimension: Dimension) -> Arc<World> {
+        self.create_world_with_seed(name, dimension, None)
+    }
+
+    pub fn create_world_with_seed(
+        self: &Arc<Self>,
+        name: String,
+        dimension: Dimension,
+        seed: Option<i64>,
+    ) -> Arc<World> {
         {
             let worlds = self.worlds.load();
             let world = worlds
@@ -618,12 +628,56 @@ impl Server {
         // Portals reach this from the simulation threads, which are outside the Tokio runtime
         // that a new level starts its chunk tasks on.
         let _runtime = self.runtime.enter();
+        let has_sibling_dimension = self
+            .worlds
+            .load()
+            .iter()
+            .any(|w| w.get_world_name() == name);
         let world_path = self.basic_config.get_world_path().join(name);
         let registry = self.block_registry.clone();
         let l_info = self.level_info.clone();
         let weak = Arc::downgrade(self);
         let config = Arc::new(self.advanced_config.world.clone());
-        let seed = self.level_info.load().world_gen_settings.seed;
+        let level_info = self.level_info.load();
+        let existing_settings =
+            pumpkin_world::world_info::data_files::read_world_gen_settings(&world_path);
+        let seed = if let Some(custom_seed) = seed {
+            if let Some(settings) = existing_settings {
+                if settings.seed != custom_seed {
+                    warn!(
+                        "Ignoring conflicting custom seed {custom_seed} for world at {}; keeping persisted seed {}",
+                        world_path.display(),
+                        settings.seed
+                    );
+                }
+                settings.seed
+            } else if has_sibling_dimension
+                || std::fs::read_dir(&world_path).is_ok_and(|mut entries| entries.next().is_some())
+            {
+                warn!(
+                    "Ignoring custom seed {custom_seed} for existing world at {}; keeping server seed {}",
+                    world_path.display(),
+                    level_info.world_gen_settings.seed
+                );
+                level_info.world_gen_settings.seed
+            } else {
+                let mut settings = level_info.world_gen_settings.clone();
+                settings.seed = custom_seed;
+                if let Err(err) = pumpkin_world::world_info::data_files::write_world_gen_settings(
+                    &world_path,
+                    &settings,
+                    level_info.data_version,
+                ) {
+                    error!(
+                        "Failed to persist custom seed for world at {}: {err}",
+                        world_path.display()
+                    );
+                }
+                custom_seed
+            }
+        } else {
+            existing_settings.map_or(level_info.world_gen_settings.seed, |settings| settings.seed)
+        };
 
         let dimension = self
             .datapack_manager
@@ -634,6 +688,7 @@ impl Server {
         let world = Arc::new(world);
         let portal: Arc<dyn WorldPortalExt> = Arc::new(WorldPortal(world.clone()));
         level.world_portal.store(Arc::new(Some(portal)));
+        world.attach_level_hooks();
         self.worlds.rcu(|worlds| {
             let mut new_worlds = (**worlds).clone();
             new_worlds.push(world.clone());
@@ -1239,20 +1294,26 @@ impl Server {
         }
     }
 
+    /// Broadcasts a message to all worlds.
+    ///
+    /// Returns the message and sender that plugins accepted, or [`None`] if a
+    /// plugin cancelled the broadcast through [`ServerBroadcastEvent`].
     pub fn broadcast_message(
         self: &Arc<Self>,
         message: &TextComponent,
         sender_name: &TextComponent,
         chat_type: u8,
         target_name: Option<&TextComponent>,
-    ) {
+    ) -> Option<(TextComponent, TextComponent)> {
         let mut event = ServerBroadcastEvent::new(message.clone(), sender_name.clone());
         event = self.plugin_manager.fire_blocking(self, event);
-        if !event.cancelled {
-            for world in self.worlds.load().iter() {
-                world.broadcast_message(&event.message, &event.sender, chat_type, target_name);
-            }
+        if event.cancelled {
+            return None;
         }
+        for world in self.worlds.load().iter() {
+            world.broadcast_message(&event.message, &event.sender, chat_type, target_name);
+        }
+        Some((event.message, event.sender))
     }
 
     pub fn broadcast_chat_message(

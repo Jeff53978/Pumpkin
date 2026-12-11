@@ -1,6 +1,7 @@
 use piston::PistonBlock;
 use pumpkin_data::Block;
 use pumpkin_data::BlockDirection;
+use pumpkin_data::BlockState;
 use pumpkin_data::block_state::PistonBehavior;
 use pumpkin_util::math::position::BlockPos;
 
@@ -22,10 +23,21 @@ pub struct PistonHandler<'a> {
     pub moved_blocks: Vec<BlockPos>,
     pub broken_blocks: Vec<BlockPos>,
     piston_direction: BlockDirection,
+    override_block: Option<(BlockPos, &'static Block, &'static BlockState)>,
 }
 
 impl<'a> PistonHandler<'a> {
     pub fn new(world: &'a World, pos: BlockPos, dir: BlockDirection, retracted: bool) -> Self {
+        Self::new_with_override(world, pos, dir, retracted, None)
+    }
+
+    pub fn new_with_override(
+        world: &'a World,
+        pos: BlockPos,
+        dir: BlockDirection,
+        retracted: bool,
+        override_block: Option<(BlockPos, &'static Block, &'static BlockState)>,
+    ) -> Self {
         let motion_direction;
         let pos_to = if retracted {
             motion_direction = dir;
@@ -43,13 +55,32 @@ impl<'a> PistonHandler<'a> {
             pos_to,
             moved_blocks: Vec::new(),
             broken_blocks: Vec::new(),
+            override_block,
         }
+    }
+
+    fn get_block_and_state(&self, pos: &BlockPos) -> (&'static Block, &'static BlockState) {
+        if let Some((override_pos, block, state)) = self.override_block
+            && *pos == override_pos
+        {
+            return (block, state);
+        }
+        self.world.get_block_and_state(pos)
+    }
+
+    fn get_block(&self, pos: &BlockPos) -> &'static Block {
+        if let Some((override_pos, block, _)) = self.override_block
+            && *pos == override_pos
+        {
+            return block;
+        }
+        self.world.get_block(pos)
     }
 
     pub fn calculate_push(&mut self) -> bool {
         self.moved_blocks.clear();
         self.broken_blocks.clear();
-        let (block, block_state) = self.world.get_block_and_state(&self.pos_to);
+        let (block, block_state) = self.get_block_and_state(&self.pos_to);
 
         if !PistonBlock::is_pushable(
             self.world,
@@ -73,7 +104,7 @@ impl<'a> PistonHandler<'a> {
         let mut i = 0;
         while i < self.moved_blocks.len() {
             let block_pos = self.moved_blocks[i];
-            let block = self.world.get_block(&block_pos);
+            let block = self.get_block(&block_pos);
             if Self::is_block_sticky(block) && !self.try_move_adjacent_block(block, &block_pos) {
                 return false;
             }
@@ -103,7 +134,7 @@ impl<'a> PistonHandler<'a> {
 
     #[expect(clippy::too_many_lines)]
     fn try_move(&mut self, pos: BlockPos, dir: BlockDirection) -> bool {
-        let (mut block, block_state) = self.world.get_block_and_state(&pos);
+        let (mut block, block_state) = self.get_block_and_state(&pos);
         if block_state.is_air() {
             return true;
         }
@@ -131,7 +162,7 @@ impl<'a> PistonHandler<'a> {
         while Self::is_block_sticky(block) {
             let block_pos = pos.offset_dir(self.motion_direction.opposite().to_offset(), i as i32);
             let block2 = block;
-            let (next_block, next_state) = self.world.get_block_and_state(&block_pos);
+            let (next_block, next_state) = self.get_block_and_state(&block_pos);
             if next_state.is_air()
                 || !Self::is_adjacent_block_stuck(block2, next_block)
                 || !PistonBlock::is_pushable(
@@ -166,7 +197,7 @@ impl<'a> PistonHandler<'a> {
                 self.set_moved_blocks(j, l);
                 for m in 0..=(l + j) {
                     let block_pos3 = self.moved_blocks[m];
-                    let block = self.world.get_block(&block_pos3);
+                    let block = self.get_block(&block_pos3);
                     if Self::is_block_sticky(block)
                         && !self.try_move_adjacent_block(block, &block_pos3)
                     {
@@ -175,7 +206,7 @@ impl<'a> PistonHandler<'a> {
                 }
                 return true;
             }
-            let (block, block_state) = self.world.get_block_and_state(&block_pos2);
+            let (block, block_state) = self.get_block_and_state(&block_pos2);
             if block_state.is_air()
                 || (!self.retracted
                     && block_pos2 == self.pos_from.offset(self.piston_direction.to_offset()))
@@ -226,7 +257,7 @@ impl<'a> PistonHandler<'a> {
                 continue;
             }
             let block_pos = pos.offset(direction.to_offset());
-            let block_state2 = self.world.get_block(&block_pos);
+            let block_state2 = self.get_block(&block_pos);
             if Self::is_adjacent_block_stuck(block_state2, block)
                 && !self.try_move(block_pos, direction)
             {

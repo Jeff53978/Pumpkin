@@ -378,6 +378,7 @@ pub trait FlowingFluid: Send + Sync {
         let state = world.get_block_state(pos);
 
         let mut event = crate::plugin::api::events::block::block_from_to::BlockFromToEvent::new(
+            world.clone(),
             *pos,
             *pos,
             if fluid.matches_type(&Fluid::WATER) {
