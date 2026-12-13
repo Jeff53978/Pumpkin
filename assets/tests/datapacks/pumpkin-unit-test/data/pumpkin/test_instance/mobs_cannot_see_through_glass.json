@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:mobs_cannot_see_through_glass",
+  "max_ticks": 220,
+  "setup_ticks": 0
+}

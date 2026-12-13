@@ -2780,10 +2780,46 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
                 return;
             };
             let config = shared.config();
-            enter_hub(&shared, &config, &server, &player, HubEntry::Join);
+            rejoin(&shared, &config, &server, &player);
         });
         event
     }
+}
+
+/// A returning player comes back where they logged out: in the test world or a survival
+/// world. New players, and players who left on the lobby, join on the hub spawn.
+fn rejoin(shared: &Shared, config: &Config, server: &Server, player: &Player) {
+    let id = player.get_id().to_string();
+    let name = player.get_name();
+    let returning = shared.state().hub_seen.contains(&id);
+    let on_hub_side = shared.has_snapshot(&id);
+    if returning && on_hub_side && in_test_world(player, config) {
+        {
+            let mut state = shared.state();
+            let tick = state.tick;
+            let entry = state.hub.entry(id.clone()).or_default();
+            entry.entered_tick = tick;
+            entry.sidebar_from_tick = tick + config.sidebar.join_delay_ticks;
+            entry.sidebar_lines.clear();
+        }
+        shared.set_last_server(&id, LAST_SERVER_LOBBY);
+        send_to(
+            &players_on(shared, server, true, None),
+            &TextComponent::text(&format!("{name} joined the hub")).color_named(NamedColor::Green),
+        );
+        refresh_visibility(shared, server);
+        return;
+    }
+    if returning && !on_hub_side && !in_hub_world(player, config) {
+        shared.set_last_server(&id, LAST_SERVER_SURVIVAL);
+        send_to(
+            &players_on(shared, server, false, None),
+            &vanilla_join_message(&name),
+        );
+        refresh_visibility(shared, server);
+        return;
+    }
+    enter_hub(shared, config, server, player, HubEntry::Join);
 }
 
 struct LeaveHandler(Arc<Shared>);

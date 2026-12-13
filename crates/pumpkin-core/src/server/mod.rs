@@ -874,6 +874,43 @@ impl Server {
     /// You still have to spawn the `Player` in a `World` to let them join and make them visible.
     /// The world called `name` in `dimension`, loading it if it is a world made through
     /// `create_world` that is not loaded yet. `None` if there is no such world.
+    /// The world a dimension key names in commands: `minecraft:overworld` and the other vanilla
+    /// keys name the main worlds, `pumpkin:<folder>` names a plugin world (its client level key).
+    #[must_use]
+    pub fn world_by_key(self: &Arc<Self>, key: &str) -> Option<Arc<World>> {
+        let worlds = self.worlds.load();
+        let found = worlds
+            .iter()
+            .find(|world| world.client_level_name().as_deref() == Some(key))
+            .or_else(|| {
+                worlds.iter().find(|world| {
+                    world.dimension.minecraft_name == key && world.client_level_name().is_none()
+                })
+            })
+            .or_else(|| {
+                worlds
+                    .iter()
+                    .find(|world| world.dimension.minecraft_name == key)
+            })
+            .cloned();
+        drop(worlds);
+        // A plugin world that nobody has visited since the start is not loaded yet:
+        // `pumpkin:<folder>` loads it, like joining it would.
+        found.or_else(|| {
+            let folder = key.strip_prefix("pumpkin:")?;
+            self.find_or_load_world(folder, &Dimension::OVERWORLD)
+                .filter(|world| world.client_level_name().as_deref() == Some(key))
+        })
+    }
+
+    /// The command key of `world`, the inverse of [`Self::world_by_key`].
+    #[must_use]
+    pub fn world_key(world: &World) -> String {
+        world
+            .client_level_name()
+            .unwrap_or_else(|| world.dimension.minecraft_name.to_string())
+    }
+
     pub fn find_or_load_world(
         self: &Arc<Self>,
         name: &str,
@@ -912,15 +949,21 @@ impl Server {
             &from.dimension,
             &Dimension::OVERWORLD,
         );
-        let text = std::fs::read_to_string(world_path.join(&name).join("spawn.txt")).ok()?;
-        let mut parts = text.split_whitespace().map(str::parse::<i32>);
-        let (Some(Ok(x)), Some(Ok(y)), Some(Ok(z))) = (parts.next(), parts.next(), parts.next())
-        else {
-            warn!("Ignoring spawn.txt of world {name}: expected `x y z`");
-            return None;
-        };
         let world = self.find_or_load_world(&name, &Dimension::OVERWORLD)?;
-        Some((world, BlockPos::new(x, y, z)))
+        if let Ok(text) = std::fs::read_to_string(world_path.join(&name).join("spawn.txt")) {
+            let mut parts = text.split_whitespace().map(str::parse::<i32>);
+            if let (Some(Ok(x)), Some(Ok(y)), Some(Ok(z))) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                return Some((world, BlockPos::new(x, y, z)));
+            }
+            warn!("Ignoring spawn.txt of world {name}: expected `x y z`");
+        }
+        // Otherwise its own world spawn (`/setworldspawn` there), not the main world's.
+        let info = world.level_info.load();
+        let spawn = BlockPos::new(info.spawn_x, info.spawn_y, info.spawn_z);
+        drop(info);
+        Some((world, spawn))
     }
 
     fn load_player_world(

@@ -5326,14 +5326,24 @@ impl Player {
         let mut entity_chunks_to_clean = chunks_to_clean.clone();
         world.retain_active_raid_entity_chunks(&mut entity_chunks_to_clean);
         if !entity_chunks_to_clean.is_empty() {
-            world
-                .remove_entities_in_chunks(&entity_chunks_to_clean)
-                .await;
-            level.clean_entity_chunks(&entity_chunks_to_clean);
+            // Saving the old world's entities can take a while (disk I/O); the world change
+            // must not wait on it, or the client sits in the loading screen meanwhile.
+            let world = world.clone();
+            let _ = level.spawn_task(async move {
+                world
+                    .remove_entities_in_chunks(&entity_chunks_to_clean)
+                    .await;
+                world.level.clean_entity_chunks(&entity_chunks_to_clean);
+            });
         }
-        for chunk in &chunks_to_clean {
-            self.send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y))
-                .await;
+        // Only called before a world change: a Java client drops every chunk on `CRespawn`, so
+        // a forget packet per watched chunk (thousands at a high view distance) only stalls it.
+        // Bedrock keeps its chunks when the dimension id stays the same.
+        if matches!(self.client.as_ref(), ClientPlatform::Bedrock(_)) {
+            for chunk in &chunks_to_clean {
+                self.send_client_packet(&CUnloadChunk::new(chunk.x, chunk.y))
+                    .await;
+            }
         }
 
         self.watched_section.store(Cylindrical::new(

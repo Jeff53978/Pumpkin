@@ -563,6 +563,7 @@ impl World {
         }
         chunk_loading.send_change();
         drop(chunk_loading);
+        let scoreboard = Scoreboard::load(&level.level_folder.dim_folder);
 
         Self {
             uuid: Uuid::new_v4(),
@@ -572,7 +573,7 @@ impl World {
             entities: ArcSwap::new(Arc::new(Vec::new())),
             entity_index: Arc::default(),
             island_schedule: std::sync::Mutex::default(),
-            scoreboard: std::sync::Mutex::new(Scoreboard::default()),
+            scoreboard: std::sync::Mutex::new(scoreboard),
             worldborder: std::sync::Mutex::new(Worldborder::new(
                 0.0,
                 0.0,
@@ -658,6 +659,7 @@ impl World {
         let mut newly_active = Vec::new();
         let mut migrations = Vec::new();
         let mut loaded_for_poi = FxHashSet::default();
+        let mut unloaded_chunks = FxHashSet::default();
         let mut current_players = FxHashSet::default();
 
         let spectators_generate_chunks =
@@ -704,19 +706,39 @@ impl World {
             match change {
                 pumpkin_world::level::LoadedChunkChange::Loaded(pos) => {
                     loaded_for_poi.insert(pos);
-                    if active_chunks.contains(&pos)
-                        && self.level.is_chunk_loaded(&pos)
-                        && tracker.loaded_active_chunks.insert(pos)
-                    {
+                    // A reload is a fresh chunk even when its `Unloaded` change was seen while
+                    // it was already loaded again, so always wake its block entities.
+                    if active_chunks.contains(&pos) && self.level.is_chunk_loaded(&pos) {
+                        tracker.loaded_active_chunks.insert(pos);
                         migrations.push(pos);
                     }
                 }
                 pumpkin_world::level::LoadedChunkChange::Unloaded(pos) => {
                     if !self.level.is_chunk_loaded(&pos) {
                         tracker.loaded_active_chunks.remove(&pos);
+                        if !self.level.is_chunk_retained(&pos) {
+                            unloaded_chunks.insert(pos);
+                        }
                     }
                 }
             }
+        }
+        // Entities left in a chunk that unloaded without ever being watched (spawned in the
+        // corners of simulation distance, or pushed there) would stay in memory forever,
+        // counting towards the mob cap. Save them into their chunk, like vanilla.
+        if !unloaded_chunks.is_empty()
+            && self
+                .entities
+                .load()
+                .iter()
+                .any(|entity| unloaded_chunks.contains(&saved_chunk_pos(entity.as_ref())))
+        {
+            let world = self.clone();
+            let chunks: Vec<_> = unloaded_chunks.into_iter().collect();
+            let _ = self.level.spawn_task(async move {
+                world.remove_entities_in_chunks(&chunks).await;
+                world.level.clean_entity_chunks(&chunks);
+            });
         }
         let mut pending_migrations = FxHashSet::default();
         while let Some(pos) = self.pending_block_entity_migrations.pop() {
@@ -6721,6 +6743,11 @@ impl World {
             }
         }
 
+        let active_chunks = self
+            .active_chunks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         for chunk_pos in &chunks_set {
             // A watcher may have activated the chunk while its entities were being saved.
             if self.level.is_chunk_watched(chunk_pos) {
@@ -6729,9 +6756,17 @@ impl World {
                 }
                 continue;
             }
+            // A chunk that became active meanwhile keeps its live hoppers and pistons: it is
+            // never "newly active" again when the player comes back.
+            let keep_live =
+                active_chunks.contains(chunk_pos) && self.level.is_chunk_loaded(chunk_pos);
             self.level.read_chunk_sync(chunk_pos, |chunk| {
-                self.sync_block_entities_to_chunk(chunk, true);
+                self.sync_block_entities_to_chunk(chunk, !keep_live);
             });
+            if !keep_live {
+                // Woken again next tick if the chunk turns out to be active after all.
+                self.pending_block_entity_migrations.push(*chunk_pos);
+            }
         }
     }
 
@@ -9330,9 +9365,24 @@ impl World {
         }
     }
 
+    async fn save_scoreboard(&self) {
+        let data = self
+            .scoreboard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_nbt();
+        let folder = self.level.level_folder.dim_folder.clone();
+        match tokio::task::spawn_blocking(move || Scoreboard::write(&folder, data)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!("Failed to save the scoreboard: {error}"),
+            Err(error) => warn!("Failed to save the scoreboard: {error}"),
+        }
+    }
+
     pub async fn save(&self) {
         self.save_forced_chunks().await;
         self.save_raids().await;
+        self.save_scoreboard().await;
         let entities = self.entities.load_full();
         self.save_entities_by_chunk(&entities, self.level.live_entity_chunk_positions(), false)
             .await;

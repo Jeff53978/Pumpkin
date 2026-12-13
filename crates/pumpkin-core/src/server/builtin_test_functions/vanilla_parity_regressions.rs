@@ -9,7 +9,7 @@ use pumpkin_gametest::{GameTestContext, GameTestError, GameTestResult};
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 
 use crate::{
-    entity::{mob::spawn::EntitySpawnReason, r#type::check_spawn_rules},
+    entity::{Entity, mob::spawn::EntitySpawnReason, r#type::check_spawn_rules},
     server::server_test_manager::server_world,
 };
 
@@ -549,5 +549,37 @@ pub(super) async fn test_fire_cannot_hang_on_a_sign(test: GameTestContext) -> Ga
             test.assert_block_present(&sign, &Block::OAK_SIGN).await
         })
         .then_succeed();
+    Ok(())
+}
+
+/// Vanilla `LivingEntity.hasLineOfSight` clips collision shapes: glass hides a target, air does not.
+pub(super) async fn test_mobs_cannot_see_through_glass(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(7, 5, 3).await?;
+    test.build_floor(7, 3, &Block::STONE).await?;
+    let world = server_world(&test)?;
+    let entity = |x| {
+        Entity::new(
+            world.clone(),
+            test.absolute_vec(Vector3::new(x, 1.0, 1.5)),
+            &EntityType::ZOMBIE,
+        )
+    };
+    let (watcher, target) = (entity(1.5), entity(5.5));
+    let eye_level = BlockPos::new(3, 2, 1);
+
+    test.assert_true(
+        watcher.has_line_of_sight(&target),
+        "The target was hidden behind air",
+    )?;
+    for block in [&Block::GLASS, &Block::TINTED_GLASS] {
+        test.set_block_default(&eye_level, block).await?;
+        test.assert_false(
+            watcher.has_line_of_sight(&target),
+            "The target was visible through glass",
+        )?;
+    }
+    test.succeed();
     Ok(())
 }

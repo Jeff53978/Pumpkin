@@ -501,7 +501,7 @@ impl scoreboard::HostScoreboard for PluginHostState {
                 world
                     .scoreboard
                     .lock_ignore_poison()
-                    .add_team(world.as_ref(), team);
+                    .create_or_update_team(world.as_ref(), team);
             }
             ScoreboardProvider::Player(player) => {
                 let mut custom_guard = player.custom_scoreboard.lock_ignore_poison();

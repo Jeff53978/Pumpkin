@@ -386,6 +386,7 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:leaves_drop_sticks_without_tool", vanilla_parity_regressions::test_leaves_drop_sticks_without_tool);
         register_test_function("pumpkin:single_block_roof_stops_sun_burn", vanilla_parity_regressions::test_single_block_roof_stops_sun_burn);
         register_test_function("pumpkin:fire_cannot_hang_on_a_sign", vanilla_parity_regressions::test_fire_cannot_hang_on_a_sign);
+        register_test_function("pumpkin:mobs_cannot_see_through_glass", vanilla_parity_regressions::test_mobs_cannot_see_through_glass);
         register_test_function("pumpkin:closed_shulker_blocks_arrows", shulker::test_closed_shulker_blocks_arrows);
         register_test_function("pumpkin:shulker_bullet_duplicates_shulker", shulker::test_shulker_bullet_duplicates_shulker);
         register_test_function("pumpkin:team_shulker_attacks_monsters", shulker::test_team_shulker_attacks_monsters);
