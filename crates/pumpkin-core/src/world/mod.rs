@@ -573,7 +573,12 @@ impl World {
             dimension,
             weather: std::sync::Mutex::new(Weather::new()),
             block_registry,
-            sea_level: generation_settings.sea_level,
+            // Vanilla FlatLevelSource.getSeaLevel is -63 (glow squids need y <= sea level - 33)
+            sea_level: if matches!(level.world_gen().as_ref(), WorldGenerator::Flat(_)) {
+                -63
+            } else {
+                generation_settings.sea_level
+            },
             min_y: i32::from(generation_settings.shape.min_y),
             synced_block_event_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             handling_tick: AtomicBool::new(false),
