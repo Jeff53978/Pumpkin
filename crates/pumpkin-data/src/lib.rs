@@ -16,10 +16,6 @@
 pub mod chunk_view_lut;
 
 #[rustfmt::skip]
-#[path = "generated/light_occlusion.rs"]
-pub mod light_occlusion;
-
-#[rustfmt::skip]
 #[path = "generated/loot_table.rs"]
 pub mod loot_table;
 pub use loot_table as chest_loot_table;
@@ -236,6 +232,15 @@ pub mod placed_feature;
 #[rustfmt::skip]
 #[path = "generated/configured_feature.rs"]
 pub mod configured_feature;
+
+#[rustfmt::skip]
+#[path = "generated/game_version.rs"]
+pub mod game_version;
+
+#[cfg(feature = "packet")]
+#[rustfmt::skip]
+#[path = "generated/command_registry.rs"]
+pub mod command_registry;
 
 #[cfg(feature = "scoreboard")]
 #[rustfmt::skip]
@@ -485,6 +490,8 @@ pub mod block_rotation;
 pub mod block_state;
 #[cfg(feature = "block")]
 mod blocks;
+#[cfg(feature = "block")]
+pub mod speleothem;
 
 #[cfg(feature = "block")]
 pub use block_direction::{BlockDirection, FacingExt, HorizontalFacingExt};
@@ -549,6 +556,9 @@ pub mod entity_variant;
 #[rustfmt::skip]
 #[path = "generated/block_transformer.rs"]
 pub mod block_transformer;
+
+#[path = "generated/dispense_behavior.rs"]
+pub mod dispense_behavior;
 
 #[cfg(all(test, feature = "block_transformer"))]
 mod block_transformer_tests {

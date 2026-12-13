@@ -648,12 +648,9 @@ impl<T: Math + Copy + Into<f64>> Vector3<T> {
 }
 
 impl<T: Math + Copy + Into<f64>> Vector3<T> {
-    /// Converts this vector to a `BlockPos` by rounding each component to the nearest integer.
-    ///
-    /// # Returns
-    /// A new `BlockPos` representing the rounded position.
+    /// Returns the block that contains this position, like vanilla `BlockPos.containing`.
     pub fn to_block_pos(&self) -> BlockPos {
-        BlockPos(self.to_i32())
+        BlockPos(self.floor_to_i32())
     }
 }
 

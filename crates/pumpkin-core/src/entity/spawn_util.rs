@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use pumpkin_data::{
-    Block, BlockState,
+    Block, BlockDirection, BlockState,
     entity::EntityType,
     tag::{Block as BlockTag, Taggable},
 };
@@ -55,13 +55,31 @@ impl SpawnStrategy {
 
 /// `Block.isFaceFull(collisionShape, Direction.UP)`.
 pub(crate) fn is_face_full_up(state: &BlockState) -> bool {
+    is_face_full(state, BlockDirection::Up)
+}
+
+/// `Block.isFaceFull(collisionShape, face)` for shapes that fill the face with one box.
+pub(crate) fn is_face_full(state: &BlockState, face: BlockDirection) -> bool {
     state.is_full_cube()
         || state.get_block_collision_shapes().any(|shape| {
-            shape.max.y >= 1.0
-                && shape.min.x <= 0.0
-                && shape.min.z <= 0.0
-                && shape.max.x >= 1.0
-                && shape.max.z >= 1.0
+            let axes = [
+                (shape.min.x, shape.max.x),
+                (shape.min.y, shape.max.y),
+                (shape.min.z, shape.max.z),
+            ];
+            let (face_axis, reaches_face) = match face {
+                BlockDirection::West => (0, shape.min.x <= 0.0),
+                BlockDirection::East => (0, shape.max.x >= 1.0),
+                BlockDirection::Down => (1, shape.min.y <= 0.0),
+                BlockDirection::Up => (1, shape.max.y >= 1.0),
+                BlockDirection::North => (2, shape.min.z <= 0.0),
+                BlockDirection::South => (2, shape.max.z >= 1.0),
+            };
+            reaches_face
+                && axes
+                    .iter()
+                    .enumerate()
+                    .all(|(axis, (min, max))| axis == face_axis || (*min <= 0.0 && *max >= 1.0))
         })
 }
 

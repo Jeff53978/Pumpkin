@@ -2,6 +2,7 @@ use crate::entity::projectile::owner::ProjectileOwner;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::tag;
+use pumpkin_protocol::VarInt;
 use pumpkin_util::math::vector3::Vector3;
 use std::sync::LazyLock;
 use std::{
@@ -37,8 +38,6 @@ pub struct WindChargeEntity {
 
 /// Wind charges keep their speed, in air and in water.
 const INERTIA: f64 = 1.0;
-/// How far above the build limit a wind charge bursts on its own.
-const MAX_HEIGHT_ABOVE_WORLD: i32 = 30;
 
 pub static WIND_CHARGE_EXPLOSION_DAMAGE_CALCULATOR: LazyLock<Arc<SimpleExplosionDamageCalculator>> =
     LazyLock::new(|| {
@@ -140,24 +139,36 @@ impl EntityBase for WindChargeEntity {
         Some(&self.thrown_item_entity.owner)
     }
 
+    fn java_spawn_data(&self) -> VarInt {
+        VarInt(
+            self.get_owner_entity()
+                .map_or(0, |owner| owner.get_entity().entity_id),
+        )
+    }
+
     fn on_deflection(&self, by_attack: bool) {
         self.thrown_item_entity.on_deflection(by_attack);
     }
 
+    fn projectile_acceleration_power(&self) -> Option<f64> {
+        Some(self.thrown_item_entity.acceleration_power())
+    }
+
     fn tick(&self, caller: &dyn EntityBase, server: &Server) {
-        let entity = self.get_entity();
-        if entity.block_pos.load().0.y > entity.world.load().get_top_y() + MAX_HEIGHT_ABOVE_WORLD {
-            self.create_explosion(entity.pos.load());
-            entity.remove();
-            return;
-        }
-        self.thrown_item_entity
-            .process_tick(caller, server, INERTIA, INERTIA, false, |other| {
+        self.thrown_item_entity.process_tick(
+            caller,
+            server,
+            INERTIA,
+            INERTIA,
+            false,
+            |other| {
                 let other_type = other.get_entity().entity_type;
                 other_type != &EntityType::WIND_CHARGE
                     && other_type != &EntityType::BREEZE_WIND_CHARGE
                     && other_type != &EntityType::END_CRYSTAL
-            });
+            },
+            || self.create_explosion(self.get_entity().pos.load()),
+        );
 
         if let Some(cooldown) = self.deflect_cooldown() {
             let cooldown_ticks = cooldown.load(Ordering::Relaxed);
@@ -187,19 +198,27 @@ impl EntityBase for WindChargeEntity {
                 ..
             } => {
                 let world = self.get_entity().world.load();
-                let owner = self
-                    .thrown_item_entity
-                    .owner
-                    .get(&world)
-                    .filter(|owner| owner.get_living_entity().is_some());
-                entity.damage_with_context(
+                let owner = self.thrown_item_entity.owner.get(&world).and_then(|owner| {
+                    let living_owner = owner.get_living_entity()?;
+                    living_owner.set_last_hurt_mob(entity.as_ref());
+                    Some(owner)
+                });
+                if entity.damage_with_context(
                     entity.as_ref(),
                     1.0,
                     DamageType::WIND_CHARGE,
                     Some(hit_pos),
                     Some(self),
                     owner.as_deref(),
-                );
+                ) && entity.get_living_entity().is_some()
+                {
+                    crate::enchantment::EnchantmentHelper::do_post_attack_effects(
+                        entity.as_ref(),
+                        owner.as_deref(),
+                        Some(self),
+                        DamageType::WIND_CHARGE,
+                    );
+                }
                 self.create_explosion(self.get_entity().pos.load());
             }
             ProjectileHit::Block { face, hit_pos, .. } => {

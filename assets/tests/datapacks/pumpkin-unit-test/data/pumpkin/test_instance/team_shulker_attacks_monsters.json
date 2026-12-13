@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:team_shulker_attacks_monsters",
+  "max_ticks": 600,
+  "setup_ticks": 0
+}

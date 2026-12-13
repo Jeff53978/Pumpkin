@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:fire_cannot_hang_on_a_sign",
+  "max_ticks": 220,
+  "setup_ticks": 0
+}

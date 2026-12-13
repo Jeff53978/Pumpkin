@@ -1,10 +1,12 @@
+use std::sync::atomic::Ordering::Relaxed;
+
 use pumpkin_data::{
     Block,
     block_properties::{Facing, StickyPistonLikeProperties},
     entity::EntityType,
 };
-use pumpkin_gametest::{GameTestContext, GameTestResult};
-use pumpkin_util::math::position::BlockPos;
+use pumpkin_gametest::{GameTestContext, GameTestError, GameTestResult};
+use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 
 use crate::{
     entity::{mob::spawn::EntitySpawnReason, r#type::check_spawn_rules},
@@ -480,6 +482,71 @@ pub(super) async fn test_leaves_drop_saplings_without_tool(
                 (15..=120).contains(&saplings),
                 format!("found {saplings} saplings from 1000 leaves"),
             )
+        })
+        .then_succeed();
+    Ok(())
+}
+
+/// `Mob.isSunBurnTick` reads the sky light of the block holding the eyes, so one block overhead is
+/// enough shade even when every neighbouring column is open.
+pub(super) async fn test_single_block_roof_stops_sun_burn(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(9, 5, 5).await?;
+    test.build_floor(9, 5, &Block::STONE).await?;
+    test.set_block_default(&BlockPos::new(2, 3, 2), &Block::STONE)
+        .await?;
+    test.run_after_delay(20, |test| async move {
+        let world = server_world(&test)?;
+        let mut zombies = Vec::new();
+        for x in [2.5, 6.5] {
+            let handle = test
+                .spawn_entity("minecraft:zombie", Vector3::new(x, 1.0, 2.5))
+                .await?;
+            handle.set_no_ai(true)?;
+            zombies.push(
+                world
+                    .get_entity_by_id(handle.entity_id())
+                    .ok_or_else(|| GameTestError::World("Spawned zombie is missing".to_string()))?,
+            );
+        }
+        test.start_sequence()
+            .then_idle(300)
+            .then_execute(move |test| {
+                let burning =
+                    |index: usize| zombies[index].get_entity().fire_ticks.load(Relaxed) > 0;
+                let (roofed, open) = (burning(0), burning(1));
+                async move {
+                    test.assert_false(roofed, "the zombie under the roof burned")?;
+                    test.assert_true(open, "the zombie in the open did not burn")
+                }
+            })
+            .then_succeed();
+        Ok(())
+    });
+    Ok(())
+}
+
+/// Signs are only `ignitedByLava`: fire next to one without support goes out at once and the sign
+/// never burns.
+pub(super) async fn test_fire_cannot_hang_on_a_sign(test: GameTestContext) -> GameTestResult<()> {
+    test.set_dimensions(5, 5, 5).await?;
+    let sign = BlockPos::new(2, 2, 2);
+    let beside = BlockPos::new(3, 2, 2);
+    let plank_fire = BlockPos::new(2, 2, 3);
+    test.set_block_default(&BlockPos::new(2, 1, 2), &Block::STONE)
+        .await?;
+    test.set_block_default(&sign, &Block::OAK_SIGN).await?;
+    test.set_block_default(&beside, &Block::FIRE).await?;
+    test.assert_block_present(&beside, &Block::AIR).await?;
+
+    test.set_block_default(&BlockPos::new(2, 2, 4), &Block::OAK_PLANKS)
+        .await?;
+    test.set_block_default(&plank_fire, &Block::FIRE).await?;
+    test.assert_block_present(&plank_fire, &Block::FIRE).await?;
+    test.start_sequence()
+        .then_execute_for(200, move |test| async move {
+            test.assert_block_present(&sign, &Block::OAK_SIGN).await
         })
         .then_succeed();
     Ok(())

@@ -7,6 +7,7 @@ use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::{EntityStatus, EntityType};
+use pumpkin_data::fluid::Fluid;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
@@ -40,11 +41,7 @@ use crate::entity::{
     player::Player,
 };
 use crate::plugin::api::events::entity::entity_target::TargetReason;
-use crate::world::natural_spawner::{
-    is_valid_empty_spawn_block, is_valid_empty_spawn_block_ignoring_fluid,
-};
-
-use super::water_animal;
+use crate::world::natural_spawner::is_valid_empty_spawn_block;
 
 const IRON_INGOT_HEAL_AMOUNT: f32 = 25.0;
 const ATTACK_ANIMATION_TICKS: i32 = 10;
@@ -316,17 +313,13 @@ impl Mob for IronGolemEntity {
             return false;
         }
         let entity_type = &EntityType::IRON_GOLEM;
-        // The block the golem stands in is checked without its fluid, so water there is
-        // allowed, as iron farms rely on.
-        [pos.up(), pos.up().up()]
-            .iter()
-            .all(|pos| is_valid_empty_spawn_block(level, level.get_block_state(pos), entity_type))
-            && is_valid_empty_spawn_block_ignoring_fluid(
-                level,
-                level.get_block_state(&pos),
-                entity_type,
-            )
-            && water_animal::check_spawn_obstruction(self, level)
+        [pos.up(), pos.up_height(2)].iter().all(|pos| {
+            let state = level.get_block_state(pos);
+            is_valid_empty_spawn_block(level, state, Fluid::of_block_state(state.id), entity_type)
+        })
+            // Vanilla passes Fluids.EMPTY for the feet block, so golems can spawn standing in water.
+            && is_valid_empty_spawn_block(level, level.get_block_state(&pos), &Fluid::EMPTY, entity_type)
+            && level.world().is_unobstructed(self.get_entity())
     }
 
     fn mob_init_data_tracker(&self) {

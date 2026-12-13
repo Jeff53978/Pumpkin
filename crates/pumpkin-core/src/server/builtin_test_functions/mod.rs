@@ -18,6 +18,7 @@ mod entities_and_ai;
 mod fluids_and_sponge;
 mod fox;
 mod furnace_smelting;
+mod ghast;
 mod goat;
 mod golems;
 mod lamps_bulbs_and_noteblocks_extended;
@@ -38,6 +39,7 @@ mod redstone_logic_circuits;
 mod redstone_wire_and_power;
 mod scaffolding;
 mod sheep_shearing;
+mod shulker;
 mod sign_authorization;
 mod simulated_player;
 mod snow_golem_interaction;
@@ -91,6 +93,10 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:fox_eating_pickup_and_death_drop", fox::test_fox_eating_pickup_and_death_drop);
         register_test_function("pumpkin:fox_berry_harvesting_and_bush_immunity", fox::test_fox_berry_harvesting_and_bush_immunity);
         register_test_function("pumpkin:fox_trust_and_breeding_inheritance", fox::test_fox_trust_and_breeding_inheritance);
+        register_test_function("pumpkin:fox_defends_trusted_player_from_arrow", fox::test_fox_defends_trusted_player_from_arrow);
+        register_test_function("pumpkin:fox_defends_trusted_player_from_wind_charge", fox::test_fox_defends_trusted_player_from_wind_charge);
+        register_test_function("pumpkin:ghast_dies_to_reflected_fireball", ghast::test_ghast_dies_to_reflected_fireball);
+        register_test_function("pumpkin:ghast_does_not_fly_into_the_ground", ghast::test_ghast_does_not_fly_into_the_ground);
         register_test_function("pumpkin:goat_milking_adult_and_baby", goat::test_goat_milking_adult_and_baby);
         register_test_function("pumpkin:goat_rams_target_with_damage_and_knockback", goat::test_goat_rams_target_with_damage_and_knockback);
         register_test_function("pumpkin:goat_snaps_horn_on_block", goat::test_goat_snaps_horn_on_block);
@@ -378,5 +384,10 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:sticky_piston_leaves_glazed_terracotta", vanilla_parity_regressions::test_sticky_piston_leaves_glazed_terracotta);
         register_test_function("pumpkin:portals_link_to_their_own_nether", vanilla_parity_regressions::test_portals_link_to_their_own_nether);
         register_test_function("pumpkin:leaves_drop_sticks_without_tool", vanilla_parity_regressions::test_leaves_drop_sticks_without_tool);
+        register_test_function("pumpkin:single_block_roof_stops_sun_burn", vanilla_parity_regressions::test_single_block_roof_stops_sun_burn);
+        register_test_function("pumpkin:fire_cannot_hang_on_a_sign", vanilla_parity_regressions::test_fire_cannot_hang_on_a_sign);
+        register_test_function("pumpkin:closed_shulker_blocks_arrows", shulker::test_closed_shulker_blocks_arrows);
+        register_test_function("pumpkin:shulker_bullet_duplicates_shulker", shulker::test_shulker_bullet_duplicates_shulker);
+        register_test_function("pumpkin:team_shulker_attacks_monsters", shulker::test_team_shulker_attacks_monsters);
     });
 }

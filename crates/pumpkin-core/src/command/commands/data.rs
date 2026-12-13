@@ -1023,9 +1023,12 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
         let mut target_path_arg = argument("targetPath", NbtPathArgumentType);
 
         for &(mod_name, mod_mode) in &modify_modes {
+            // `insert` takes its index first, and its value/from/string sources
+            // hang under that index: `insert 1 value 9` is a complete command,
+            // and `insert value 9` reports the missing index instead of running
+            // with a default one (#4360).
             let mod_node = if mod_name == "insert" {
-                // The value, from and string branches hang below the index.
-                literal("insert").then(add_modify_sources(
+                literal(mod_name).then(add_modify_sources(
                     argument("index", IntegerArgumentType::any()),
                     target_kind,
                     mod_mode,
@@ -1034,6 +1037,7 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
             } else {
                 add_modify_sources(literal(mod_name), target_kind, mod_mode, &all_target_kinds)
             };
+
             target_path_arg = target_path_arg.then(mod_node);
         }
 

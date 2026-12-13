@@ -472,6 +472,7 @@ interface player {
         v-26-1,
         v-26-2,
         v-26-3,
+        v-26-4,
         unknown,
     }
 
@@ -903,6 +904,10 @@ interface player {
 
         /// Sends a system message to the player's chat.
         send-system-message: func (text: text-component, overlay: bool);
+
+        /// Sends `text` as a chat line from the player named `sender`, shown as `text` alone.
+        /// Clients see who sent it (chat head mods use this); Bedrock gets a system message.
+        send-chat-from: func (text: text-component, sender: string);
         /// Deletes a signed chat message from the player's chat window using its 256-byte signature.
         delete-message-by-signature: async func (signature: list<u8>);
         /// Deletes a signed chat message from the player's chat window using its signature cache ID.
@@ -1473,7 +1478,38 @@ interface player {
     }
 
     /// A handle to a player connected via the Java Edition.
+    /// The profile a new tab-list entry is added with.
+    record tab-entry-profile {
+        /// The profile name; may be empty for entries that are not real players.
+        name: string,
+        /// The skin shown as the entry's head.
+        skin: option<player-skin>,
+    }
+
+    /// One entry of a Player Info Update for a single Java player. Fields left as `none` are not sent.
+    record tab-entry-update {
+        /// The entry's UUID; need not belong to a real player.
+        id: uuid,
+        /// Adds the entry with this profile, replacing an existing entry with the same UUID.
+        add: option<tab-entry-profile>,
+        game-mode: option<game-mode>,
+        listed: option<bool>,
+        /// Latency in milliseconds.
+        latency: option<s32>,
+        /// `some(none)` clears the display name.
+        display-name: option<option<text-component>>,
+        /// Higher values are shown first (1.21.2+ clients).
+        list-order: option<s32>,
+        show-hat: option<bool>,
+    }
+
     resource java-player {
+        /// Adds or updates entries in this player's tab list only, as Player Info Update packets.
+        update-tab-entries: func(entries: list<tab-entry-update>);
+
+        /// Removes entries from this player's tab list only.
+        remove-tab-entries: func(ids: list<uuid>);
+
         /// Returns the Minecraft Java Edition version of the player.
         get-version: func() -> java-minecraft-version;
 

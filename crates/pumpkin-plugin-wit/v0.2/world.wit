@@ -414,6 +414,10 @@ interface %world {
         get-yaw: func() -> f32;
         get-pitch: func() -> f32;
         get-head-yaw: func() -> f32;
+        /// The direction the body faces, which can lag behind the head and movement yaw.
+        /// Entities that aren't living have no body rotation and return their yaw.
+        /// The server does not track it for players, so it is not meaningful for them.
+        get-body-yaw: func() -> f32;
 
         teleport: async func(pos: position, world-ref: %world);
         teleport-with-rotation: async func(pos: position, yaw: f32, pitch: f32, world-ref: %world);
@@ -722,6 +726,12 @@ interface %world {
 
         /// Reads the 4x4x4 biome samples for a section in Y, Z, X order.
         get-biomes: func(section-y: s32) -> list<biome>;
+
+        /// Reads a complete 16x16x16 section of block state IDs in Y, Z, X order.
+        get-block-state-ids: func(section-y: s32) -> list<u16>;
+
+        /// Returns packed block and sky light arrays for a section, omitting all-zero layers.
+        get-light-data: func(section-y: s32) -> tuple<option<list<u8>>, option<list<u8>>>;
 
         /// Gets the chunk's Z coordinate.
         get-z: func() -> s32;

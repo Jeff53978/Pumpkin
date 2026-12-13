@@ -56,12 +56,7 @@ pub struct ShulkerBulletEntity {
 use std::sync::atomic::AtomicU8;
 
 impl ShulkerBulletEntity {
-    pub fn new(
-        owner: &Entity,
-        target_id: i32,
-        target_pos: Vector3<f64>,
-        invalid_axis: Axis,
-    ) -> Self {
+    pub fn new(owner: &Entity, target: &Entity, invalid_axis: Axis) -> Self {
         let world = owner.world.load();
 
         // Position at the center of the shulker's bounding box
@@ -82,7 +77,7 @@ impl ShulkerBulletEntity {
         let bullet = Self {
             entity,
             owner: ProjectileOwner::new(Some(owner)),
-            target_id: AtomicI32::new(target_id),
+            target_id: AtomicI32::new(target.entity_id),
             current_dir: AtomicU8::new(DIR_UP),
             flight_steps: AtomicI32::new(0),
             target_delta_x: AtomicCell::new(0.0),
@@ -92,27 +87,27 @@ impl ShulkerBulletEntity {
 
         // Prime target_delta and flight_steps so movement begins on tick 1.
         let avoid_axis = invalid_axis as u8;
-        bullet.select_next_dir(avoid_axis, Some(target_pos));
+        bullet.select_next_dir(avoid_axis, Some(target));
 
         bullet
     }
 
     #[allow(clippy::similar_names)]
-    fn select_next_dir(&self, avoid_axis: u8, target_pos_opt: Option<Vector3<f64>>) {
-        const Y_OFFSET: f64 = 0.5;
+    fn select_next_dir(&self, avoid_axis: u8, target: Option<&Entity>) {
+        let y_offset = target.map_or(0.5, |target| f64::from(target.height()) * 0.5);
 
         let pos = self.entity.pos.load();
         let cur_bp = self.entity.block_pos.load();
         let world = self.entity.world.load();
 
         // Compute the target block position
-        let tbp = target_pos_opt.map_or_else(
+        let tbp = target.map(|target| target.pos.load()).map_or_else(
             || BlockPos::new(cur_bp.0.x, cur_bp.0.y - 1, cur_bp.0.z), // Default: below
             |tp| {
                 BlockPos::new(
                     // Target provided
                     tp.x.floor() as i32,
-                    (tp.y + Y_OFFSET).floor() as i32,
+                    (tp.y + y_offset).floor() as i32,
                     tp.z.floor() as i32,
                 )
             },
@@ -120,7 +115,7 @@ impl ShulkerBulletEntity {
 
         // ... and the "steering" target point.
         let target_x = f64::from(tbp.0.x) + 0.5;
-        let target_y = f64::from(tbp.0.y) + Y_OFFSET;
+        let target_y = f64::from(tbp.0.y) + y_offset;
         let target_z = f64::from(tbp.0.z) + 0.5;
 
         // If target block center is more than 2 blocks from bullet -> pick axis step.
@@ -354,6 +349,14 @@ impl EntityBase for ShulkerBulletEntity {
                     Some(self),
                     owner.as_deref(),
                 );
+                if hurt {
+                    crate::enchantment::EnchantmentHelper::do_post_attack_effects(
+                        target.as_ref(),
+                        owner.as_deref(),
+                        Some(self),
+                        DamageType::MOB_PROJECTILE,
+                    );
+                }
                 if hurt && let Some(living) = target.get_living_entity() {
                     let source_owner = self.owner.get(&world);
                     let source: &dyn EntityBase = source_owner.as_deref().unwrap_or(self);
@@ -462,14 +465,14 @@ impl EntityBase for ShulkerBulletEntity {
         if entity.is_removed() {
             return;
         }
-        let target_pos = Some(target.get_entity().pos.load());
+        let target = target.get_entity();
 
         let steps = self.flight_steps.load(Ordering::Relaxed);
         if steps > 0 {
             self.flight_steps.store(steps - 1, Ordering::Relaxed);
             if steps == 1 {
                 let dir = self.current_dir.load(Ordering::Relaxed);
-                self.select_next_dir(dir_axis(dir), target_pos);
+                self.select_next_dir(dir_axis(dir), Some(target));
             }
         }
 
@@ -478,26 +481,15 @@ impl EntityBase for ShulkerBulletEntity {
         let dir = self.current_dir.load(Ordering::Relaxed);
         if dir != DIR_NONE {
             let cur_bp = entity.block_pos.load();
-            if !is_empty_block(&world, &cur_bp, dir) {
-                // Solid obstacle -> navigate around it
-                self.select_next_dir(dir_axis(dir), target_pos);
-            } else if let Some(tp) = target_pos {
-                let axis = dir_axis(dir);
-                let tbp = BlockPos::new(
-                    tp.x.floor() as i32,
-                    tp.y.floor() as i32,
-                    tp.z.floor() as i32,
-                );
-                let cur_bp2 = entity.block_pos.load();
-                let reached = match axis {
-                    0 => cur_bp2.0.x == tbp.0.x,
-                    1 => cur_bp2.0.y == tbp.0.y,
-                    _ => cur_bp2.0.z == tbp.0.z,
-                };
-                if reached {
-                    // Aligned on this axis -> switch to next best axis
-                    self.select_next_dir(axis, Some(tp));
-                }
+            let axis = dir_axis(dir);
+            let target_pos = target.block_pos.load();
+            let aligned = match axis {
+                0 => cur_bp.0.x == target_pos.0.x,
+                1 => cur_bp.0.y == target_pos.0.y,
+                _ => cur_bp.0.z == target_pos.0.z,
+            };
+            if aligned || !is_empty_block(&world, &cur_bp, dir) {
+                self.select_next_dir(axis, Some(target));
             }
         }
     }

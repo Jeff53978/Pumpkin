@@ -24,6 +24,7 @@ use pumpkin_data::biome::Biome;
 use pumpkin_data::block_properties::blocks_movement;
 use pumpkin_data::data_component_impl::EquipmentSlot;
 use pumpkin_data::dimension::Dimension;
+use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::{EntityAttachments, EntityStatus};
 use pumpkin_data::fluid::Fluid;
 use pumpkin_data::item_stack::ItemStack;
@@ -409,6 +410,11 @@ pub trait EntityBase: Send + Sync + std::any::Any {
             .get(&self.get_entity().world.load())
     }
 
+    /// Returns the entity-specific data sent when a Java client starts tracking it.
+    fn java_spawn_data(&self) -> VarInt {
+        self.get_entity().data.load(Ordering::Relaxed).into()
+    }
+
     fn get_eye_pos(&self) -> Vector3<f64> {
         self.get_entity().get_eye_pos()
     }
@@ -591,6 +597,16 @@ pub trait EntityBase: Send + Sync + std::any::Any {
         self.get_entity().remove();
     }
 
+    /// `source` is the entity that dealt the hit, `cause` the attacker behind it.
+    fn is_invulnerable_to(
+        &self,
+        damage_type: &DamageType,
+        _source: Option<&dyn EntityBase>,
+        cause: Option<&dyn EntityBase>,
+    ) -> bool {
+        self.get_entity().is_invulnerable_to(damage_type, cause)
+    }
+
     /// Returns if damage was successful or not
     fn damage(&self, caller: &dyn EntityBase, amount: f32, damage_type: DamageType) -> bool {
         caller.damage_with_context(caller, amount, damage_type, None, None, None)
@@ -762,6 +778,11 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     /// Runs after this projectile was deflected, `by_attack` when a player hit it.
     fn on_deflection(&self, _by_attack: bool) {}
 
+    /// Returns the acceleration sent with Java motion updates for hurting projectiles.
+    fn projectile_acceleration_power(&self) -> Option<f64> {
+        None
+    }
+
     /// The horizontal direction a living entity hit by this projectile is pushed away from.
     /// `None` for anything that isn't a projectile.
     fn hurt_knockback_direction(&self, _hurt: &Entity) -> Option<(f64, f64)> {
@@ -868,11 +889,9 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     /// The base `Entity.playStepSound`: the step sound of the block walked on.
     fn play_block_step_sound(&self, state: &BlockState) {
         let sound_type = state.get_sound_type();
-        self.play_entity_sound(
-            sound_type.step_sound,
-            sound_type.volume * 0.15,
-            sound_type.pitch,
-        );
+        if let Some(step_sound) = sound_type.step_sound {
+            self.play_entity_sound(step_sound, sound_type.volume * 0.15, sound_type.pitch);
+        }
     }
 
     /// Vanilla `getSwimSound`.
@@ -972,7 +991,12 @@ pub trait EntityBase: Send + Sync + std::any::Any {
         )
     }
 
-    fn send_bedrock_spawn_packet(&self, client: &BedrockClient) {
+    /// Emits the entity's Bedrock spawn packets through the caller's sender.
+    fn send_bedrock_spawn_packets(
+        &self,
+        client: &BedrockClient,
+        send: &mut dyn FnMut(bytes::Bytes),
+    ) {
         let entity = self.get_entity();
         let runtime_id = entity.entity_id as u64;
         let identifier = self
@@ -1009,21 +1033,23 @@ pub trait EntityBase: Send + Sync + std::any::Any {
             passenger_of_block: None,
         };
         if let Ok(data) = client.serialize_packet(&packet) {
-            client.try_enqueue_packet(data);
+            send(data);
         }
     }
 
-    fn send_java_spawn_packet(&self, client: &JavaClient) {
+    /// Emits the entity's Java spawn packets through the caller's sender.
+    fn send_java_spawn_packets(&self, client: &JavaClient, send: &mut dyn FnMut(bytes::Bytes)) {
         let entity = self.get_entity();
         let metadata = self.java_spawn_metadata(CURRENT_MC_VERSION);
-        let spawn_packet = entity.create_spawn_packet();
+        let mut spawn_packet = entity.create_spawn_packet();
+        spawn_packet.data = self.java_spawn_data();
         if let Ok(data) = client.serialize_packet(&spawn_packet) {
-            client.try_enqueue_packet(data);
+            send(data);
         }
         if let Some(meta) = metadata {
             let meta_packet = CSetEntityMetadata::new(entity.entity_id.into(), meta);
             if let Ok(meta_data) = client.serialize_packet(&meta_packet) {
-                client.try_enqueue_packet(meta_data);
+                send(meta_data);
             }
         }
         let holder = entity
@@ -1036,7 +1062,7 @@ pub trait EntityBase: Send + Sync + std::any::Any {
                 true,
             );
             if let Ok(link_data) = client.serialize_packet(&link_packet) {
-                client.try_enqueue_packet(link_data);
+                send(link_data);
             }
         }
     }
@@ -1200,12 +1226,25 @@ pub trait EntityBase: Send + Sync + std::any::Any {
         fall_distance: f64,
         damage_modifier: f32,
     ) -> bool {
+        self.cause_fall_damage_from(caller, fall_distance, damage_modifier, DamageType::FALL)
+    }
+
+    /// Vanilla `causeFallDamage` with a damage source other than `fall`, such as `stalagmite`.
+    fn cause_fall_damage_from(
+        &self,
+        caller: &dyn EntityBase,
+        fall_distance: f64,
+        damage_modifier: f32,
+        damage_type: DamageType,
+    ) -> bool {
         self.get_living_entity().map_or_else(
             || {
                 self.get_entity()
-                    .cause_fall_damage(fall_distance, damage_modifier)
+                    .cause_fall_damage(fall_distance, damage_modifier, damage_type)
             },
-            |living| living.handle_fall_damage(caller, fall_distance, damage_modifier),
+            |living| {
+                living.handle_fall_damage_from(caller, fall_distance, damage_modifier, damage_type)
+            },
         )
     }
 
@@ -1339,6 +1378,9 @@ pub trait EntityBase: Send + Sync + std::any::Any {
         name = name.insertion(entity.entity_uuid.to_string());
         name
     }
+
+    /// Side effects of a subclass's removal, run once as the entity is removed from its world.
+    fn on_remove(&self, _reason: RemovalReason) {}
 
     /// Kills the Entity.
     fn kill(&self, caller: &dyn EntityBase) {
@@ -1695,6 +1737,7 @@ pub struct Entity {
     pub removal_reason: AtomicCell<Option<RemovalReason>>,
     // The passengers that entity has
     pub passengers: std::sync::Mutex<Vec<Arc<dyn EntityBase>>>,
+    pub(crate) tracking_pairing_lock: std::sync::Mutex<()>,
     /// The vehicle that entity is in
     pub vehicle: std::sync::Mutex<Option<Weak<dyn EntityBase>>>,
     /// The entity this entity is attached/leashed to (if any)
@@ -2002,6 +2045,7 @@ impl Entity {
             was_in_powder_snow: AtomicBool::new(false),
             removal_reason: AtomicCell::new(None),
             passengers: std::sync::Mutex::new(Vec::new()),
+            tracking_pairing_lock: std::sync::Mutex::new(()),
             vehicle: std::sync::Mutex::new(None),
             leashed_to: std::sync::Mutex::new(None),
             saved_leash_holder: std::sync::Mutex::new(None),
@@ -3232,7 +3276,7 @@ impl Entity {
                             in_fluid[i] = true;
 
                             if !is_pushed {
-                                fluids.insert(fluid.to_flowing().id, fluid.to_flowing());
+                                fluids.insert(fluid.id, fluid);
 
                                 continue;
                             }
@@ -3247,7 +3291,7 @@ impl Entity {
 
                             fluid_n[i] += 1;
 
-                            fluids.insert(fluid.to_flowing().id, fluid.to_flowing());
+                            fluids.insert(fluid.id, fluid);
                         }
                     }
                 }
@@ -3335,7 +3379,7 @@ impl Entity {
 
                 //     if offset <= 0.5
                 //         && (name == "OakFenceLikeProperties"
-                //             || name == "ResinBrickWallLikeProperties"
+                //             || name == "SnowBrickWallLikeProperties"
                 //             || name == "OakFenceGateLikeProperties"
                 //                 && OakFenceGateLikeProperties::from_state_id(state.id)
                 //                     .r#open)
@@ -4133,58 +4177,46 @@ impl Entity {
     /// Check if this entity type is immune to freezing
     pub fn is_freeze_immune(&self) -> bool {
         self.entity_type
-            .has_tag(&tag::EntityType::MINECRAFT_FREEZE_IMMUNE_ENTITY_TYPES)
+            .has_tag(&tag::EntityType::MINECRAFT_IMMUNE_TO_FREEZING)
     }
 
-    /// Mirrors vanilla `LivingEntity#canFreeze`: spectators and entities wearing
-    /// freeze-immune wearables (e.g. leather armor) cannot freeze.
+    /// Mirrors vanilla `LivingEntity#canFreeze`: spectators, entities wearing freeze-immune
+    /// wearables (e.g. leather armor) and burning entities cannot freeze.
     fn can_freeze(&self, caller: &dyn EntityBase) -> bool {
         if caller.get_mob().is_some_and(|mob| !mob.mob_can_freeze()) {
             return false;
         }
 
-        if caller.is_spectator() || self.is_freeze_immune() {
+        if caller.is_spectator()
+            || caller
+                .get_living_entity()
+                .is_some_and(LivingEntity::is_wearing_freeze_immune_wearables)
+        {
             return false;
         }
 
-        let Some(living) = caller.get_living_entity() else {
-            return true;
-        };
-
-        if let Ok(equipment) = living.entity_equipment.try_lock() {
-            for (slot, stack) in &equipment.equipment {
-                if (*slot == EquipmentSlot::HEAD
-                    || *slot == EquipmentSlot::CHEST
-                    || *slot == EquipmentSlot::LEGS
-                    || *slot == EquipmentSlot::FEET)
-                    && stack
-                        .get_item()
-                        .has_tag(&tag::Item::MINECRAFT_FREEZE_IMMUNE_WEARABLES)
-                {
-                    return false;
-                }
-            }
-        }
-
-        true
+        !self.is_freeze_immune() && !self.is_on_fire()
     }
 
     /// Ticks the frozen state of the entity.
     /// In powder snow and freezeable: `frozen_ticks` increases by 1 (up to `MAX_FROZEN_TICKS`)
-    /// Otherwise: `frozen_ticks` decreases by 2 (down to 0)
-    /// When fully frozen, deals 1 damage every 40 ticks
+    /// Unless freezing in powder snow or from the Freezing effect: `frozen_ticks` decreases by 2
+    /// When fully frozen, deals 1 damage (1.5 with the Freezing effect) every 40 ticks
     pub fn tick_frozen(&self, caller: &dyn EntityBase) {
         let can_freeze = self.can_freeze(caller);
         let in_powder_snow = self.is_in_powder_snow();
+        let has_freezing_effect = caller
+            .get_living_entity()
+            .is_some_and(|living| living.has_effect(&StatusEffect::FREEZING));
         let old_frozen_ticks = self.frozen_ticks.load(Ordering::Relaxed);
 
-        let new_frozen_ticks = if in_powder_snow && can_freeze {
-            // Increase frozen ticks when in powder snow
-            (old_frozen_ticks + 1).min(Self::MAX_FROZEN_TICKS)
-        } else {
-            // Vanilla: thaw whenever not in powder snow OR when freezing is prevented
-            (old_frozen_ticks - 2).max(0)
-        };
+        let mut new_frozen_ticks = old_frozen_ticks;
+        if in_powder_snow && can_freeze {
+            new_frozen_ticks = (new_frozen_ticks + 1).min(Self::MAX_FROZEN_TICKS);
+        }
+        if !can_freeze || !in_powder_snow && !has_freezing_effect {
+            new_frozen_ticks = (new_frozen_ticks - 2).max(0);
+        }
 
         // Only update and send metadata if the value changed
         if new_frozen_ticks != old_frozen_ticks {
@@ -4210,8 +4242,20 @@ impl Entity {
             if world.level_info.load().game_rules.freeze_damage
                 && let Some(entity) = world.get_entity_by_id(self.entity_id)
             {
-                entity.damage(entity.as_ref(), 1.0, DamageType::FREEZE);
+                let damage = if has_freezing_effect {
+                    effect::freezing::FreezingMobEffect::DAMAGE_VALUE
+                } else {
+                    1.0
+                };
+                entity.damage(entity.as_ref(), damage, DamageType::FREEZE);
             }
+        }
+    }
+
+    /// Vanilla `Entity.freezeForTicks`.
+    pub fn freeze_for_ticks(&self, caller: &dyn EntityBase, ticks: i32) {
+        if self.can_freeze(caller) {
+            self.set_frozen_ticks((self.get_frozen_ticks() + ticks).min(Self::MAX_FROZEN_TICKS));
         }
     }
 
@@ -5106,6 +5150,7 @@ impl Entity {
                 self.velocity.load(),
                 yaw.unwrap_or(self.yaw.load()),
                 pitch.unwrap_or(self.pitch.load()),
+                self.head_yaw.load(),
                 self.on_ground.load(Ordering::SeqCst),
             ),
         );
@@ -6133,25 +6178,40 @@ impl Entity {
     }
 
     /// Vanilla `Entity.causeFallDamage`: no damage, only the passengers take the fall.
-    pub fn cause_fall_damage(&self, fall_distance: f64, damage_modifier: f32) -> bool {
+    pub fn cause_fall_damage(
+        &self,
+        fall_distance: f64,
+        damage_modifier: f32,
+        damage_type: DamageType,
+    ) -> bool {
         if !self
             .entity_type
             .has_tag(&tag::EntityType::MINECRAFT_FALL_DAMAGE_IMMUNE)
         {
-            self.propagate_fall_to_passengers(fall_distance, damage_modifier);
+            self.propagate_fall_to_passengers(fall_distance, damage_modifier, damage_type);
         }
         false
     }
 
     /// Vanilla `propagateFallToPassengers`.
-    pub fn propagate_fall_to_passengers(&self, fall_distance: f64, damage_modifier: f32) {
+    pub fn propagate_fall_to_passengers(
+        &self,
+        fall_distance: f64,
+        damage_modifier: f32,
+        damage_type: DamageType,
+    ) {
         let passengers = self
             .passengers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         for passenger in passengers {
-            passenger.cause_fall_damage(passenger.as_ref(), fall_distance, damage_modifier);
+            passenger.cause_fall_damage_from(
+                passenger.as_ref(),
+                fall_distance,
+                damage_modifier,
+                damage_type,
+            );
         }
     }
 
@@ -6175,7 +6235,7 @@ impl Entity {
     }
 
     pub fn spawn_at_location_with_offset(&self, stack: ItemStack, offset: Vector3<f64>) {
-        if stack.is_empty() {
+        if stack.is_empty() || stack.is_broken() {
             return;
         }
         let world = self.world.load();
@@ -6297,6 +6357,14 @@ impl Entity {
         passenger: Arc<dyn EntityBase>,
         force: bool,
     ) -> bool {
+        let passenger_id = passenger.get_entity().entity_id;
+        let mut carrier = Some(vehicle.clone());
+        while let Some(current) = carrier {
+            if current.get_entity().entity_id == passenger_id {
+                return false;
+            }
+            carrier = current.get_entity().get_vehicle();
+        }
         if !force && !vehicle.can_add_passenger(passenger.as_ref()) {
             return false;
         }
@@ -6827,6 +6895,11 @@ impl Entity {
             }
             v if (v == EntityType::SPIDER.id || v == EntityType::CAVE_SPIDER.id)
                 && Block::from_state_id(state.id).id == Block::COBWEB.id =>
+            {
+                return;
+            }
+            v if v == EntityType::FROSTBITE.id
+                && Block::from_state_id(state.id).id == Block::POWDER_SNOW.id =>
             {
                 return;
             }
@@ -7643,7 +7716,7 @@ mod velocity_sync_tests {
 
 /// Writes a component the way vanilla's `ComponentSerialization.CODEC` saves it.
 pub(crate) fn text_component_to_nbt(component: &TextComponent) -> NbtTag {
-    let tag = component.to_nbt_tag_for_version(&JavaMinecraftVersion::V_26_3);
+    let tag = component.to_nbt_tag_for_version(&JavaMinecraftVersion::V_26_4);
     // A literal string starting with '{' would read back as legacy JSON, so keep it a compound.
     if let NbtTag::String(text) = &tag
         && text.starts_with('{')

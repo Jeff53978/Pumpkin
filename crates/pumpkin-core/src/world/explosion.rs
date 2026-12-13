@@ -14,9 +14,11 @@ use pumpkin_data::{
     sound::Sound,
     tag::{Tag, Taggable},
 };
+use pumpkin_protocol::java::client::play::CAddEntityMotion;
 use pumpkin_util::math::{
     boundingbox::BoundingBox, position::BlockPos, vector2::Vector2, vector3::Vector3,
 };
+use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::chunk::ChunkData;
 use pumpkin_world::world::BlockAccessor;
 use rand::seq::SliceRandom;
@@ -25,7 +27,6 @@ use rustc_hash::FxHashSet;
 use crate::{
     block::{ExplodeArgs, collect_loot},
     entity::{Entity, EntityBase, item::ItemEntity, projectile::is_redirectable, tnt::TNTEntity},
-    net::ClientPlatform,
     world::loot::LootContextParameters,
 };
 
@@ -383,8 +384,6 @@ pub struct Explosion<'a> {
     large_particle: Particle,
     sound: Sound,
     from_wind_charge: bool,
-    /// What each hit player's client adds to its own motion (`ClientboundExplodePacket.playerKnockback`).
-    player_knockback: std::sync::Mutex<Vec<(i32, Vector3<f64>)>>,
 }
 
 impl<'a> Explosion<'a> {
@@ -404,18 +403,7 @@ impl<'a> Explosion<'a> {
             large_particle: Particle::ExplosionEmitter,
             sound: Sound::EntityGenericExplode,
             from_wind_charge: false,
-            player_knockback: std::sync::Mutex::new(Vec::new()),
         }
-    }
-
-    /// The knockback the explosion gave `player_id`, for the packet that tells their client.
-    pub fn player_knockback(&self, player_id: i32) -> Option<Vector3<f64>> {
-        self.player_knockback
-            .lock()
-            .ok()?
-            .iter()
-            .find(|(id, _)| *id == player_id)
-            .map(|(_, knockback)| *knockback)
     }
 
     #[must_use]
@@ -796,11 +784,12 @@ impl<'a> Explosion<'a> {
             let knockback_power =
                 (1.0 - distance) * exposure * knockback_multiplier * (1.0 - knockback_resistance);
             let knockback = direction * knockback_power;
-            // Vanilla `ServerExplosion.hurtEntities`: creative flyers get no knockback packet.
-            if !entity_base
-                .get_player()
-                .is_some_and(|player| player.is_creative() && player.is_flying())
-            {
+            // Vanilla `isPushedByExplosions`: passengers and creative flyers get no knockback.
+            let pushed = !entity.has_vehicle()
+                && !entity_base
+                    .get_player()
+                    .is_some_and(|player| player.is_creative() && player.is_flying());
+            if pushed {
                 // A living entity's goes through `EntityKnockbackEvent`
                 let knockback = if entity_base.get_living_entity().is_some() {
                     entity.fire_knockback_events(knockback_power, knockback, None)
@@ -808,21 +797,26 @@ impl<'a> Explosion<'a> {
                     Some(knockback)
                 };
                 if let Some(knockback) = knockback {
-                    if entity_base.get_player().is_some_and(|player| {
-                        matches!(player.client.as_ref(), ClientPlatform::Java(_))
-                    }) {
-                        // The client adds it to its own motion; a set-motion packet would replace that
-                        // motion and drop all but the last of several simultaneous explosions.
-                        if let Ok(mut hit) = self.player_knockback.lock() {
-                            hit.push((entity.entity_id, knockback));
-                        }
-                    } else {
-                        entity.add_velocity(knockback);
-                    }
+                    Self::push(entity_base.as_ref(), knockback);
                 }
             }
 
             self.on_explosion_hit(entity_base.as_ref());
+        }
+    }
+
+    /// A player moves what it controls itself, so it gets the impulse to add instead.
+    fn push(entity_base: &dyn EntityBase, knockback: Vector3<f64>) {
+        let controller = entity_base.get_controlling_passenger();
+        let controller = controller.as_deref().unwrap_or(entity_base);
+        let entity = entity_base.get_entity();
+        if let Some(player) = controller.get_player()
+            && player.client.java_version() >= JavaMinecraftVersion::V_26_4
+        {
+            player
+                .try_send_client_packet(&CAddEntityMotion::new(entity.entity_id.into(), knockback));
+        } else {
+            entity.add_velocity(knockback);
         }
     }
 
