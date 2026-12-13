@@ -201,10 +201,13 @@ impl ShulkerEntity {
     fn find_attachable_face(&self, pos: &BlockPos) -> Option<BlockDirection> {
         let entity = &self.mob_entity.living_entity.entity;
         let world = entity.world.load();
+        // Vanilla `findAttachableSurface` -> `loadedAndEntityCanStandOnFace`: the neighbour's
+        // face towards the shulker must be sturdy (not just any solid block: no slab tops,
+        // panes or walls).
         for dir in BlockDirection::all() {
             let neighbour = pos.offset_direction(dir);
             let state = world.get_block_state(&neighbour);
-            if state.is_solid() {
+            if state.is_side_solid(dir.opposite()) {
                 return Some(dir);
             }
         }
@@ -222,7 +225,7 @@ impl ShulkerEntity {
 
         let neighbour = pos.offset_direction(face);
         let state = world.get_block_state(&neighbour);
-        state.is_solid()
+        state.is_side_solid(face.opposite())
     }
 
     fn find_new_attachment(&self) {
@@ -241,7 +244,8 @@ impl ShulkerEntity {
 
         let candidates: Vec<(i32, i32, i32)> = {
             let mut rng = rand::rng();
-            (0..20)
+            // Vanilla `teleportSomewhere` tries five positions.
+            (0..5)
                 .map(|_| {
                     (
                         rng.random_range(-MAX_TELEPORT_DISTANCE..=MAX_TELEPORT_DISTANCE),
