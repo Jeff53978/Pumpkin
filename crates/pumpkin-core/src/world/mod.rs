@@ -518,6 +518,12 @@ impl World {
         // TODO
         let generation_settings = NoiseSettings::from_dimension(&dimension);
         let level_time = LevelTime::for_dimension(&dimension, &level_info.load());
+        // Vanilla FlatLevelSource.getSeaLevel is -63 (glow squids need y <= sea level - 33)
+        let sea_level = if matches!(level.world_gen().as_ref(), WorldGenerator::Flat(_)) {
+            -63
+        } else {
+            generation_settings.sea_level
+        };
 
         // POI regions are loaded from disk when queried.
         let portal_poi = portal::PortalPoiStorage::new(level.level_folder.poi_folder.clone());
@@ -586,7 +592,8 @@ impl World {
             dimension,
             weather: std::sync::Mutex::new(Weather::new()),
             block_registry,
-            sea_level: generation_settings.sea_level,
+            // Vanilla FlatLevelSource.getSeaLevel is -63 (glow squids need y <= sea level - 33)
+            sea_level,
             min_y: i32::from(generation_settings.shape.min_y),
             synced_block_event_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             handling_tick: AtomicBool::new(false),
