@@ -3710,14 +3710,19 @@ impl Entity {
         // its cell while the neighbouring chunk is still loading.
         let bounds = self.bounding_box.load();
         let (x0, z0, x1, z1) = (
-            (bounds.min.x + motion.x.min(0.0) - 1.0).floor() as i32,
-            (bounds.min.z + motion.z.min(0.0) - 1.0).floor() as i32,
-            (bounds.max.x + motion.x.max(0.0) + 1.0).floor() as i32,
-            (bounds.max.z + motion.z.max(0.0) + 1.0).floor() as i32,
+            (bounds.min.x + motion.x.min(0.0)).floor() as i32,
+            (bounds.min.z + motion.z.min(0.0)).floor() as i32,
+            (bounds.max.x + motion.x.max(0.0)).floor() as i32,
+            (bounds.max.z + motion.z.max(0.0)).floor() as i32,
         );
         let crosses_chunk_edge = x0 >> 4 != x1 >> 4 || z0 >> 4 != z1 >> 4;
-        if crosses_chunk_edge && !self.world.load().has_chunks_at(x0, z0, x1, z1) {
-            return;
+        if crosses_chunk_edge {
+            let world = self.world.load();
+            if world.level.is_chunk_loaded(&self.chunk_pos.load())
+                && !world.has_chunks_at(x0, z0, x1, z1)
+            {
+                return;
+            }
         }
 
         if mover == MoverType::Piston {
