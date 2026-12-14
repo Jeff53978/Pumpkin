@@ -1508,7 +1508,7 @@ interface java-packets {
     old-diameter: f64,
     /// The diameter the border is moving toward.
     new-diameter: f64,
-    /// The time (in milliseconds) it will take to reach `new_diameter`.
+    /// The time (in game ticks) it will take to reach `new_diameter`.
     speed: s64,
     /// The maximum distance a player can be teleported by a portal
     /// before the border prevents the teleport.

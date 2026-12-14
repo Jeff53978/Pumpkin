@@ -1,3 +1,4 @@
+use pumpkin_data::block_state::PistonBehavior;
 use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use crate::{
@@ -25,6 +26,10 @@ impl MarkerEntity {
 }
 
 impl EntityBase for MarkerEntity {
+    fn piston_push_reaction(&self) -> PistonBehavior {
+        PistonBehavior::Ignore
+    }
+
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
         let data = self
             .data
@@ -72,7 +77,11 @@ impl EntityBase for MarkerEntity {
         false
     }
 
-    fn is_immune_to_explosion(&self) -> bool {
+    fn ignore_explosion(
+        &self,
+        _explosion: &crate::world::Explosion<'_>,
+        _world: &crate::world::World,
+    ) -> bool {
         true
     }
 

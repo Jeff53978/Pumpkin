@@ -1490,7 +1490,11 @@ impl Mob for VillagerEntity {
         Some(self)
     }
 
-    fn wants_to_pick_up(&self, stack: &ItemStack) -> bool {
+    fn wants_to_pick_up(
+        &self,
+        stack: &ItemStack,
+        _brain: Option<&crate::entity::ai::brain::BrainState>,
+    ) -> bool {
         let profession = self
             .villager_data
             .lock()
@@ -1515,7 +1519,7 @@ impl Mob for VillagerEntity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if !self.wants_to_pick_up(&stack) {
+        if !self.wants_to_pick_up(&stack, None) {
             return;
         }
         let mut remainder = stack.clone();

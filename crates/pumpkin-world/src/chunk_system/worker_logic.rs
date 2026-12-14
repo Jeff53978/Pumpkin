@@ -22,6 +22,10 @@ pub enum RecvChunk {
         stage: StagedChunkEnum,
         error: String,
     },
+    UnsupportedVersion {
+        pos: ChunkPos,
+        error: String,
+    },
 }
 
 /// Vanilla relights a chunk saved with `isLightOn` false. Under the default engine that is
@@ -156,6 +160,20 @@ pub async fn io_read_work(
                         },
                     };
                     if send.send((pos, received)).is_err() {
+                        break;
+                    }
+                }
+                LoadedData::Error((pos, err)) if err.is_unsupported_data_version() => {
+                    if send
+                        .send((
+                            pos,
+                            RecvChunk::UnsupportedVersion {
+                                pos,
+                                error: err.to_string(),
+                            },
+                        ))
+                        .is_err()
+                    {
                         break;
                     }
                 }

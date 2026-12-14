@@ -22,6 +22,7 @@ use crate::{
     generation::section_coords,
     level::LevelFolder,
     tick::{ScheduledTick, TickPriority, scheduler::ChunkTickScheduler},
+    world_info::{MAXIMUM_SUPPORTED_WORLD_DATA_VERSION, MINIMUM_SUPPORTED_WORLD_DATA_VERSION},
 };
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
@@ -31,7 +32,6 @@ use super::{
     palette::{BiomePalette, BlockPalette},
 };
 pub mod anvil;
-pub mod legacy;
 pub mod linear;
 pub mod pump;
 mod zstd;
@@ -351,6 +351,16 @@ fn read_pump_light(
     }
 }
 
+fn check_chunk_data_version(data_version: i32) -> Result<(), ChunkParsingError> {
+    if (MINIMUM_SUPPORTED_WORLD_DATA_VERSION..=MAXIMUM_SUPPORTED_WORLD_DATA_VERSION)
+        .contains(&data_version)
+    {
+        Ok(())
+    } else {
+        Err(ChunkParsingError::UnsupportedDataVersion(data_version))
+    }
+}
+
 impl ChunkData {
     #[allow(clippy::too_many_lines)]
     pub fn internal_from_bytes(
@@ -376,6 +386,11 @@ impl ChunkData {
         .map_err(|e| ChunkParsingError::ErrorDeserializingChunk(e.to_string()))?;
 
         let root_tag = nbt.root_tag;
+
+        let data_version = root_tag.get_int("DataVersion").ok_or_else(|| {
+            ChunkParsingError::ErrorDeserializingChunk("Missing DataVersion".to_string())
+        })?;
+        check_chunk_data_version(data_version)?;
 
         let x_pos = root_tag.get_int("xPos").ok_or_else(|| {
             ChunkParsingError::ErrorDeserializingChunk("Missing xPos".to_string())
@@ -1074,7 +1089,8 @@ impl ChunkData {
             )));
         }
 
-        let remap = legacy::remap_for(buf.get_i32());
+        let data_version = buf.get_i32();
+        check_chunk_data_version(data_version)?;
         let x_pos = buf.get_i32();
         let z_pos = buf.get_i32();
         if x_pos != position.x || z_pos != position.y {
@@ -1146,8 +1162,8 @@ impl ChunkData {
         let mut sky_lights = Vec::with_capacity(section_count);
 
         for _ in 0..section_count {
-            block_palettes.push(BlockPalette::read_pump_binary(&mut buf, remap)?);
-            biome_palettes.push(BiomePalette::read_pump_binary(&mut buf, remap)?);
+            block_palettes.push(BlockPalette::read_pump_binary(&mut buf)?);
+            biome_palettes.push(BiomePalette::read_pump_binary(&mut buf)?);
 
             if !buf.has_remaining() {
                 return Err(ChunkParsingError::ErrorDeserializingChunk(
@@ -1209,7 +1225,6 @@ impl ChunkData {
             let delay = buf.get_u8();
             let priority = i32::from(buf.get_i8());
             let raw_id = buf.get_u16();
-            let raw_id = remap.map_or(raw_id, |remap| remap.block(raw_id));
             if let Ok(priority) = TickPriority::try_from(priority)
                 && let Some(block_id) = BlockId::new(raw_id)
             {
@@ -1241,7 +1256,6 @@ impl ChunkData {
             let delay = buf.get_u8();
             let priority = i32::from(buf.get_i8());
             let raw_id = buf.get_u16();
-            let raw_id = remap.map_or(raw_id, |remap| remap.fluid(raw_id));
             if let Ok(priority) = TickPriority::try_from(priority)
                 && let Some(fluid) = Fluid::from_id(raw_id)
             {
@@ -1483,6 +1497,11 @@ impl ChunkEntityData {
             pumpkin_nbt::Nbt::read_unnamed(&mut reader)
         }
         .map_err(|e| ChunkParsingError::ErrorDeserializingChunk(e.to_string()))?;
+
+        let data_version = nbt.get_int("DataVersion").ok_or_else(|| {
+            ChunkParsingError::ErrorDeserializingChunk("Missing DataVersion".to_string())
+        })?;
+        check_chunk_data_version(data_version)?;
 
         let pos_array = match (nbt.get_int("Position-X"), nbt.get_int("Position-Z")) {
             (Some(x), Some(z)) => [x, z],
@@ -1766,7 +1785,7 @@ mod tests {
 
     fn test_chunk(sections: Vec<NbtCompound>) -> pumpkin_nbt::Nbt {
         let mut root = NbtCompound::new();
-        root.put_int("DataVersion", 5023);
+        root.put_int("DataVersion", WORLD_DATA_VERSION);
         root.put_int("xPos", 0);
         root.put_int("zPos", 0);
         root.put_string("Status", "minecraft:full".to_string());
@@ -2278,5 +2297,47 @@ mod tests {
         assert_eq!(light.sky_light[8].get(0, 0, 0), 15);
         assert_eq!(light.sky_light[4].get(0, 5, 0), 2);
         assert_eq!(light.sky_light[0].get(0, 15, 0), 9);
+    }
+
+    #[test]
+    fn chunk_rejects_older_data_version() {
+        use crate::chunk::{ChunkData, ChunkEntityData};
+        use pumpkin_util::math::vector2::Vector2;
+
+        let mut old_anvil = test_chunk(vec![test_section(-4, "minecraft:stone", true)]);
+        old_anvil
+            .root_tag
+            .put_int("DataVersion", WORLD_DATA_VERSION - 1);
+        assert!(matches!(
+            ChunkData::from_bytes(&old_anvil.write(), Vector2::new(0, 0)),
+            Err(ChunkReadingError::ParsingError(
+                ChunkParsingError::UnsupportedDataVersion(_)
+            ))
+        ));
+
+        let valid = ChunkData::from_bytes(
+            &test_chunk(vec![test_section(-4, "minecraft:stone", true)]).write(),
+            Vector2::new(0, 0),
+        )
+        .expect("current version chunk parses");
+        let mut pump_bytes = valid.to_pump_bytes().expect("pump serializes").to_vec();
+        pump_bytes[5..9].copy_from_slice(&(WORLD_DATA_VERSION - 1).to_be_bytes());
+        assert!(matches!(
+            ChunkData::from_bytes(&pump_bytes.into(), Vector2::new(0, 0)),
+            Err(ChunkReadingError::ParsingError(
+                ChunkParsingError::UnsupportedDataVersion(_)
+            ))
+        ));
+
+        let mut old_entity = NbtCompound::new();
+        old_entity.put_int("DataVersion", WORLD_DATA_VERSION - 1);
+        old_entity.put("Position", NbtTag::IntArray(vec![0, 0]));
+        let old_entity_bytes = pumpkin_nbt::Nbt::new(String::new(), old_entity).write();
+        assert!(matches!(
+            ChunkEntityData::from_bytes(&old_entity_bytes, Vector2::new(0, 0)),
+            Err(ChunkReadingError::ParsingError(
+                ChunkParsingError::UnsupportedDataVersion(_)
+            ))
+        ));
     }
 }

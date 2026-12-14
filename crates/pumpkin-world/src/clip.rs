@@ -256,7 +256,6 @@ fn clip_point(
 /// face the ray enters through. A ray that starts on a face and leaves it does not hit.
 fn clip_block_shapes(
     shapes: impl Iterator<Item = BoundingBox>,
-    _state: &BlockState,
     block_pos: &BlockPos,
     from: Vector3<f64>,
     to: Vector3<f64>,
@@ -290,7 +289,13 @@ fn clip_block_shapes(
     if inside {
         return Some((
             TEST_POINT_FRACTION,
-            BlockDirection::get_nearest(-delta.x, -delta.y, -delta.z),
+            // Vanilla `Direction.getApproximateNearest` narrows to float first.
+            BlockDirection::get_nearest(
+                f64::from(delta.x as f32),
+                f64::from(delta.y as f32),
+                f64::from(delta.z as f32),
+            )
+            .opposite(),
             test,
             true,
         ));
@@ -380,19 +385,6 @@ fn clip_fluid(
     intersects_aabb_with_hit(from, to, world_min, world_max)
 }
 
-/// Blocks whose vanilla visual shape is empty (`TransparentBlock`, `IronBarsBlock`,
-/// `PowderSnowBlock`).
-fn has_empty_visual_shape(block: &Block) -> bool {
-    let name = block.name;
-    name == "glass"
-        || name == "tinted_glass"
-        || name.ends_with("_stained_glass")
-        || name.ends_with("glass_pane")
-        || name.ends_with("_bars")
-        || name.ends_with("copper_grate")
-        || name == "powder_snow"
-}
-
 fn check_block(
     accessor: &(impl BlockAccessor + ?Sized),
     block_pos: &BlockPos,
@@ -403,19 +395,20 @@ fn check_block(
     let state = accessor.get_block_state(block_pos);
 
     let block_hit = match context.block {
-        // Vanilla `getVisualShape` is empty for glass, panes, bars, grates and powder snow:
-        // mobs see through them (villagers spotting a zombie behind glass, for one).
-        ClipBlock::Visual if has_empty_visual_shape(Block::from_state_id(state.id)) => None,
-        ClipBlock::Collider | ClipBlock::Visual => clip_block_shapes(
+        ClipBlock::Visual => clip_block_shapes(
+            state.get_block_visual_shapes_at(block_pos),
+            block_pos,
+            from,
+            to,
+        ),
+        ClipBlock::Collider => clip_block_shapes(
             state.get_block_collision_shapes_at(block_pos),
-            state,
             block_pos,
             from,
             to,
         ),
         ClipBlock::Outline => clip_block_shapes(
             state.get_block_outline_shapes_at(block_pos),
-            state,
             block_pos,
             from,
             to,
@@ -702,6 +695,50 @@ mod tests {
     }
 
     #[test]
+    fn ray_starting_on_a_block_face_only_hits_when_entering_the_block() {
+        let mut world = TestWorld::new();
+        let floor = BlockPos::new(0, 0, 0);
+        world.set_block(floor, &Block::STONE);
+        let from = Vector3::new(0.5, 1.0, 0.5);
+        let away = world.clip(&ClipContext::new(
+            from,
+            from.add_raw(2.0, 1.0, 0.0),
+            ClipBlock::Collider,
+            ClipFluid::None,
+        ));
+        assert!(away.is_miss());
+
+        let toward = world.clip(&ClipContext::new(
+            from,
+            from.add_raw(0.0, -2.0, 0.0),
+            ClipBlock::Collider,
+            ClipFluid::None,
+        ));
+        assert!(toward.is_inside);
+        assert_eq!(toward.block_pos, floor);
+        assert_eq!(BlockPos::floored_v(toward.location), floor);
+
+        let inside = Vector3::new(0.5, 0.5, 0.5);
+        let diagonal = world.clip(&ClipContext::new(
+            inside,
+            inside.add_raw(1.000_000_01, 1.0, 0.0),
+            ClipBlock::Collider,
+            ClipFluid::None,
+        ));
+        assert!(diagonal.is_inside);
+        assert_eq!(diagonal.direction, BlockDirection::Down);
+
+        let x_dominant = world.clip(&ClipContext::new(
+            inside,
+            inside.add_raw(1.01, 1.0, 0.0),
+            ClipBlock::Collider,
+            ClipFluid::None,
+        ));
+        assert!(x_dominant.is_inside);
+        assert_eq!(x_dominant.direction, BlockDirection::West);
+    }
+
+    #[test]
     fn visual_shapes_line_of_sight() {
         let mut world = TestWorld::new();
         let from = Vector3::new(0.5, 0.5, 0.5);
@@ -715,6 +752,28 @@ mod tests {
             ClipFluid::None,
         ));
         assert!(hit_air.is_miss());
+
+        world.set_block(BlockPos::new(2, 0, 0), &Block::GLASS);
+        assert!(
+            world
+                .clip(&ClipContext::new(
+                    from,
+                    to,
+                    ClipBlock::Visual,
+                    ClipFluid::None
+                ))
+                .is_miss()
+        );
+        assert!(
+            world
+                .clip(&ClipContext::new(
+                    from,
+                    to,
+                    ClipBlock::Collider,
+                    ClipFluid::None
+                ))
+                .is_hit()
+        );
 
         // Blocked line of sight with stone
         world.set_block(BlockPos::new(2, 0, 0), &Block::STONE);
@@ -759,21 +818,19 @@ mod vanilla_clip_tests {
 
     #[test]
     fn ray_leaving_a_face_it_starts_on_does_not_hit() {
-        let state = BlockState::from_id(Block::STONE.default_state.id);
         let pos = BlockPos::new(0, 3, 0);
         let from = Vector3::new(0.5, 4.0, 0.5);
         let to = Vector3::new(0.5, 4.0625, 1.5);
-        assert!(clip_block_shapes(full_block().into_iter(), state, &pos, from, to).is_none());
+        assert!(clip_block_shapes(full_block().into_iter(), &pos, from, to).is_none());
     }
 
     #[test]
     fn ray_entering_a_block_hits_the_face_it_crosses() {
-        let state = BlockState::from_id(Block::STONE.default_state.id);
         let pos = BlockPos::new(0, 3, 0);
         let from = Vector3::new(0.5, 5.0, 0.5);
         let to = Vector3::new(0.5, 3.5, 0.5);
         let (_, direction, hit, inside) =
-            clip_block_shapes(full_block().into_iter(), state, &pos, from, to).unwrap();
+            clip_block_shapes(full_block().into_iter(), &pos, from, to).unwrap();
         assert_eq!(direction, BlockDirection::Up);
         assert!((hit.y - 4.0).abs() < 1.0e-9);
         assert!(!inside);

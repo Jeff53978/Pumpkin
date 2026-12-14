@@ -45,31 +45,6 @@ pub trait FluidMetadata {
     fn ids() -> Box<[u16]>;
 }
 
-pub(crate) fn stop_vertical_movement_after_fall(entity: &dyn EntityBase) {
-    let entity = entity.get_entity();
-    let mut velocity = entity.velocity.load();
-    velocity.y = 0.0;
-    entity.velocity.store(velocity);
-}
-
-pub(crate) fn bounce_entity_after_fall(entity: &dyn EntityBase, bounce_multiplier: f64) {
-    let base_entity = entity.get_entity();
-    let mut velocity = base_entity.velocity.load();
-
-    if base_entity.is_sneaking() {
-        velocity.y = 0.0;
-    } else if velocity.y < 0.0 {
-        let entity_factor = if entity.get_living_entity().is_some() {
-            1.0
-        } else {
-            0.8
-        };
-        velocity.y = -velocity.y * bounce_multiplier * entity_factor;
-    }
-
-    base_entity.velocity.store(velocity);
-}
-
 pub trait BlockBehaviour: Send + Sync {
     fn is_valid_bonemeal_target(&self, _args: BonemealArgs<'_>) -> bool {
         false
@@ -149,12 +124,29 @@ pub trait BlockBehaviour: Send + Sync {
             .cause_fall_damage(args.entity, reduced_fall_distance, 1.0);
     }
 
-    fn update_entity_movement_after_fall_on(&self, args: UpdateEntityMovementAfterFallOnArgs<'_>) {
-        if args.block.bounce_restitution > 0.0 {
-            bounce_entity_after_fall(args.entity, f64::from(args.block.bounce_restitution));
-        } else {
-            stop_vertical_movement_after_fall(args.entity);
-        }
+    /// Vanilla `bounceOn`: after an entity bounced off this block. The bounce itself comes from
+    /// the block's `bounce_restitution`.
+    fn bounce_on(&self, _args: BounceOnArgs<'_>) {}
+
+    /// Vanilla `PistonStructureResolver.isSticky`: pulls its neighbours along when moved.
+    fn is_sticky(&self) -> bool {
+        false
+    }
+
+    /// This block's side of vanilla `PistonStructureResolver.canStickToEachOther`.
+    fn can_stick_to(&self, _other: &Block) -> bool {
+        true
+    }
+
+    /// Vanilla `PistonMovingBlockEntity.moveCollidedEntities`: launches the entities a piston
+    /// pushes it into.
+    fn launches_entities_when_moved(&self) -> bool {
+        false
+    }
+
+    /// Vanilla `PistonMovingBlockEntity.isStickyForEntities`: drags the entities on top along.
+    fn is_sticky_for_entities(&self) -> bool {
+        false
     }
 
     /// Called when a player starts digging this block, except in creative.
@@ -326,7 +318,6 @@ pub struct OnEntityStepArgs<'a> {
     pub state: &'a BlockState,
     pub position: &'a BlockPos,
     pub entity: &'a dyn EntityBase,
-    pub below_supporting_block: bool,
 }
 
 pub struct ExplodeArgs<'a> {
@@ -408,9 +399,13 @@ pub struct OnLandedUponArgs<'a> {
     pub entity: &'a dyn EntityBase,
 }
 
-pub struct UpdateEntityMovementAfterFallOnArgs<'a> {
+pub struct BounceOnArgs<'a> {
+    pub world: &'a Arc<World>,
     pub block: &'a Block,
+    pub state: &'a BlockState,
+    pub position: &'a BlockPos,
     pub entity: &'a dyn EntityBase,
+    pub fall_distance: f64,
 }
 
 pub struct AttackArgs<'a> {
@@ -516,6 +511,15 @@ pub fn collect_loot(
     pos: &BlockPos,
     params: &LootContextParameters,
 ) -> Vec<ItemStack> {
+    finish_loot(world, block, pos, roll_loot(world, block, params))
+}
+
+/// Evaluate predicates against the live block without firing drop callbacks.
+pub(crate) fn roll_loot(
+    world: &Arc<World>,
+    block: &Block,
+    params: &LootContextParameters,
+) -> Vec<ItemStack> {
     let Some(loot_table) = block.loot_table.and_then(|key| world.get_loot_table(key)) else {
         return Vec::new();
     };
@@ -531,7 +535,15 @@ pub fn collect_loot(
         ),
         ..params.clone()
     };
-    let items = crate::world::loot::generate_loot_from_handle(&loot_table, seed, &params);
+    crate::world::loot::generate_loot_from_handle(&loot_table, seed, &params)
+}
+
+pub(crate) fn finish_loot(
+    world: &Arc<World>,
+    block: &Block,
+    pos: &BlockPos,
+    items: Vec<ItemStack>,
+) -> Vec<ItemStack> {
     if items.is_empty() {
         return items;
     }
@@ -569,7 +581,19 @@ pub fn drop_loot(
     experience: bool,
     params: &LootContextParameters,
 ) {
-    for stack in collect_loot(world, block, pos, params) {
+    let items = roll_loot(world, block, params);
+    drop_rolled_loot(world, block, pos, experience, params, items);
+}
+
+pub(crate) fn drop_rolled_loot(
+    world: &Arc<World>,
+    block: &Block,
+    pos: &BlockPos,
+    experience: bool,
+    params: &LootContextParameters,
+    items: Vec<ItemStack>,
+) {
+    for stack in finish_loot(world, block, pos, items) {
         world.drop_stack(pos, stack);
     }
 
@@ -601,7 +625,7 @@ pub fn drop_loot(
 }
 
 pub fn calc_block_breaking(player: &Player, state: &BlockState, block: &'static Block) -> f32 {
-    let hardness = state.hardness;
+    let hardness = block.hardness;
     #[expect(clippy::float_cmp)]
     if hardness == -1.0 {
         // unbreakable

@@ -3,7 +3,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering},
 };
 
-use pumpkin_data::BlockState;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::entity::{EntityStatus, EntityType};
@@ -11,6 +10,7 @@ use pumpkin_data::fluid::Fluid;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
+use pumpkin_data::{BlockDirection, BlockState};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::bedrock::server::ActorEventID;
 use pumpkin_util::math::position::BlockPos;
@@ -22,7 +22,6 @@ use crate::entity::ai::behavior::hunting::{self, Hunt};
 use crate::entity::ai::target_match::TargetMatch;
 use crate::entity::crackiness::{Crackiness, CrackinessLevel};
 use crate::entity::mob::spawn::SpawnRuleLevel;
-use crate::entity::spawn_util::is_face_full_up;
 use crate::entity::{
     Entity, EntityBase,
     ai::behavior::neutral::apply_targets,
@@ -309,7 +308,10 @@ impl Mob for IronGolemEntity {
     fn check_spawn_obstruction(&self, level: &dyn SpawnRuleLevel) -> bool {
         let pos = self.get_entity().block_pos.load();
         // entityCanStandOn: a full top face of the collision shape below.
-        if !is_face_full_up(level.get_block_state(&pos.down())) {
+        if !level
+            .get_block_state(&pos.down())
+            .is_collision_face_full(BlockDirection::Up)
+        {
             return false;
         }
         let entity_type = &EntityType::IRON_GOLEM;
