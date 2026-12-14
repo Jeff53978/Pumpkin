@@ -83,9 +83,11 @@ fn process_loaded_chunk(chunk: Arc<crate::chunk::ChunkData>, level: &Level) -> C
         debug!(
             "Chunk {pos:?} has untrusted lighting, downgrading to Features stage for relighting"
         );
+        // Dark, like a freshly generated chunk: the light pass fills the sky above each column
+        // top, and anything it does not reach must stay unlit.
         let section_count = proto.light.sky_light.len();
         proto.light.sky_light = (0..section_count)
-            .map(|_| LightContainer::new_empty(15))
+            .map(|_| LightContainer::new_empty(0))
             .collect();
         proto.light.block_light = (0..section_count)
             .map(|_| LightContainer::new_empty(0))
@@ -509,23 +511,10 @@ mod tests {
     }
 
     #[test]
-    fn uniform_sections_alone_do_not_decide_relighting() {
-        // Without the flag the scan takes over, and the varied section is what saves the chunk.
-        assert!(!needs_relighting(
+    fn a_chunk_not_reported_lit_is_relit() {
+        assert!(needs_relighting(
             &lit_chunk(false),
             LightingEngineConfig::Default
         ));
-
-        let chunk = ChunkData::empty(0, 0);
-        let count = chunk.section.count;
-        {
-            let mut light = chunk
-                .light_engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            light.sky_light = (0..count).map(|_| LightContainer::Empty(15)).collect();
-            light.block_light = (0..count).map(|_| LightContainer::Empty(0)).collect();
-        };
-        assert!(needs_relighting(&chunk, LightingEngineConfig::Default));
     }
 }

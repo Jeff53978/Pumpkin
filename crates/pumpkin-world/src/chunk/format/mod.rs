@@ -441,7 +441,6 @@ impl ChunkData {
             (i32::from(max_y_section) - i32::from(min_y_section) + 1).max(0) as usize;
         let mut block_lights = vec![LightContainer::Empty(0); section_count];
         let mut sky_lights = vec![LightContainer::Empty(0); section_count];
-        let mut saved_sky_light = vec![false; section_count];
         let mut block_palettes = vec![BlockPalette::default(); section_count];
         let mut biome_palettes = vec![BiomePalette::default(); section_count];
 
@@ -493,7 +492,6 @@ impl ChunkData {
                         sky_light.filter(|data| data.len() == LightContainer::ARRAY_SIZE)
                     {
                         sky_lights[index] = LightContainer::Full(data);
-                        saved_sky_light[index] = true;
                     }
 
                     if let Some(bs_compound) = section_compound.get_compound("block_states") {
@@ -1586,7 +1584,6 @@ pub enum LightContainer {
 
 impl LightContainer {
     pub const DIM: usize = 16;
-    const MAX_LIGHT: u8 = 15;
     pub const ARRAY_SIZE: usize = Self::DIM * Self::DIM * Self::DIM / 2;
 
     #[must_use]
@@ -1711,35 +1708,6 @@ impl LightContainer {
                 value << 4 | value;
                 Self::ARRAY_SIZE
             ])),
-        }
-    }
-
-    /// Vanilla `SkyLightSectionStorage.getLightValue` for sections saved without sky light:
-    /// a column takes the level at the bottom of the nearest saved section above it, or full
-    /// sky light when there is none.
-    pub fn fill_missing_sky_light(sky_light: &mut [Self], saved: &[bool]) {
-        let mut above: Option<Self> = None;
-        for index in (0..sky_light.len()).rev() {
-            if saved.get(index).copied().unwrap_or(false) {
-                above = Some(sky_light[index].clone());
-                continue;
-            }
-            let filled = above
-                .as_ref()
-                .map_or(Self::Empty(Self::MAX_LIGHT), |section| {
-                    let mut filled = Self::Empty(0);
-                    for z in 0..Self::DIM {
-                        for x in 0..Self::DIM {
-                            let level = section.get(x, 0, z);
-                            for y in 0..Self::DIM {
-                                filled.set(x, y, z, level);
-                            }
-                        }
-                    }
-                    filled
-                });
-            sky_light[index] = filled.clone();
-            above = Some(filled);
         }
     }
 }
@@ -2268,35 +2236,6 @@ mod tests {
             // The test sections fill column x = 0; its top block is dirt at Y 15.
             assert_eq!(heightmaps.get(heightmap, 0, 9, -64), 15);
         }
-    }
-
-    /// Vanilla leaves sky light out of sections above the lit ones and of uniform ones below;
-    /// their level comes from the nearest saved section above, or full sky above all of them.
-    #[test]
-    fn anvil_sections_without_sky_light_follow_vanilla() {
-        use crate::chunk::ChunkData;
-        use pumpkin_util::math::vector2::Vector2;
-
-        let mut lit = test_section(0, "minecraft:stone", true);
-        let mut sky = vec![0i8; LightContainer::ARRAY_SIZE];
-        // Level 9 in the bottom layer of section 0, level 2 above it.
-        for (index, byte) in sky.iter_mut().enumerate() {
-            *byte = if index < 128 { 0x99u8 as i8 } else { 0x22 };
-        }
-        lit.put("SkyLight", NbtTag::ByteArray(sky.into_boxed_slice()));
-        let bytes = test_chunk(vec![
-            test_section(-4, "minecraft:stone", true),
-            lit,
-            test_section(4, "minecraft:air", true),
-        ])
-        .write();
-        let chunk = ChunkData::from_bytes(&bytes, Vector2::new(0, 0)).expect("chunk parses");
-
-        let light = chunk.light_engine.lock().unwrap();
-        // Sections are -4..=4; index 4 is section 0.
-        assert_eq!(light.sky_light[8].get(0, 0, 0), 15);
-        assert_eq!(light.sky_light[4].get(0, 5, 0), 2);
-        assert_eq!(light.sky_light[0].get(0, 15, 0), 9);
     }
 
     #[test]
