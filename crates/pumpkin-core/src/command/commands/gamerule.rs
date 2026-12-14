@@ -89,6 +89,12 @@ impl CommandExecutor for SetBoolExecutor {
 
         context.server().level_info.store(Arc::new(new_info));
 
+        if self.0 == GameRule::AdvanceTime {
+            // Vanilla `MinecraftServer.onGameRuleChanged`: clients run the clock themselves
+            for world in context.server().worlds.load().iter() {
+                world.send_time();
+            }
+        }
         if self.0 == GameRule::SpectatorsGenerateChunks {
             let server = context.server();
             for world in server.worlds.load().iter() {

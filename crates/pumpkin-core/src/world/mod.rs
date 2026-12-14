@@ -1445,14 +1445,19 @@ impl World {
         }
         self.level_info.store(Arc::new(new_info));
         if *rule == GameRule::AdvanceTime {
-            let level_time = self
-                .level_time
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            level_time.send_time(self);
+            self.send_time();
         }
         true
+    }
+
+    /// Sends the clock and whether it runs to every player in this world.
+    pub fn send_time(&self) {
+        let level_time = self
+            .level_time
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        level_time.send_time(self);
     }
 
     /// Vanilla `ServerLevel.isHandlingTick`.
