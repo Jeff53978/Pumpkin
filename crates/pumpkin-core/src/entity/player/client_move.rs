@@ -330,7 +330,7 @@ impl Player {
             client.client_is_floating.store(floating, Ordering::Relaxed);
         }
 
-        let pos_changed = delta.length_squared() > 0.0;
+        let pos_changed = delta.length_squared() > 0.0 || self.watched_pos.load() != pos;
         let rot_changed = self.look_changed(requested);
         self.apply_look(requested);
 
@@ -444,7 +444,10 @@ impl Player {
         let head = Self::packed_rot(entity.head_yaw.load());
         let delta = pos - last_pos;
 
-        if pos_changed && delta.length_squared() >= 64.0 {
+        // Beds, vehicles and teleports move the player without a step the others can follow
+        let out_of_sync = pos_changed && self.watched_pos.swap(pos) != last_pos;
+
+        if pos_changed && (out_of_sync || delta.length_squared() >= 64.0) {
             world.send_to_tracking_players_editioned(
                 entity,
                 &CEntityPositionSync::new(
@@ -495,11 +498,13 @@ impl Player {
     }
 }
 
+/// Vanilla `VecDeltaCodec.encode`: both ends are rounded, so the steps never drift apart.
 fn packed_delta(last_pos: Vector3<f64>, pos: Vector3<f64>) -> Vector3<i16> {
+    let encode = |value: f64| (value * 4096.0 + 0.5).floor() as i64;
     Vector3::new(
-        pos.x.mul_add(4096.0, -(last_pos.x * 4096.0)) as i16,
-        pos.y.mul_add(4096.0, -(last_pos.y * 4096.0)) as i16,
-        pos.z.mul_add(4096.0, -(last_pos.z * 4096.0)) as i16,
+        (encode(pos.x) - encode(last_pos.x)) as i16,
+        (encode(pos.y) - encode(last_pos.y)) as i16,
+        (encode(pos.z) - encode(last_pos.z)) as i16,
     )
 }
 

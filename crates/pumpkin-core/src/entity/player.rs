@@ -245,7 +245,7 @@ use crate::net::bedrock::play::{
 };
 use crate::net::java::Enqueued;
 use pumpkin_data::attributes::Attributes;
-use pumpkin_data::block_properties::HorizontalFacing;
+use pumpkin_data::block_properties::{HorizontalFacing, WhiteBedLikeProperties};
 use pumpkin_data::damage::DamageScaling;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::data_component_impl::{AttributeModifiersImpl, EnchantmentsImpl, Operation};
@@ -259,7 +259,9 @@ use pumpkin_data::particle::Particle;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::statistic::StatisticCategory;
 use pumpkin_data::tag::Taggable;
-use pumpkin_data::{Block, BlockState, Enchantment, screen::WindowType, tag, translation};
+use pumpkin_data::{
+    Block, BlockState, Enchantment, HorizontalFacingExt, screen::WindowType, tag, translation,
+};
 use pumpkin_inventory::mount_screen_handler::MountScreenHandler;
 use pumpkin_inventory::player::{
     player_inventory::PlayerInventory, player_screen_handler::PlayerScreenHandler,
@@ -309,6 +311,7 @@ use pumpkin_util::{Difficulty, GameMode, Hand};
 use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
 
 use crate::block;
+use crate::block::blocks::bed::BedBlock;
 use crate::block::blocks::straw_bed::StrawBedBlock;
 use crate::command::context::command_source::CommandSource;
 use crate::command::node::dispatcher::CommandDispatcher;
@@ -711,6 +714,8 @@ pub struct Player {
     pub teleport_id_count: AtomicI32,
     /// The pending teleport information, including the teleport ID and target location.
     pub awaiting_teleport: Mutex<Option<(VarInt, Vector3<f64>)>>,
+    /// Where the last broadcast move left this player for the others, vanilla `VecDeltaCodec`.
+    pub watched_pos: AtomicCell<Vector3<f64>>,
     /// The coordinates of the chunk section the player is currently watching.
     pub watched_section: AtomicCell<Cylindrical>,
     /// The last time the player performed an action (for idle timeout).
@@ -1020,6 +1025,7 @@ impl Player {
             gameprofile,
             client,
             awaiting_teleport: Mutex::new(None),
+            watched_pos: AtomicCell::new(Vector3::default()),
             breath_manager: BreathManager::default(),
             // TODO: Load this from previous instance
             hunger_manager: HungerManager::default(),
@@ -2956,11 +2962,18 @@ impl Player {
         if bed == &Block::STRAW_BED {
             StrawBedBlock::destroy_after_use(&world, bed_pos);
         } else if bed.has_tag(&tag::Block::MINECRAFT_BEDS) {
-            crate::block::blocks::bed::BedBlock::set_occupied(
-                false, &world, bed, &bed_pos, bed_state,
-            );
+            BedBlock::set_occupied(false, &world, bed, &bed_pos, bed_state);
         }
 
+        if bed == &Block::STRAW_BED || bed.has_tag(&tag::Block::MINECRAFT_BEDS) {
+            let facing = WhiteBedLikeProperties::from_state_id(bed_state)
+                .facing
+                .to_block_direction();
+            let (stand_up, yaw) =
+                BedBlock::stand_up_position(self.get_entity(), &world, &bed_pos, facing);
+            self.living_entity.entity.set_pos(stand_up);
+            self.living_entity.entity.set_rotation(yaw, 0.0);
+        }
         self.living_entity.entity.set_pose(EntityPose::Standing);
         self.living_entity.entity.set_pos(self.position());
         self.living_entity.entity.set_synced_data(
@@ -2982,6 +2995,9 @@ impl Player {
 
         self.sleeping_since.store(Some(Self::FULL_SLEEP_TICKS));
         self.sleeping_bed_pos.store(None);
+
+        let entity = self.get_entity();
+        self.request_teleport(entity.pos.load(), entity.yaw.load(), entity.pitch.load());
     }
 
     #[must_use]
@@ -4113,6 +4129,8 @@ impl Player {
     }
 
     pub fn jump(&self) {
+        // The server follows the jump, so knockback in the air builds on the right speed
+        self.living_entity.jump_from_ground(1.0);
         self.stats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

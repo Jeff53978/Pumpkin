@@ -2632,11 +2632,14 @@ impl LivingEntity {
                 velo.y = 0.0;
             }
             // Vanilla `restituteMovementAfterCollisions`: a wall stops or bounces that axis
-            let moved = if velo.horizontal_length_squared() > 0.0 {
+            let moved = if velo.horizontal_length_squared() > 0.0 || velo.y > 0.0 {
                 self.entity.collide(velo, caller).movement
             } else {
                 velo
             };
+            if velo.y > 0.0 && (velo.y - moved.y).abs() >= 1.0e-5 {
+                velo.y = 0.0;
+            }
             let x_hit = (velo.x - moved.x).abs() >= 1.0e-5;
             let z_hit = (velo.z - moved.z).abs() >= 1.0e-5;
             if x_hit || z_hit {
