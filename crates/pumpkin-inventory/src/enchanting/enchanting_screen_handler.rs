@@ -1,15 +1,16 @@
 use std::any::Any;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::inventory::Inventory;
 use pumpkin_data::Enchantment;
-use pumpkin_data::data_component_impl::EnchantableImpl;
+use pumpkin_data::data_component_impl::{EnchantableImpl, StoredEnchantmentsImpl};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::screen::WindowType;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::statistic::{CustomStatistic, StatisticCategory};
-use pumpkin_data::tag::{Enchantment as EnchantmentTag, Taggable};
+use pumpkin_data::tag::Enchantment as EnchantmentTag;
 use pumpkin_util::random::{RandomImpl, legacy_rand::LegacyRand};
 
 use crate::{
@@ -116,7 +117,7 @@ impl EnchantingTableScreenHandler {
 
                 for i in 0..3 {
                     let level = self.calculate_level_requirement(&mut random, i);
-                    self.level_requirements[i] = level;
+                    self.level_requirements[i] = if level < i as i32 + 1 { 0 } else { level };
                 }
 
                 for i in 0..3 {
@@ -190,19 +191,23 @@ impl EnchantingTableScreenHandler {
             + random.next_bounded_i32(enchantability / 4 + 1)
             + random.next_bounded_i32(enchantability / 4 + 1);
         let bonus = (random.next_f32() + random.next_f32() - 1.0) * 0.15;
-        enchant_level = (enchant_level as f32 * (1.0 + bonus)).round() as i32;
+        enchant_level = (enchant_level as f32 * bonus + enchant_level as f32).round() as i32;
         enchant_level = enchant_level.max(1);
 
+        let is_book = item.item == &Item::BOOK;
         let mut available = Vec::new();
-        for enchant in Enchantment::all() {
-            if enchant.has_tag(&EnchantmentTag::MINECRAFT_IN_ENCHANTING_TABLE)
-                && enchant.can_enchant(item.item)
-            {
+        // The weighted pick depends on the order of the tag
+        for enchant in EnchantmentTag::MINECRAFT_IN_ENCHANTING_TABLE
+            .1
+            .iter()
+            .filter_map(|id| Enchantment::from_id(*id as u8))
+        {
+            if is_book || enchant.is_primary_item(item.item) {
                 for l in (1..=enchant.max_level).rev() {
                     if enchant_level >= enchant.min_cost.calculate(l)
                         && enchant_level <= enchant.max_cost.calculate(l)
                     {
-                        available.push((*enchant, l));
+                        available.push((enchant, l));
                         break;
                     }
                 }
@@ -232,9 +237,8 @@ impl EnchantingTableScreenHandler {
         if let Some(s) = selected {
             result.push(s);
 
-            // Add more?
             let mut current_level = enchant_level;
-            while random.next_bounded_i32(50) <= (current_level + 1) / 2 {
+            while random.next_bounded_i32(50) <= current_level {
                 available.retain(|(e, _)| {
                     for (se, _) in &result {
                         if !e.are_compatible(se) {
@@ -259,6 +263,10 @@ impl EnchantingTableScreenHandler {
                 }
                 current_level /= 2;
             }
+        }
+
+        if is_book && result.len() > 1 {
+            result.remove(random.next_bounded_i32(result.len() as i32) as usize);
         }
 
         result
@@ -334,7 +342,9 @@ impl ScreenHandler for EnchantingTableScreenHandler {
         }
 
         let level_req = self.level_requirements[id as usize];
-        if player.experience_level() < level_req && !player.is_creative() {
+        if level_req <= 0
+            || (player.experience_level() < level_req.max(id + 1) && !player.is_creative())
+        {
             return false;
         }
 
@@ -375,8 +385,15 @@ impl ScreenHandler for EnchantingTableScreenHandler {
             self.inventory.set_stack(1, lapis_stack);
         }
 
-        for (enchant, level) in enchantments {
-            item_stack.add_enchantment(enchant, level as u16);
+        if item_stack.item == &Item::BOOK {
+            item_stack = item_stack.transmute_copy(&Item::ENCHANTED_BOOK, item_stack.item_count);
+            item_stack.set_data_component(StoredEnchantmentsImpl {
+                enchantment: Cow::Owned(enchantments),
+            });
+        } else {
+            for (enchant, level) in enchantments {
+                item_stack.add_enchantment(enchant, level as u16);
+            }
         }
         self.inventory.set_stack(0, item_stack);
 
@@ -462,10 +479,24 @@ impl ScreenHandler for EnchantingTableScreenHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pumpkin_data::tag::Taggable;
 
     #[test]
     fn lapis_slot_only_accepts_lapis_lazuli() {
         assert!(is_lapis(&ItemStack::new(1, &Item::LAPIS_LAZULI)));
         assert!(!is_lapis(&ItemStack::new(1, &Item::DIRT)));
+    }
+    /// Pumpkin-MC/Pumpkin#4703
+    #[test]
+    fn books_get_offers_from_the_table() {
+        let book = ItemStack::new(1, &Item::BOOK);
+        for seed in 0..100 {
+            let mut random = LegacyRand::from_seed(seed);
+            let offers = EnchantingTableScreenHandler::get_enchantment_list(&mut random, &book, 30);
+            assert!(!offers.is_empty(), "seed {seed} has no offer");
+            assert!(offers.iter().all(|(enchantment, _)| {
+                enchantment.has_tag(&EnchantmentTag::MINECRAFT_IN_ENCHANTING_TABLE)
+            }));
+        }
     }
 }
