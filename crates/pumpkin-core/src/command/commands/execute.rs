@@ -16,17 +16,15 @@
 use crate::command::argument_builder::{
     ArgumentBuilder, LiteralArgumentBuilder, RequiredArgumentBuilder, argument, command, literal,
 };
-use crate::command::argument_types::argument_type::JavaClientArgumentType;
 use crate::command::argument_types::block_predicate::BlockPredicateArgumentType;
-use crate::command::argument_types::client_parsed::ClientParsed;
 use crate::command::argument_types::coordinates::block_pos::BlockPosArgumentType;
 use crate::command::argument_types::coordinates::rotation::RotationArgumentType;
 use crate::command::argument_types::coordinates::swizzle::SwizzleArgumentType;
 use crate::command::argument_types::coordinates::vec3::Vec3ArgumentType;
 use crate::command::argument_types::core::double::DoubleArgumentType;
-use crate::command::argument_types::core::string::StringArgumentType;
 use crate::command::argument_types::entity::EntityArgumentType;
 use crate::command::argument_types::entity_anchor::{EntityAnchorArgumentType, EntityAnchorExt};
+use crate::command::argument_types::heightmap::{Heightmap, HeightmapArgumentType};
 use crate::command::argument_types::identifier::IdentifierArgumentType;
 use crate::command::argument_types::item_predicate::{ItemPredicate, ItemPredicateArgumentType};
 use crate::command::argument_types::nbt_path::{NbtPath, NbtPathArgumentType};
@@ -66,11 +64,17 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector2::Vector2;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
+use pumpkin_world::chunk::ChunkHeightmapType;
 use std::sync::Arc;
 use uuid::Uuid;
 
 const DESCRIPTION: &str = "Execute a command with a modified context.";
 const PERMISSION: &str = "minecraft:command.execute";
+
+static ERROR_NOT_LOADED: CommandErrorType<0> = CommandErrorType::new(
+    translation::java::ARGUMENT_POS_UNLOADED,
+    translation::java::ARGUMENT_POS_UNLOADED,
+);
 
 static ERROR_INVALID_DIMENSION: CommandErrorType<1> =
     CommandErrorType::new("argument.dimension.invalid", "argument.dimension.invalid");
@@ -159,15 +163,32 @@ fn execute_positioned_as_modifier(
 fn execute_positioned_over_modifier(
     context: &CommandContext,
 ) -> crate::command::node::RedirectModifierResult {
+    let heightmap = *context.get_argument::<Heightmap>("heightmap")?;
     let mut source = context.source.as_ref().clone();
     let pos = source.position;
     let block_x = pos.x.floor() as i32;
     let block_z = pos.z.floor() as i32;
 
-    if let Some(ref world) = source.world {
-        let top_y = world.get_top_block(Vector2::new(block_x, block_z));
-        source.position.y = (top_y + 1) as f64;
+    let world = context.world();
+    if !world
+        .level
+        .is_chunk_loaded(&Vector2::new(block_x >> 4, block_z >> 4))
+    {
+        return Err(ERROR_NOT_LOADED.create_without_context());
     }
+    let top_y = match heightmap {
+        Heightmap::WorldSurface => {
+            world.get_heightmap_height(ChunkHeightmapType::WorldSurface, block_x, block_z)
+        }
+        Heightmap::MotionBlocking => {
+            world.get_heightmap_height(ChunkHeightmapType::MotionBlocking, block_x, block_z)
+        }
+        Heightmap::MotionBlockingNoLeaves => {
+            world.get_heightmap_height(ChunkHeightmapType::MotionBlockingNoLeaves, block_x, block_z)
+        }
+        Heightmap::OceanFloor => world.get_ocean_floor_height(block_x, block_z),
+    };
+    source.position.y = f64::from(top_y + 1);
     Ok(vec![Arc::new(source)])
 }
 
@@ -1452,21 +1473,12 @@ pub fn register(dispatcher: &mut CommandDispatcher, registry: &PermissionRegistr
                         RedirectModifier::Custom(Arc::new(execute_positioned_as_modifier)),
                     )),
                 )
-                .then(
-                    literal("over").then(
-                        argument(
-                            "heightmap",
-                            ClientParsed::new(
-                                StringArgumentType::SingleWord,
-                                JavaClientArgumentType::Heightmap,
-                            ),
-                        )
-                        .redirect_with_modifier(
-                            Redirection::Root,
-                            RedirectModifier::Custom(Arc::new(execute_positioned_over_modifier)),
-                        ),
+                .then(literal("over").then(
+                    argument("heightmap", HeightmapArgumentType).redirect_with_modifier(
+                        Redirection::Root,
+                        RedirectModifier::Custom(Arc::new(execute_positioned_over_modifier)),
                     ),
-                )
+                ))
                 .then(
                     argument("pos", Vec3ArgumentType::Default).redirect_with_modifier(
                         Redirection::Root,

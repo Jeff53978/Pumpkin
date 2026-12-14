@@ -4106,6 +4106,19 @@ impl World {
             .unwrap_or(self.dimension.min_y)
     }
 
+    /// The top block that stops motion and is not a fluid. Vanilla keeps an `OCEAN_FLOOR`
+    /// heightmap for this; Pumpkin only needs it for commands, so it looks down the column.
+    pub fn get_ocean_floor_height(&self, x: i32, z: i32) -> i32 {
+        let top = self.get_heightmap_height(ChunkHeightmapType::MotionBlocking, x, z);
+        (self.min_y..=top)
+            .rev()
+            .find(|&y| {
+                let state = self.get_block_state(&BlockPos::new(x, y, z));
+                blocks_movement(state, state.id.to_block_id())
+            })
+            .unwrap_or(self.min_y - 1)
+    }
+
     pub fn get_heightmap_height(&self, height_map: ChunkHeightmapType, x: i32, z: i32) -> i32 {
         let chunk_pos = Vector2::new(x >> 4, z >> 4);
         self.level

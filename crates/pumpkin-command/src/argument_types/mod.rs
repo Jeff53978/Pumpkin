@@ -243,6 +243,7 @@ pub mod core;
 pub mod dialog;
 pub mod entity_anchor;
 pub mod gamemode;
+pub mod heightmap;
 pub mod hex_color;
 pub mod identifier;
 pub mod item;
