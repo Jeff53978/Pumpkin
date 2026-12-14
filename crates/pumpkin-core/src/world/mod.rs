@@ -3185,10 +3185,6 @@ impl World {
     where
         F: FnMut(&BoundingBox),
     {
-        if state.is_air() || !state.is_solid() {
-            return false;
-        }
-
         let mut shapes = state
             .get_block_collision_shapes_at(&pos)
             .map(|shape| shape.at_pos(pos));
