@@ -6,6 +6,7 @@ use pumpkin_data::item::Item;
 use pumpkin_data::villager::{
     VillagerTrade, VillagerTradeModifier, VillagerTradeSet, VillagerType,
 };
+use pumpkin_util::loot_table::{LootNumberProvider, parser::provider};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
@@ -103,11 +104,48 @@ impl From<VillagerTradeSet> for DynamicVillagerTradeSet {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// A number in a trade: a plain number or a provider that is rolled for every offer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TradeNumber(LootNumberProvider);
+
+impl<'de> Deserialize<'de> for TradeNumber {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        provider(&value)
+            .map(Self)
+            .ok_or_else(|| serde::de::Error::custom(format!("unsupported number provider {value}")))
+    }
+}
+
+impl TradeNumber {
+    fn sample_int(self) -> i32 {
+        match self.0 {
+            LootNumberProvider::Uniform { min, max } if min < max => {
+                rand::random_range(min as i32..=max as i32)
+            }
+            _ => self.sample_float().round() as i32,
+        }
+    }
+
+    fn sample_float(self) -> f32 {
+        match self.0 {
+            LootNumberProvider::Constant(value) => value as f32,
+            LootNumberProvider::Uniform { min, max } if min < max => {
+                rand::random_range(min as f32..max as f32)
+            }
+            LootNumberProvider::Uniform { min, .. } => min as f32,
+            LootNumberProvider::Binomial { n, probability } => (0..n)
+                .filter(|_| rand::random::<f32>() < probability)
+                .count() as f32,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct TradeItemDefinition {
     pub id: String,
     #[serde(default)]
-    pub count: Option<f32>,
+    pub count: Option<TradeNumber>,
 }
 
 fn deserialize_one_or_many_values<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
@@ -122,18 +160,18 @@ where
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct VillagerTradeDefinition {
     pub wants: TradeItemDefinition,
     #[serde(alias = "wants_b", default)]
     pub additional_wants: Option<TradeItemDefinition>,
     pub gives: TradeItemDefinition,
     #[serde(default)]
-    pub max_uses: Option<f32>,
+    pub max_uses: Option<TradeNumber>,
     #[serde(default)]
-    pub xp: Option<f32>,
+    pub xp: Option<TradeNumber>,
     #[serde(alias = "price_multiplier", default)]
-    pub reputation_discount: Option<f32>,
+    pub reputation_discount: Option<TradeNumber>,
     #[serde(
         default,
         alias = "given_item_modifiers",
@@ -152,17 +190,17 @@ pub enum TradesReference {
     Multiple(Vec<String>),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct TradeSetDefinition {
     #[serde(default = "default_amount")]
-    pub amount: f32,
+    pub amount: TradeNumber,
     pub trades: TradesReference,
     #[serde(default)]
     pub random_sequence: Option<String>,
 }
 
-const fn default_amount() -> f32 {
-    1.0
+const fn default_amount() -> TradeNumber {
+    TradeNumber(LootNumberProvider::Constant(1.0))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -334,7 +372,7 @@ impl TradeRegistry {
             .strip_prefix("minecraft:")
             .unwrap_or(&def.wants.id);
         let wants_item = Item::from_registry_key(wants_key)?;
-        let wants_count = def.wants.count.unwrap_or(1.0) as i32;
+        let wants_count = def.wants.count.map_or(1, TradeNumber::sample_int);
 
         let gives_key = def
             .gives
@@ -342,12 +380,12 @@ impl TradeRegistry {
             .strip_prefix("minecraft:")
             .unwrap_or(&def.gives.id);
         let gives_item = Item::from_registry_key(gives_key)?;
-        let gives_count = def.gives.count.unwrap_or(1.0) as i32;
+        let gives_count = def.gives.count.map_or(1, TradeNumber::sample_int);
 
         let wants_b = if let Some(b) = &def.additional_wants {
             let key = b.id.strip_prefix("minecraft:").unwrap_or(&b.id);
             let item = Item::from_registry_key(key)?;
-            let count = b.count.unwrap_or(1.0) as i32;
+            let count = b.count.map_or(1, TradeNumber::sample_int);
             Some(DynamicVillagerTradeItem { item, count })
         } else {
             None
@@ -367,9 +405,12 @@ impl TradeRegistry {
                 item: gives_item,
                 count: gives_count,
             },
-            max_uses: def.max_uses.unwrap_or(4.0) as i32,
-            xp: def.xp.unwrap_or(1.0) as i32,
-            price_multiplier: def.reputation_discount.unwrap_or(0.0),
+            max_uses: def.max_uses.map_or(4, TradeNumber::sample_int).max(1),
+            xp: def.xp.map_or(1, TradeNumber::sample_int).max(0),
+            price_multiplier: def
+                .reputation_discount
+                .map_or(0.0, TradeNumber::sample_float)
+                .max(0.0),
             modifier,
             allowed_types,
         })
@@ -418,7 +459,7 @@ impl TradeRegistry {
 
         Some(DynamicVillagerTradeSet {
             trades,
-            amount: set_def.amount.round() as i32,
+            amount: set_def.amount.sample_int(),
         })
     }
 
@@ -640,9 +681,12 @@ mod tests {
         let def: VillagerTradeDefinition = serde_json::from_str(json).unwrap();
         assert_eq!(def.gives.id, "minecraft:iron_leggings");
         assert_eq!(def.wants.id, "minecraft:emerald");
-        assert_eq!(def.wants.count, Some(7.0));
-        assert_eq!(def.max_uses, Some(12.0));
-        assert_eq!(def.reputation_discount, Some(0.2));
+        assert_eq!(def.wants.count.map(TradeNumber::sample_float), Some(7.0));
+        assert_eq!(def.max_uses.map(TradeNumber::sample_float), Some(12.0));
+        assert_eq!(
+            def.reputation_discount.map(TradeNumber::sample_float),
+            Some(0.2)
+        );
     }
 
     #[test]
@@ -654,11 +698,41 @@ mod tests {
         }"##;
 
         let def: TradeSetDefinition = serde_json::from_str(json).unwrap();
-        assert_eq!(def.amount, 2.0);
+        assert_eq!(def.amount.sample_float(), 2.0);
         match def.trades {
             TradesReference::Single(tag) => assert_eq!(tag, "#minecraft:armorer/level_1"),
             TradesReference::Multiple(_) => panic!("expected single trades reference"),
         }
+    }
+
+    const fn number(value: f64) -> TradeNumber {
+        TradeNumber(LootNumberProvider::Constant(value))
+    }
+
+    #[test]
+    fn trade_numbers_accept_providers() {
+        let json = r#"{
+            "wants": {
+                "id": "minecraft:emerald",
+                "count": { "type": "minecraft:uniform", "min": 2, "max": 4 }
+            },
+            "gives": { "id": "minecraft:bread", "count": 1 },
+            "max_uses": { "type": "minecraft:constant", "value": 12 },
+            "xp": 1,
+            "reputation_discount": 0.05
+        }"#;
+        let def: VillagerTradeDefinition = serde_json::from_str(json).unwrap();
+        let mut reg = TradeRegistry::new();
+        reg.trades.insert("test:uniform".to_string(), def);
+
+        let counts: HashSet<i32> = (0..200)
+            .map(|_| {
+                let trade = reg.resolve_trade_definition("test:uniform").unwrap();
+                assert_eq!(trade.max_uses, 12);
+                trade.wants.count
+            })
+            .collect();
+        assert_eq!(counts, HashSet::from([2, 3, 4]));
     }
 
     #[test]
@@ -668,7 +742,7 @@ mod tests {
         reg.trade_sets.insert(
             "minecraft:armorer/level_1".to_string(),
             TradeSetDefinition {
-                amount: 2.0,
+                amount: number(2.0),
                 trades: TradesReference::Single("#minecraft:armorer/level_1".to_string()),
                 random_sequence: None,
             },
@@ -684,16 +758,16 @@ mod tests {
             VillagerTradeDefinition {
                 wants: TradeItemDefinition {
                     id: "minecraft:emerald".to_string(),
-                    count: Some(7.0),
+                    count: Some(number(7.0)),
                 },
                 additional_wants: None,
                 gives: TradeItemDefinition {
                     id: "minecraft:iron_leggings".to_string(),
-                    count: Some(1.0),
+                    count: Some(number(1.0)),
                 },
-                max_uses: Some(12.0),
-                xp: Some(2.0),
-                reputation_discount: Some(0.2),
+                max_uses: Some(number(12.0)),
+                xp: Some(number(2.0)),
+                reputation_discount: Some(number(0.2)),
                 given_item_modifiers: Vec::new(),
                 merchant_predicate: None,
             },

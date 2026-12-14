@@ -103,7 +103,9 @@ fn level_based_chance(value: &Value) -> Option<(f32, f32)> {
     None
 }
 
-fn provider(value: &Value) -> Option<LootNumberProvider> {
+/// Parses a number provider: a plain number, uniform or binomial.
+#[must_use]
+pub fn provider(value: &Value) -> Option<LootNumberProvider> {
     if let Some(value) = scalar(value) {
         return Some(LootNumberProvider::Constant(value));
     }
