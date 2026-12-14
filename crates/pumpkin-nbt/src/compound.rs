@@ -1,7 +1,7 @@
 //! Storage and convenience methods for NBT compound tags.
 
 use std::collections::HashMap;
-use std::fmt::{Display, Formatter};
+use std::fmt::{Display, Formatter, Write};
 use uuid::Uuid;
 
 use crate::deserializer::NbtReadHelper;
@@ -397,71 +397,134 @@ impl From<NbtCompound> for NbtTag {
     }
 }
 
-/// SNBT display implementation for `NbtCompound`
+/// Vanilla `StringTag.quoteAndEscape`: double quotes, unless a double quote comes first.
+fn write_quoted(f: &mut Formatter<'_>, input: &str) -> std::fmt::Result {
+    let quote = match input.chars().find(|c| matches!(c, '"' | '\'')) {
+        Some('"') => '\'',
+        _ => '"',
+    };
+    f.write_char(quote)?;
+    for c in input.chars() {
+        match c {
+            '\\' => f.write_str("\\\\")?,
+            '\u{8}' => f.write_str("\\b")?,
+            '\t' => f.write_str("\\t")?,
+            '\n' => f.write_str("\\n")?,
+            '\u{c}' => f.write_str("\\f")?,
+            '\r' => f.write_str("\\r")?,
+            c if c < ' ' => write!(f, "\\x{:02x}", u32::from(c))?,
+            c if c == quote => write!(f, "\\{c}")?,
+            c => f.write_char(c)?,
+        }
+    }
+    f.write_char(quote)
+}
+
+/// Vanilla `StringTagVisitor.handleKeyEscape`.
+fn write_key(f: &mut Formatter<'_>, key: &str) -> std::fmt::Result {
+    let plain = key.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '.' | '_'))
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        && !key.eq_ignore_ascii_case("true")
+        && !key.eq_ignore_ascii_case("false");
+    if plain {
+        f.write_str(key)
+    } else {
+        write_quoted(f, key)
+    }
+}
+
+/// Java's `Double.toString` layout for a number Rust already wrote with the fewest digits.
+fn write_java_float(
+    f: &mut Formatter<'_>,
+    magnitude: f64,
+    plain: &str,
+    scientific: &str,
+) -> std::fmt::Result {
+    if magnitude.is_nan() {
+        return f.write_str("NaN");
+    }
+    if magnitude.is_infinite() {
+        return f.write_str(if plain.starts_with('-') {
+            "-Infinity"
+        } else {
+            "Infinity"
+        });
+    }
+    if magnitude == 0.0 || (1.0e-3..1.0e7).contains(&magnitude) {
+        return f.write_str(plain);
+    }
+    let (mantissa, exponent) = scientific.split_once('E').unwrap_or((scientific, "0"));
+    let fraction = if mantissa.contains('.') { "" } else { ".0" };
+    write!(f, "{mantissa}{fraction}E{exponent}")
+}
+
+fn write_separated<T>(
+    f: &mut Formatter<'_>,
+    items: impl IntoIterator<Item = T>,
+    mut write_item: impl FnMut(&mut Formatter<'_>, T) -> std::fmt::Result,
+) -> std::fmt::Result {
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            f.write_char(',')?;
+        }
+        write_item(f, item)?;
+    }
+    Ok(())
+}
+
+/// SNBT like vanilla `StringTagVisitor`, with sorted keys.
 impl Display for NbtCompound {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str("{")?;
-        for (i, (key, value)) in self.child_tags.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            write!(f, "{key}: {value}")?;
-        }
-        f.write_str("}")
+        let mut entries: Vec<_> = self.child_tags.iter().collect();
+        entries.sort_by_key(|(name, _)| *name);
+        f.write_char('{')?;
+        write_separated(f, entries, |f, (key, value)| {
+            write_key(f, key)?;
+            write!(f, ":{value}")
+        })?;
+        f.write_char('}')
     }
 }
 
 impl Display for NbtTag {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::End => Ok(()),
+            Self::End => f.write_str("END"),
             Self::Byte(v) => write!(f, "{v}b"),
             Self::Short(v) => write!(f, "{v}s"),
             Self::Int(v) => write!(f, "{v}"),
             Self::Long(v) => write!(f, "{v}L"),
-            Self::Float(v) => write!(f, "{v}f"),
-            Self::Double(v) => write!(f, "{v}d"),
-            Self::String(v) => write!(f, "\"{v}\""), // TODO: Proper escaping needed for robust SNBT
+            Self::Float(v) => {
+                write_java_float(f, f64::from(v.abs()), &format!("{v:?}"), &format!("{v:E}"))?;
+                f.write_char('f')
+            }
+            Self::Double(v) => {
+                write_java_float(f, v.abs(), &format!("{v:?}"), &format!("{v:E}"))?;
+                f.write_char('d')
+            }
+            Self::String(v) => write_quoted(f, v),
             Self::Compound(v) => write!(f, "{v}"),
             Self::ByteArray(v) => {
                 f.write_str("[B;")?;
-                for (i, byte) in v.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(",")?;
-                    }
-                    write!(f, " {byte}b")?;
-                }
-                f.write_str("]")
+                write_separated(f, v.iter(), |f, byte| write!(f, "{byte}B"))?;
+                f.write_char(']')
             }
             Self::List(v) => {
-                f.write_str("[")?;
-                for (i, tag) in v.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{tag}")?;
-                }
-                f.write_str("]")
+                f.write_char('[')?;
+                write_separated(f, v, |f, tag| write!(f, "{tag}"))?;
+                f.write_char(']')
             }
             Self::IntArray(v) => {
                 f.write_str("[I;")?;
-                for (i, int) in v.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(",")?;
-                    }
-                    write!(f, " {int}")?;
-                }
-                f.write_str("]")
+                write_separated(f, v, |f, int| write!(f, "{int}"))?;
+                f.write_char(']')
             }
             Self::LongArray(v) => {
                 f.write_str("[L;")?;
-                for (i, long) in v.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(",")?;
-                    }
-                    write!(f, " {long}L")?;
-                }
-                f.write_str("]")
+                write_separated(f, v, |f, long| write!(f, "{long}L"))?;
+                f.write_char(']')
             }
         }
     }
@@ -484,5 +547,29 @@ mod tests {
         let mut short = NbtCompound::new();
         short.put("UUID", crate::tag::NbtTag::IntArray(vec![1, 2, 3]));
         assert_eq!(short.get_uuid("UUID"), None);
+    }
+
+    #[test]
+    fn snbt_matches_vanilla_string_tag_visitor() {
+        use crate::tag::NbtTag;
+        for (tag, expected) in [
+            (NbtTag::Double(1.0), "1.0d"),
+            (NbtTag::Double(1.0e7), "1.0E7d"),
+            (NbtTag::Double(1.25e-4), "1.25E-4d"),
+            (NbtTag::Float(0.1), "0.1f"),
+            (NbtTag::LongArray(vec![1, 2]), "[L;1L,2L]"),
+            (
+                NbtTag::String(r#"say "hi" it's"#.into()),
+                r#"'say "hi" it\'s'"#,
+            ),
+            (NbtTag::String("a\\b\n".into()), r#""a\\b\n""#),
+        ] {
+            assert_eq!(tag.to_string(), expected);
+        }
+        let mut nbt = NbtCompound::new();
+        nbt.put("b c", NbtTag::Int(1));
+        nbt.put("a", NbtTag::List(vec![NbtTag::Byte(1), NbtTag::Byte(2)]));
+        nbt.put("true", NbtTag::Short(3));
+        assert_eq!(nbt.to_string(), r#"{a:[1b,2b],"b c":1,"true":3s}"#);
     }
 }

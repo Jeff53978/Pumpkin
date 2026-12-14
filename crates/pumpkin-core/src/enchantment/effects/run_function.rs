@@ -64,9 +64,10 @@ impl RunFunction {
             },
         );
 
-        if let Err(err) = server
-            .datapack_manager
-            .execute_function(&server, &source, &self.function)
+        if let Err(err) =
+            server
+                .datapack_manager
+                .execute_function(&server, &source, &self.function, None)
         {
             tracing::error!(
                 "Enchantment run_function effect failed for non-existent function {}: {err}",

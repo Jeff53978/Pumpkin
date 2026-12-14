@@ -2,25 +2,57 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use super::macros;
+
 pub fn load_test_functions<S: std::hash::BuildHasher>(
     functions: &mut HashMap<String, Vec<String>, S>,
 ) -> usize {
     let before = functions.len();
     for &id in pumpkin_data::test_function::all_test_function_names() {
         if let Some(content) = pumpkin_data::test_function::get_test_function_source(id) {
-            functions.insert(id.to_owned(), parse_function_content(content));
+            insert_function(functions, id.to_owned(), content);
         }
     }
     functions.len() - before
 }
 
-fn parse_function_content(content: &str) -> Vec<String> {
-    content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| line.strip_prefix('/').unwrap_or(line).to_string())
-        .collect()
+fn insert_function<S: std::hash::BuildHasher>(
+    functions: &mut HashMap<String, Vec<String>, S>,
+    id: String,
+    content: &str,
+) {
+    match parse_function_content(content) {
+        Ok(lines) => {
+            functions.insert(id, lines);
+        }
+        Err(error) => tracing::error!("Failed to load function {id}: {error}"),
+    }
+}
+
+/// Vanilla `CommandFunction.fromLines`. Macro lines keep their `$`.
+fn parse_function_content(content: &str) -> Result<Vec<String>, String> {
+    let mut commands = Vec::new();
+    let mut lines = content.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        let mut line = line.to_string();
+        while line.ends_with('\\') {
+            line.pop();
+            line.push_str(
+                lines
+                    .next()
+                    .ok_or_else(|| "Line continuation at end of file".to_string())?,
+            );
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(command) = line.strip_prefix('$') {
+            macros::parse(command)
+                .map_err(|error| format!("Can't parse function line '{command}': {error}"))?;
+        }
+        commands.push(line.strip_prefix('/').unwrap_or(&line).to_string());
+    }
+    Ok(commands)
 }
 
 pub fn load_functions_from_dir<S: std::hash::BuildHasher>(
@@ -60,7 +92,7 @@ fn load_functions_recursive<S: std::hash::BuildHasher>(
             let stem_path = stem_path.replace('\\', "/");
             let function_id = format!("{namespace}:{stem_path}");
             if let Ok(content) = fs::read_to_string(&path) {
-                functions.insert(function_id, parse_function_content(&content));
+                insert_function(functions, function_id, &content);
             }
         }
     }
@@ -123,7 +155,7 @@ mod tests {
     #[test]
     fn parse_mcfunction_content() {
         let content = "# This is a comment\nsay Hello world\n/give @p diamond 1\n\n# Another comment\ngive @p stick 5\n";
-        let lines = super::parse_function_content(content);
+        let lines = super::parse_function_content(content).unwrap();
 
         assert_eq!(
             lines,
@@ -133,5 +165,22 @@ mod tests {
                 "give @p stick 5".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn backslash_joins_the_next_line() {
+        let content = "give @p \\\n    diamond \\\r\n  1\n# a comment \\\nsay hidden\nsay done";
+        assert_eq!(
+            super::parse_function_content(content).unwrap(),
+            ["give @p diamond 1", "say done"]
+        );
+        assert!(super::parse_function_content("say a \\").is_err());
+    }
+
+    #[test]
+    fn invalid_macro_lines_reject_the_function() {
+        for line in ["$say no variable", "$say $(open", "$say $(a-b)"] {
+            assert!(super::parse_function_content(line).is_err(), "{line}");
+        }
     }
 }

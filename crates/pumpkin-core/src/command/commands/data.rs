@@ -930,7 +930,7 @@ fn add_modify_sources<B: ArgumentBuilder>(
     node.then(from_node).then(string_node)
 }
 
-fn make_target_arg(
+pub(super) fn make_target_arg(
     kind: TargetKind,
     name: &'static str,
 ) -> crate::command::argument_builder::RequiredArgumentBuilder {

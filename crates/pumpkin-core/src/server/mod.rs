@@ -556,7 +556,7 @@ impl Server {
         let source = crate::command::CommandSender::Console.into_source(&server);
         let _ = server
             .datapack_manager
-            .execute_function(&server, &source, "#minecraft:load");
+            .execute_function(&server, &source, "#minecraft:load", None);
 
         Ok(server)
     }
@@ -780,7 +780,7 @@ impl Server {
         let source = crate::command::CommandSender::Console.into_source(server);
         let _ = self
             .datapack_manager
-            .execute_function(server, &source, "#minecraft:load");
+            .execute_function(server, &source, "#minecraft:load", None);
 
         let dynamic_recipes = self.recipe_manager.get_dynamic_recipes_internal();
         for player in self.get_all_players() {
@@ -1747,7 +1747,7 @@ impl Server {
             .with_silent();
         let _ = self
             .datapack_manager
-            .execute_function(self, &source, "#minecraft:tick");
+            .execute_function(self, &source, "#minecraft:tick", None);
 
         self.plugin_manager.tick_loaders(self);
         self.scheduled_functions.tick(

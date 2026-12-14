@@ -228,7 +228,7 @@ fn run_function(server: &Arc<Server>, world: &Arc<World>, id: &str) {
         .with_silent();
     if let Err(error) = server
         .datapack_manager
-        .execute_function(server, &source, id)
+        .execute_function(server, &source, id, None)
     {
         error!(target: "pumpkin::gametest", "Test batch function '{id}' failed: {error}");
     }
