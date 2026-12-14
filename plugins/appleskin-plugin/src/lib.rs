@@ -19,7 +19,7 @@ use std::{
 use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Server,
     events::{
-        EventData, EventHandler, EventPriority, PlayerJoinEvent, PlayerLeaveEvent,
+        EventHandler, EventPriority, EventRef, PlayerJoinEvent, PlayerLeaveEvent,
         ServerTickEndEvent,
     },
     wit::pumpkin::plugin::game_rules::GameRule,
@@ -65,27 +65,27 @@ impl Plugin for AppleSkinPlugin {
         }
     }
 
-    fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         context.register_event_handler(
             SyncHandler(Arc::clone(&self.players)),
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler(
             ResetHandler(Arc::clone(&self.players)),
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler(
             LeaveHandler(Arc::clone(&self.players)),
             EventPriority::Normal,
             false,
-        )?;
+        );
         info!("AppleSkin sync loaded");
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
         Ok(())
     }
 }
@@ -93,47 +93,46 @@ impl Plugin for AppleSkinPlugin {
 struct SyncHandler(Players);
 
 impl EventHandler<ServerTickEndEvent> for SyncHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<ServerTickEndEvent>,
-    ) -> EventData<ServerTickEndEvent> {
-        let mut players = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    async fn handle(&self, server: Server, _event: EventRef<'_, ServerTickEndEvent>) {
         for player in server.get_all_players() {
             // Bedrock players have no AppleSkin.
             let Some(java) = player.as_java() else {
                 continue;
             };
-            let synced = players.entry(player.get_id().to_string()).or_default();
-
             let saturation = player.get_saturation();
-            if synced.saturation != Some(saturation) {
-                java.send_custom_payload(SATURATION, &saturation.to_be_bytes());
-                synced.saturation = Some(saturation);
-            }
-
             let exhaustion = player.get_exhaustion();
-            if synced
-                .exhaustion
-                .is_none_or(|last| (last - exhaustion).abs() >= EXHAUSTION_THRESHOLD)
-            {
-                java.send_custom_payload(EXHAUSTION, &exhaustion.to_be_bytes());
-                synced.exhaustion = Some(exhaustion);
-            }
-
             let natural_regeneration = player
                 .get_world()
                 .get_game_rule_bool(GameRule::NaturalHealthRegeneration)
                 .unwrap_or(true);
-            if synced.natural_regeneration.unwrap_or(true) != natural_regeneration {
-                java.send_custom_payload(NATURAL_REGENERATION, &[u8::from(natural_regeneration)]);
+
+            let mut payloads = Vec::new();
+            {
+                let mut players = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let synced = players.entry(player.get_id().to_string()).or_default();
+                if synced.saturation != Some(saturation) {
+                    payloads.push((SATURATION, saturation.to_be_bytes().to_vec()));
+                    synced.saturation = Some(saturation);
+                }
+                if synced
+                    .exhaustion
+                    .is_none_or(|last| (last - exhaustion).abs() >= EXHAUSTION_THRESHOLD)
+                {
+                    payloads.push((EXHAUSTION, exhaustion.to_be_bytes().to_vec()));
+                    synced.exhaustion = Some(exhaustion);
+                }
+                if synced.natural_regeneration.unwrap_or(true) != natural_regeneration {
+                    payloads.push((NATURAL_REGENERATION, vec![u8::from(natural_regeneration)]));
+                }
+                synced.natural_regeneration = Some(natural_regeneration);
             }
-            synced.natural_regeneration = Some(natural_regeneration);
+            for (channel, data) in payloads {
+                java.send_custom_payload(channel.to_string(), data).await;
+            }
         }
-        event
     }
 }
 
@@ -141,32 +140,28 @@ impl EventHandler<ServerTickEndEvent> for SyncHandler {
 struct ResetHandler(Players);
 
 impl EventHandler<PlayerJoinEvent> for ResetHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<PlayerJoinEvent>,
-    ) -> EventData<PlayerJoinEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerJoinEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&event.player.get_id().to_string());
-        event
     }
 }
 
 struct LeaveHandler(Players);
 
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<PlayerLeaveEvent>,
-    ) -> EventData<PlayerLeaveEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&event.player.get_id().to_string());
-        event
     }
 }
 

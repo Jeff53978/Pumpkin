@@ -19,5 +19,5 @@ Zet `pumpkin-appleskin.wasm` in de `plugins/` map. Er is geen config en de plugi
 ## Bouwen
 
 ```bash
-cargo build --release --target wasm32-wasip2
+cargo build --release --target wasm32-wasip3
 ```

@@ -7,10 +7,11 @@
 mod components;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -21,17 +22,18 @@ use std::{
 use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Screen, Server,
     command::{
-        Arg, Command, CommandError, CommandNode, CommandSender, CommandSuggestion, CommandSuggestions,
-        ConsumedArgs, SuggestionRequest,
+        Arg, Command, CommandError, CommandNode, CommandSender, CommandSuggestion,
+        CommandSuggestions, ConsumedArgs, SuggestionRequest,
     },
     commands::{CommandHandler, CommandSuggestionHandler},
     common::{BlockPos, ClickType},
     data_components::DataComponent,
     events::{
-        BlockBreakEvent, BlockBurnEvent, BlockPlaceEvent, EntityExplodeEvent, EventData, EventHandler, EventPriority, InteractAction,
-        InventoryClickEvent, InventoryCloseEvent, PlayerDeathEvent, PlayerInteractEvent,
-        PlayerJoinEvent, PlayerLeaveEvent, ServerTickEndEvent,
+        BlockBreakEvent, BlockBurnEvent, BlockPlaceEvent, EntityExplodeEvent, EventHandler,
+        EventPriority, EventRef, InventoryClickEvent, InventoryCloseEvent, PlayerDeathEvent,
+        PlayerInteractEvent, PlayerJoinEvent, PlayerLeaveEvent, ServerTickEndEvent,
     },
+    events_wit::InteractAction,
     gui::Gui,
     item_stack::ItemStack,
     permission::{self, PermissionLevel},
@@ -156,7 +158,7 @@ impl Shared {
         self.state().buffer.push(entry);
     }
 
-    fn flush(&self) {
+    async fn flush(&self) {
         let (entries, meta) = {
             let mut state = self.state();
             let entries = std::mem::take(&mut state.buffer);
@@ -213,7 +215,10 @@ impl Shared {
             .flatten()
             .filter_map(|file| {
                 let name = file.file_name().into_string().ok()?;
-                name.strip_prefix("log-")?.strip_suffix(".jsonl")?.parse().ok()
+                name.strip_prefix("log-")?
+                    .strip_suffix(".jsonl")?
+                    .parse()
+                    .ok()
             })
             .collect();
         weeks.sort_unstable_by(|a, b| b.cmp(a));
@@ -263,7 +268,7 @@ fn ago(secs: u64) -> String {
 }
 
 /// `1d2h30m10s`, a bare number counts as hours.
-fn parse_duration(text: &str) -> Option<u64> {
+async fn parse_duration(text: &str) -> Option<u64> {
     let mut total = 0;
     let mut number = String::new();
     for c in text.chars() {
@@ -349,8 +354,8 @@ fn component_by_name(name: &str) -> Option<DataComponent> {
         .map(|(_, component)| *component)
 }
 
-fn item_id(stack: &ItemStack) -> String {
-    let key = stack.get_registry_key();
+async fn item_id(stack: &ItemStack) -> String {
+    let key = stack.get_registry_key().await;
     if key.contains(':') {
         key
     } else {
@@ -358,45 +363,66 @@ fn item_id(stack: &ItemStack) -> String {
     }
 }
 
-fn is_empty(stack: &Option<ItemStack>) -> bool {
-    stack
-        .as_ref()
-        .is_none_or(|stack| stack.get_count() == 0 || item_id(stack) == "minecraft:air")
+async fn is_blank(stack: &ItemStack) -> bool {
+    stack.get_count().await == 0 || item_id(stack).await == "minecraft:air"
 }
 
-fn store_item(stack: &Option<ItemStack>) -> Option<StoredItem> {
-    if is_empty(stack) {
-        return None;
-    }
-    let stack = stack.as_ref()?;
+/// The stack, unless it is empty.
+async fn filled(stack: Option<&ItemStack>) -> Option<&ItemStack> {
+    let stack = stack?;
+    (!is_blank(stack).await).then_some(stack)
+}
+
+async fn store_item(stack: &Option<ItemStack>) -> Option<StoredItem> {
+    let stack = filled(stack.as_ref()).await?;
     let components = stack
         .get_components()
+        .await
         .into_iter()
-        .filter_map(|value| component_name(value.component).map(|name| (name.to_string(), value.value)))
+        .filter_map(|value| {
+            component_name(value.component).map(|name| (name.to_string(), value.value))
+        })
         .collect();
     Some(StoredItem {
-        id: item_id(stack),
-        count: stack.get_count(),
+        id: item_id(stack).await,
+        count: stack.get_count().await,
         components,
     })
 }
 
-fn restore_item(item: &Option<StoredItem>) -> Option<ItemStack> {
+async fn restore_item(item: &Option<StoredItem>) -> Option<ItemStack> {
     let item = item.as_ref()?;
     let stack = ItemStack::new(&item.id, item.count);
     for (name, value) in &item.components {
         if let Some(component) = component_by_name(name) {
-            stack.set_component(component, value);
+            stack.set_component(component, value.to_vec()).await;
         }
     }
     Some(stack)
+}
+
+async fn store_items(stacks: &[Option<ItemStack>]) -> Vec<Option<StoredItem>> {
+    let mut items = Vec::with_capacity(stacks.len());
+    for stack in stacks {
+        items.push(store_item(stack).await);
+    }
+    items
+}
+
+async fn restore_items(items: &[Option<StoredItem>]) -> Items {
+    let mut stacks = Vec::with_capacity(items.len());
+    for item in items {
+        stacks.push(restore_item(item).await);
+    }
+    stacks
 }
 
 /// Main slots 0..36 then boots, leggings, chest plate, helmet, offhand.
 fn read_inventory(player: &Player) -> Vec<Option<ItemStack>> {
     let inventory = player.get_inventory();
     let main = inventory.as_inventory();
-    let mut items: Vec<Option<ItemStack>> = (0..MAIN_SLOTS).map(|slot| main.get_item(slot)).collect();
+    let mut items: Vec<Option<ItemStack>> =
+        (0..MAIN_SLOTS).map(|slot| main.get_item(slot)).collect();
     items.push(inventory.get_boots());
     items.push(inventory.get_leggings());
     items.push(inventory.get_chestplate());
@@ -405,25 +431,27 @@ fn read_inventory(player: &Player) -> Vec<Option<ItemStack>> {
     items
 }
 
-fn write_inventory(player: &Player, items: Vec<Option<ItemStack>>) {
+async fn write_inventory(player: &Player, items: Vec<Option<ItemStack>>) {
     let inventory = player.get_inventory();
     let main = inventory.as_inventory();
     let mut items = items.into_iter();
     for slot in 0..MAIN_SLOTS {
-        main.set_item(slot, items.next().flatten());
+        main.set_item(slot, items.next().flatten()).await;
     }
-    inventory.set_boots(items.next().flatten());
-    inventory.set_leggings(items.next().flatten());
-    inventory.set_chestplate(items.next().flatten());
-    inventory.set_helmet(items.next().flatten());
-    inventory.set_off_hand(items.next().flatten());
+    inventory.set_boots(items.next().flatten()).await;
+    inventory.set_leggings(items.next().flatten()).await;
+    inventory.set_chestplate(items.next().flatten()).await;
+    inventory.set_helmet(items.next().flatten()).await;
+    inventory.set_off_hand(items.next().flatten()).await;
 }
 
 fn read_ender(player: &Player) -> Vec<Option<ItemStack>> {
-    (0..27u8).map(|slot| player.get_ender_chest_item(slot)).collect()
+    (0..27u8)
+        .map(|slot| player.get_ender_chest_item(slot))
+        .collect()
 }
 
-fn snapshot(shared: &Shared, player: &Player, reason: &str) {
+async fn snapshot(shared: &Shared, player: &Player, reason: &str) {
     let (x, y, z) = player.get_position();
     save_snapshot(
         shared,
@@ -433,11 +461,12 @@ fn snapshot(shared: &Shared, player: &Player, reason: &str) {
         [x as i32, y as i32, z as i32],
         &read_inventory(player),
         &read_ender(player),
-    );
+    )
+    .await;
 }
 
 /// Snapshot of a player that may be offline.
-fn snapshot_target(shared: &Shared, server: &Server, uuid: &str, reason: &str) {
+async fn snapshot_target(shared: &Shared, server: &Server, uuid: &str, reason: &str) {
     let (world, pos) = shared
         .state()
         .players
@@ -452,19 +481,31 @@ fn snapshot_target(shared: &Shared, server: &Server, uuid: &str, reason: &str) {
         pos,
         &target_inventory(server, uuid).unwrap_or_default(),
         &target_ender(server, uuid).unwrap_or_default(),
-    );
+    )
+    .await;
 }
 
-fn save_snapshot(shared: &Shared, uuid: &str, reason: &str, world: &str, pos: [i32; 3], inv: &Items, ender: &Items) {
+async fn save_snapshot(
+    shared: &Shared,
+    uuid: &str,
+    reason: &str,
+    world: &str,
+    pos: [i32; 3],
+    inv: &Items,
+    ender: &Items,
+) {
     let snap = Snapshot {
         t: now_secs(),
         reason: reason.to_string(),
         world: world.to_string(),
         pos,
-        inv: inv.iter().map(store_item).collect(),
-        ender: ender.iter().map(store_item).collect(),
+        inv: store_items(inv).await,
+        ender: store_items(ender).await,
     };
-    let path = shared.data_dir.join("snapshots").join(format!("{uuid}.json"));
+    let path = shared
+        .data_dir
+        .join("snapshots")
+        .join(format!("{uuid}.json"));
     let mut list: Vec<Snapshot> = fs::read_to_string(&path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -481,10 +522,15 @@ fn save_snapshot(shared: &Shared, uuid: &str, reason: &str, world: &str, pos: [i
 }
 
 fn load_snapshots(shared: &Shared, uuid: &str) -> Vec<Snapshot> {
-    fs::read_to_string(shared.data_dir.join("snapshots").join(format!("{uuid}.json")))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    fs::read_to_string(
+        shared
+            .data_dir
+            .join("snapshots")
+            .join(format!("{uuid}.json")),
+    )
+    .ok()
+    .and_then(|text| serde_json::from_str(&text).ok())
+    .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -505,17 +551,23 @@ fn find_world(server: &Server, name: &str, dimension: &str) -> Option<World> {
 struct BreakHandler(Arc<Shared>);
 
 impl EventHandler<BlockBreakEvent> for BreakHandler {
-    fn handle(&self, _server: Server, mut event: EventData<BlockBreakEvent>) -> EventData<BlockBreakEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, BlockBreakEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let Some(player) = event.player.as_ref() else {
-            return event;
+            return;
         };
         let uuid = player.get_id().to_string();
         let world = player.get_world();
         let pos = event.block_pos;
         if self.0.state().inspecting.contains(&uuid) {
             event.cancelled = true;
-            show_history_once(&self.0, player, &world, pos);
-            return event;
+            show_history_once(&self.0, player, &world, pos).await;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         }
         let state = world.get_block_state_id(pos);
         let nbt = world
@@ -539,22 +591,28 @@ impl EventHandler<BlockBreakEvent> for BreakHandler {
             nn: "minecraft:air".into(),
             nbt,
         });
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct PlaceHandler(Arc<Shared>);
 
 impl EventHandler<BlockPlaceEvent> for PlaceHandler {
-    fn handle(&self, _server: Server, mut event: EventData<BlockPlaceEvent>) -> EventData<BlockPlaceEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, BlockPlaceEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let player = &event.player;
         let uuid = player.get_id().to_string();
         let world = player.get_world();
         let pos = event.block_pos;
         if self.0.state().inspecting.contains(&uuid) {
             event.cancelled = true;
-            show_history_once(&self.0, player, &world, pos);
-            return event;
+            show_history_once(&self.0, player, &world, pos).await;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         }
         let before = world.get_block_state_id(pos);
         let before_name = world.get_block(pos).name;
@@ -562,8 +620,10 @@ impl EventHandler<BlockPlaceEvent> for PlaceHandler {
         let name = player.get_name();
         let placed = event.block_placed.clone();
         let slot = Mutex::new(Some((name, uuid, before_name, placed)));
-        schedule_delayed_task(1, move |server| {
-            let Some((name, uuid, before_name, placed)) = slot.lock().ok().and_then(|mut guard| guard.take()) else {
+        schedule_delayed_task(1, move |server| async move {
+            let Some((name, uuid, before_name, placed)) =
+                slot.lock().ok().and_then(|mut guard| guard.take())
+            else {
                 return;
             };
             let Some(world) = find_world(&server, &world.get_name(), &world.get_dimension()) else {
@@ -591,16 +651,19 @@ impl EventHandler<BlockPlaceEvent> for PlaceHandler {
                 nbt: String::new(),
             });
         });
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct BurnHandler(Arc<Shared>);
 
 impl EventHandler<BlockBurnEvent> for BurnHandler {
-    fn handle(&self, _server: Server, event: EventData<BlockBurnEvent>) -> EventData<BlockBurnEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, BlockBurnEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         if event.cancelled {
-            return event;
+            return;
         }
         let world = &event.target_world;
         let pos = event.block_pos;
@@ -621,7 +684,6 @@ impl EventHandler<BlockBurnEvent> for BurnHandler {
             nn: "minecraft:air".into(),
             nbt: String::new(),
         });
-        event
     }
 }
 
@@ -630,9 +692,12 @@ impl EventHandler<BlockBurnEvent> for BurnHandler {
 struct ExplodeHandler(Arc<Shared>);
 
 impl EventHandler<EntityExplodeEvent> for ExplodeHandler {
-    fn handle(&self, _server: Server, event: EventData<EntityExplodeEvent>) -> EventData<EntityExplodeEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, EntityExplodeEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         if event.cancelled {
-            return event;
+            return;
         }
         let world = &event.target_world;
         let (cx, cy, cz) = event.position;
@@ -656,7 +721,10 @@ impl EventHandler<EntityExplodeEvent> for ExplodeHandler {
                         .entry(state)
                         .or_insert_with(|| world.get_block(pos).name)
                         .clone();
-                    if name != "minecraft:air" && name != "minecraft:cave_air" && name != "minecraft:void_air" {
+                    if name != "minecraft:air"
+                        && name != "minecraft:cave_air"
+                        && name != "minecraft:void_air"
+                    {
                         before.push((pos, state, name));
                     }
                 }
@@ -665,7 +733,7 @@ impl EventHandler<EntityExplodeEvent> for ExplodeHandler {
         let shared = Arc::clone(&self.0);
         let (name, dim) = (world.get_name(), world.get_dimension());
         let slot = Mutex::new(Some(before));
-        schedule_delayed_task(1, move |server| {
+        schedule_delayed_task(1, move |server| async move {
             let Some(before) = slot.lock().ok().and_then(|mut guard| guard.take()) else {
                 return;
             };
@@ -696,7 +764,6 @@ impl EventHandler<EntityExplodeEvent> for ExplodeHandler {
                 });
             }
         });
-        event
     }
 }
 
@@ -710,18 +777,26 @@ fn container_size(screen: &Screen) -> Option<i16> {
         Screen::Generic9x6 => 54,
         Screen::Generic3x3 | Screen::Crafter3x3 => 9,
         Screen::Hopper | Screen::BrewingStand => 5,
-        Screen::Furnace | Screen::BlastFurnace | Screen::Smoker | Screen::Anvil | Screen::Grindstone
+        Screen::Furnace
+        | Screen::BlastFurnace
+        | Screen::Smoker
+        | Screen::Anvil
+        | Screen::Grindstone
         | Screen::CartographyTable => 3,
         Screen::Smithing | Screen::Loom => 4,
         Screen::Enchantment | Screen::Stonecutter => 2,
         Screen::Lectern | Screen::Beacon => 1,
-        Screen::Crafting | Screen::Merchant => return None,
+        Screen::Crafting | Screen::Merchant | Screen::Jukebox => return None,
     })
 }
 
 fn screen_name(screen: &Screen) -> &'static str {
     match screen {
-        Screen::Generic9x1 | Screen::Generic9x2 | Screen::Generic9x3 | Screen::Generic9x4 | Screen::Generic9x5
+        Screen::Generic9x1
+        | Screen::Generic9x2
+        | Screen::Generic9x3
+        | Screen::Generic9x4
+        | Screen::Generic9x5
         | Screen::Generic9x6 => "chest",
         Screen::ShulkerBox => "shulker box",
         Screen::Generic3x3 => "dispenser",
@@ -740,13 +815,14 @@ fn screen_name(screen: &Screen) -> &'static str {
         Screen::Stonecutter => "stonecutter",
         Screen::Lectern => "lectern",
         Screen::Beacon => "beacon",
+        Screen::Jukebox => "jukebox",
         Screen::Crafting | Screen::Merchant => "crafting",
     }
 }
 
 /// Logs what moves in or out of the container a player has open. Counts of clicks that merge or
 /// split stacks are the stack sizes involved, not exact.
-fn log_container_click(shared: &Shared, event: &pumpkin_plugin_api::wit::pumpkin::plugin::event::InventoryClickEventData) {
+async fn log_container_click(shared: &Shared, event: &InventoryClickEvent) {
     let Some(screen) = event.window_type.as_ref() else {
         return;
     };
@@ -757,36 +833,53 @@ fn log_container_click(shared: &Shared, event: &pumpkin_plugin_api::wit::pumpkin
     let Some((world, dim, pos)) = shared.state().containers.get(&uuid).cloned() else {
         return;
     };
-    let clicked = event.clicked_item.as_ref().filter(|stack| !is_empty(&Some(clone_stack(stack))));
-    let cursor = event.cursor.as_ref().filter(|stack| !is_empty(&Some(clone_stack(stack))));
+    let clicked = filled(event.clicked_item.as_ref()).await;
+    let cursor = filled(event.cursor.as_ref()).await;
     let inside = event.raw_slot >= 0 && event.raw_slot < size;
-    let shift = matches!(event.click_type, ClickType::ShiftLeft | ClickType::ShiftRight);
+    let shift = matches!(
+        event.click_type,
+        ClickType::ShiftLeft | ClickType::ShiftRight
+    );
     let mut moves: Vec<(&str, String, u8)> = Vec::new();
     if inside {
         match (clicked, cursor, shift) {
-            (Some(item), _, true) => moves.push(("ct", item_id(item), item.get_count())),
+            (Some(item), _, true) => {
+                moves.push(("ct", item_id(item).await, item.get_count().await))
+            }
             (Some(item), None, false) => match event.click_type {
-                ClickType::Right => moves.push(("ct", item_id(item), item.get_count().div_ceil(2))),
-                ClickType::Drop => moves.push(("ct", item_id(item), 1)),
-                _ => moves.push(("ct", item_id(item), item.get_count())),
+                ClickType::Right => moves.push((
+                    "ct",
+                    item_id(item).await,
+                    item.get_count().await.div_ceil(2),
+                )),
+                ClickType::Drop => moves.push(("ct", item_id(item).await, 1)),
+                _ => moves.push(("ct", item_id(item).await, item.get_count().await)),
             },
             (None, Some(item), false) => {
-                let count = if event.click_type == ClickType::Right { 1 } else { item.get_count() };
-                moves.push(("cp", item_id(item), count));
+                let count = if event.click_type == ClickType::Right {
+                    1
+                } else {
+                    item.get_count().await
+                };
+                moves.push(("cp", item_id(item).await, count));
             }
             (Some(old), Some(new), false) => {
-                if item_id(old) == item_id(new) {
-                    let count = if event.click_type == ClickType::Right { 1 } else { new.get_count() };
-                    moves.push(("cp", item_id(new), count));
+                if item_id(old).await == item_id(new).await {
+                    let count = if event.click_type == ClickType::Right {
+                        1
+                    } else {
+                        new.get_count().await
+                    };
+                    moves.push(("cp", item_id(new).await, count));
                 } else {
-                    moves.push(("ct", item_id(old), old.get_count()));
-                    moves.push(("cp", item_id(new), new.get_count()));
+                    moves.push(("ct", item_id(old).await, old.get_count().await));
+                    moves.push(("cp", item_id(new).await, new.get_count().await));
                 }
             }
             _ => {}
         }
     } else if shift && let Some(item) = clicked {
-        moves.push(("cp", item_id(item), item.get_count()));
+        moves.push(("cp", item_id(item).await, item.get_count().await));
     }
     for (action, item, count) in moves {
         shared.log(Entry {
@@ -812,51 +905,74 @@ fn log_container_click(shared: &Shared, event: &pumpkin_plugin_api::wit::pumpkin
 struct InteractHandler(Arc<Shared>);
 
 impl EventHandler<PlayerInteractEvent> for InteractHandler {
-    fn handle(&self, _server: Server, mut event: EventData<PlayerInteractEvent>) -> EventData<PlayerInteractEvent> {
-        if event.action != InteractAction::RightClickBlock && event.action != InteractAction::LeftClickBlock {
-            return event;
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerInteractEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
+        if event.action != InteractAction::RightClickBlock
+            && event.action != InteractAction::LeftClickBlock
+        {
+            return;
         }
         let Some(pos) = event.clicked_pos else {
-            return event;
+            return;
         };
         let uuid = event.player.get_id().to_string();
         let world = event.player.get_world();
         if self.0.state().inspecting.contains(&uuid) {
             // Any click shows the history and does nothing else, so chests and anvils stay shut.
             event.cancelled = true;
-            self.0.state().last_inspect.insert(uuid, [pos.x, pos.y, pos.z]);
-            show_history(&self.0, &event.player, &world, pos);
-        } else if event.action == InteractAction::RightClickBlock {
             self.0
                 .state()
-                .containers
-                .insert(uuid, (world.get_name(), world.get_dimension(), [pos.x, pos.y, pos.z]));
+                .last_inspect
+                .insert(uuid, [pos.x, pos.y, pos.z]);
+            show_history(&self.0, &event.player, &world, pos).await;
+        } else if event.action == InteractAction::RightClickBlock {
+            self.0.state().containers.insert(
+                uuid,
+                (
+                    world.get_name(),
+                    world.get_dimension(),
+                    [pos.x, pos.y, pos.z],
+                ),
+            );
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
-fn show_history_once(shared: &Shared, player: &Player, world: &World, pos: BlockPos) {
+async fn show_history_once(shared: &Shared, player: &Player, world: &World, pos: BlockPos) {
     let uuid = player.get_id().to_string();
     if shared.state().last_inspect.get(&uuid) == Some(&[pos.x, pos.y, pos.z]) {
         return;
     }
-    shared.state().last_inspect.insert(uuid, [pos.x, pos.y, pos.z]);
-    show_history(shared, player, world, pos);
+    shared
+        .state()
+        .last_inspect
+        .insert(uuid, [pos.x, pos.y, pos.z]);
+    show_history(shared, player, world, pos).await;
 }
 
-fn show_history(shared: &Shared, player: &Player, world: &World, pos: BlockPos) {
+async fn show_history(shared: &Shared, player: &Player, world: &World, pos: BlockPos) {
     let (name, dim) = (world.get_name(), world.get_dimension());
     let mut rows = Vec::new();
     let rolled = shared.state().rolled.clone();
     shared.scan(0, |entry| {
-        if entry.x == pos.x && entry.y == pos.y && entry.z == pos.z && entry.w == name && entry.d == dim {
+        if entry.x == pos.x
+            && entry.y == pos.y
+            && entry.z == pos.z
+            && entry.w == name
+            && entry.d == dim
+        {
             rows.push(entry.clone());
         }
         rows.len() < HISTORY_LINES
     });
     player.send_system_message(
-        msg(format!("--- history of {} {} {} (newest first) ---", pos.x, pos.y, pos.z)),
+        msg(format!(
+            "--- history of {} {} {} (newest first) ---",
+            pos.x, pos.y, pos.z
+        )),
         false,
     );
     if rows.is_empty() {
@@ -877,8 +993,18 @@ fn describe(entry: &Entry, rolled: bool) -> String {
         "p" => format!("placed {}", short(&entry.nn)),
         "x" => format!("had {} blown up", short(&entry.bn)),
         "f" => format!("had {} burn", short(&entry.bn)),
-        "ct" => format!("took {} {} out of {}", entry.ns, short(&entry.bn), short(&entry.nn)),
-        "cp" => format!("put {} {} into {}", entry.ns, short(&entry.bn), short(&entry.nn)),
+        "ct" => format!(
+            "took {} {} out of {}",
+            entry.ns,
+            short(&entry.bn),
+            short(&entry.nn)
+        ),
+        "cp" => format!(
+            "put {} {} into {}",
+            entry.ns,
+            short(&entry.bn),
+            short(&entry.nn)
+        ),
         other => other.to_string(),
     };
     format!(
@@ -907,13 +1033,19 @@ struct Filter {
     all_worlds: bool,
 }
 
-fn parse_filter(tokens: &[&str]) -> Result<Filter, String> {
+async fn parse_filter(tokens: &[&str]) -> Result<Filter, String> {
     let mut filter = Filter::default();
     for token in tokens {
-        let (key, value) = token.split_once(':').ok_or_else(|| format!("Unknown option: {token}"))?;
+        let (key, value) = token
+            .split_once(':')
+            .ok_or_else(|| format!("Unknown option: {token}"))?;
         match key {
             "u" | "user" => filter.user = Some(value.to_lowercase()),
-            "t" | "time" => filter.time = parse_duration(value).ok_or("Bad time, use for example 1h30m")?,
+            "t" | "time" => {
+                filter.time = parse_duration(value)
+                    .await
+                    .ok_or("Bad time, use for example 1h30m")?
+            }
             "r" | "radius" => {
                 if value == "global" {
                     filter.all_worlds = true;
@@ -996,14 +1128,21 @@ fn matches(filter: &Filter, origin: Option<&Origin>, entry: &Entry) -> bool {
 // Rollback and restore
 // ---------------------------------------------------------------------------------------------
 
-fn apply_batch(shared: Arc<Shared>, mut todo: Vec<Entry>, rollback: bool, done: usize, sender: Option<String>) {
+fn apply_batch(
+    shared: Arc<Shared>,
+    mut todo: Vec<Entry>,
+    rollback: bool,
+    done: usize,
+    sender: Option<String>,
+) {
     let total = done + todo.len();
     let take = todo.len().min(BATCH);
     let batch: Vec<Entry> = todo.drain(..take).collect();
     let rest = todo;
     let slot = Mutex::new(Some((shared, rest, sender)));
-    schedule_delayed_task(1, move |server| {
-        let Some((shared, rest, sender)) = slot.lock().ok().and_then(|mut guard| guard.take()) else {
+    schedule_delayed_task(1, move |server| async move {
+        let Some((shared, rest, sender)) = slot.lock().ok().and_then(|mut guard| guard.take())
+        else {
             return;
         };
         for entry in &batch {
@@ -1016,7 +1155,7 @@ fn apply_batch(shared: Arc<Shared>, mut todo: Vec<Entry>, rollback: bool, done: 
             } else {
                 (entry.ns, "")
             };
-            world.set_block_state(pos, state, FLAGS);
+            world.set_block_state(pos, state, FLAGS).await;
             if !nbt.is_empty() {
                 let _ = world.set_block_entity_nbt(pos, &unhex(nbt));
             }
@@ -1034,12 +1173,12 @@ fn apply_batch(shared: Arc<Shared>, mut todo: Vec<Entry>, rollback: bool, done: 
         }
         let finished = done + batch.len();
         if rest.is_empty() {
-            shared.flush();
+            shared.flush().await;
             let text = format!(
                 "{} finished: {finished} of {total} blocks changed.",
                 if rollback { "Rollback" } else { "Restore" }
             );
-            tell(&server, sender.as_deref(), &text);
+            tell(&server, sender.as_deref(), &text).await;
             info!("{text}");
         } else {
             apply_batch(shared, rest, rollback, finished, sender);
@@ -1047,10 +1186,17 @@ fn apply_batch(shared: Arc<Shared>, mut todo: Vec<Entry>, rollback: bool, done: 
     });
 }
 
-fn tell(server: &Server, uuid: Option<&str>, text: &str) {
-    match uuid.and_then(parse_uuid).and_then(|id| server.get_player_by_uuid(id)) {
+async fn tell(server: &Server, uuid: Option<&str>, text: &str) {
+    match uuid
+        .and_then(parse_uuid)
+        .and_then(|id| server.get_player_by_uuid(id))
+    {
         Some(player) => player.send_system_message(msg(text), false),
-        None => server.broadcast(text),
+        None => {
+            server
+                .broadcast_message(msg(text), TextComponent::text("Server"))
+                .await;
+        }
     }
 }
 
@@ -1059,22 +1205,54 @@ fn tell(server: &Server, uuid: Option<&str>, text: &str) {
 // ---------------------------------------------------------------------------------------------
 
 const SUBCOMMANDS: [&str; 10] = [
-    "inspect", "lookup", "rollback", "restore", "chunk", "player", "snapshots", "snapshot", "purge", "status",
+    "inspect",
+    "lookup",
+    "rollback",
+    "restore",
+    "chunk",
+    "player",
+    "snapshots",
+    "snapshot",
+    "purge",
+    "status",
 ];
 const OPTION_KEYS: [&str; 5] = ["u:", "t:", "r:", "a:", "b:"];
-const ACTIONS: [&str; 7] = ["break", "place", "explode", "burn", "container", "take", "put"];
+const ACTIONS: [&str; 7] = [
+    "break",
+    "place",
+    "explode",
+    "burn",
+    "container",
+    "take",
+    "put",
+];
 
 struct AdminSuggestions(Arc<Shared>);
 
 impl CommandSuggestionHandler for AdminSuggestions {
-    fn suggest(&self, _sender: CommandSender, server: Server, request: SuggestionRequest) -> CommandSuggestions {
+    async fn suggest(
+        &self,
+        _sender: CommandSender,
+        server: Server,
+        request: SuggestionRequest,
+    ) -> CommandSuggestions {
         let input = request.input.as_str();
         let token_start = input.rfind(' ').map_or(0, |index| index + 1);
         let token = &input[token_start..];
         let words: Vec<&str> = input[..token_start].split_whitespace().skip(1).collect();
         let players = || -> Vec<String> {
-            let mut names: Vec<String> = server.get_all_players().iter().map(Player::get_name).collect();
-            names.extend(self.0.state().players.values().map(|record| record.name.clone()));
+            let mut names: Vec<String> = server
+                .get_all_players()
+                .iter()
+                .map(Player::get_name)
+                .collect();
+            names.extend(
+                self.0
+                    .state()
+                    .players
+                    .values()
+                    .map(|record| record.name.clone()),
+            );
             names.sort_unstable();
             names.dedup();
             names
@@ -1082,20 +1260,26 @@ impl CommandSuggestionHandler for AdminSuggestions {
         // (start inside the token, candidates)
         let (offset, values): (usize, Vec<String>) = match words.first().copied() {
             None => (0, SUBCOMMANDS.iter().map(|v| (*v).to_string()).collect()),
-            Some("lookup" | "rollback" | "restore" | "purge" | "l" | "rb" | "rs") => match token.split_once(':') {
-                None => (0, OPTION_KEYS.iter().map(|v| (*v).to_string()).collect()),
-                Some((key, _)) => {
-                    let offset = key.len() + 1;
-                    let values: Vec<String> = match key {
-                        "u" | "user" => players(),
-                        "t" | "time" => ["30m", "1h", "6h", "12h", "1d", "3d", "7d", "30d"].map(String::from).to_vec(),
-                        "r" | "radius" => ["5", "10", "20", "50", "100", "global"].map(String::from).to_vec(),
-                        "a" | "action" => ACTIONS.map(String::from).to_vec(),
-                        _ => Vec::new(),
-                    };
-                    (offset, values)
+            Some("lookup" | "rollback" | "restore" | "purge" | "l" | "rb" | "rs") => {
+                match token.split_once(':') {
+                    None => (0, OPTION_KEYS.iter().map(|v| (*v).to_string()).collect()),
+                    Some((key, _)) => {
+                        let offset = key.len() + 1;
+                        let values: Vec<String> = match key {
+                            "u" | "user" => players(),
+                            "t" | "time" => ["30m", "1h", "6h", "12h", "1d", "3d", "7d", "30d"]
+                                .map(String::from)
+                                .to_vec(),
+                            "r" | "radius" => ["5", "10", "20", "50", "100", "global"]
+                                .map(String::from)
+                                .to_vec(),
+                            "a" | "action" => ACTIONS.map(String::from).to_vec(),
+                            _ => Vec::new(),
+                        };
+                        (offset, values)
+                    }
                 }
-            },
+            }
             Some("player" | "snapshots" | "p" | "snaps") if words.len() == 1 => (0, players()),
             Some("snapshot") => match words.len() {
                 1 => (0, vec!["restore".to_string()]),
@@ -1111,7 +1295,10 @@ impl CommandSuggestionHandler for AdminSuggestions {
             values: values
                 .into_iter()
                 .filter(|value| value.to_lowercase().starts_with(&typed))
-                .map(|value| CommandSuggestion { value, tooltip: None })
+                .map(|value| CommandSuggestion {
+                    value,
+                    tooltip: None,
+                })
                 .collect(),
         }
     }
@@ -1136,7 +1323,7 @@ fn help(sender: &CommandSender) {
 }
 
 impl CommandHandler for AdminCommand {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
@@ -1166,13 +1353,22 @@ impl CommandHandler for AdminCommand {
                     say(&sender, "Inspector off.");
                 } else {
                     state.inspecting.insert(uuid);
-                    say(&sender, "Inspector on: left click a block to see its history, nothing breaks.");
+                    say(
+                        &sender,
+                        "Inspector on: left click a block to see its history, nothing breaks.",
+                    );
                 }
             }
             "lookup" | "l" => {
-                let filter = parse_filter(rest).map_err(|e| CommandError::CommandFailed(msg(e)))?;
+                let filter = parse_filter(rest)
+                    .await
+                    .map_err(|e| CommandError::CommandFailed(msg(e)))?;
                 let origin = origin(&sender);
-                let since = if filter.time == 0 { 0 } else { now_secs().saturating_sub(filter.time) };
+                let since = if filter.time == 0 {
+                    0
+                } else {
+                    now_secs().saturating_sub(filter.time)
+                };
                 let rolled = shared.state().rolled.clone();
                 let mut rows = Vec::new();
                 let mut count = 0usize;
@@ -1188,14 +1384,26 @@ impl CommandHandler for AdminCommand {
                 for row in rows {
                     say(&sender, row);
                 }
-                say(&sender, format!("{count} matching changes{}", if count >= 100_000 { " (stopped counting)" } else { "" }));
+                say(
+                    &sender,
+                    format!(
+                        "{count} matching changes{}",
+                        if count >= 100_000 {
+                            " (stopped counting)"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
             }
             "rollback" | "rb" | "restore" | "rs" => {
                 if !has_node(&sender, "rollback") {
                     return Err(CommandError::PermissionDenied);
                 }
                 let rollback = matches!(sub, "rollback" | "rb");
-                let filter = parse_filter(rest).map_err(|e| CommandError::CommandFailed(msg(e)))?;
+                let filter = parse_filter(rest)
+                    .await
+                    .map_err(|e| CommandError::CommandFailed(msg(e)))?;
                 if filter.time == 0 || (filter.radius.is_none() && !filter.all_worlds) {
                     return Err(CommandError::CommandFailed(msg(
                         "Give a time (t:1h) and a radius (r:20 or r:global)",
@@ -1206,7 +1414,10 @@ impl CommandHandler for AdminCommand {
                 let rolled = shared.state().rolled.clone();
                 let mut todo = Vec::new();
                 shared.scan(since, |entry| {
-                    if is_block_entry(entry) && matches(&filter, origin.as_ref(), entry) && rolled.contains(&entry.i) != rollback {
+                    if is_block_entry(entry)
+                        && matches(&filter, origin.as_ref(), entry)
+                        && rolled.contains(&entry.i) != rollback
+                    {
                         todo.push(entry.clone());
                     }
                     todo.len() < MAX_ROLLBACK
@@ -1218,13 +1429,26 @@ impl CommandHandler for AdminCommand {
                     say(&sender, "Nothing to do.");
                     return Ok(0);
                 }
-                say(&sender, format!("{} {} blocks...", if rollback { "Rolling back" } else { "Restoring" }, todo.len()));
+                say(
+                    &sender,
+                    format!(
+                        "{} {} blocks...",
+                        if rollback {
+                            "Rolling back"
+                        } else {
+                            "Restoring"
+                        },
+                        todo.len()
+                    ),
+                );
                 let who = sender.as_player().map(|player| player.get_id().to_string());
                 apply_batch(Arc::clone(shared), todo, rollback, 0, who);
             }
             "chunk" => {
                 let Some(origin) = origin(&sender) else {
-                    return Err(CommandError::CommandFailed(msg("Only players can use this")));
+                    return Err(CommandError::CommandFailed(msg(
+                        "Only players can use this",
+                    )));
                 };
                 let (cx, cz) = (origin.x.div_euclid(16), origin.z.div_euclid(16));
                 let mut per_player: HashMap<String, (u32, u32)> = HashMap::new();
@@ -1243,11 +1467,17 @@ impl CommandHandler for AdminCommand {
                     }
                     true
                 });
-                say(&sender, format!("Chunk {cx} {cz}: {} players changed it", per_player.len()));
+                say(
+                    &sender,
+                    format!("Chunk {cx} {cz}: {} players changed it", per_player.len()),
+                );
                 let mut sorted: Vec<_> = per_player.into_iter().collect();
                 sorted.sort_by_key(|(_, (b, p))| std::cmp::Reverse(b + p));
                 for (name, (broken, placed)) in sorted.into_iter().take(15) {
-                    say(&sender, format!("{name}: {broken} broken or taken, {placed} placed"));
+                    say(
+                        &sender,
+                        format!("{name}: {broken} broken or taken, {placed} placed"),
+                    );
                 }
             }
             "player" | "p" => {
@@ -1297,11 +1527,17 @@ impl CommandHandler for AdminCommand {
                     let Some(snap) = number.parse::<usize>().ok().and_then(|n| list.get(n)) else {
                         return Err(CommandError::CommandFailed(msg("No such snapshot")));
                     };
-                    snapshot_target(shared, &server, &uuid, "before restore");
-                    let inv: Items = snap.inv.iter().map(restore_item).collect();
-                    let ender: Items = snap.ender.iter().map(restore_item).collect();
-                    if let Err(error) = store_inventory(&server, &uuid, inv).and_then(|()| store_ender(&server, &uuid, ender)) {
-                        return Err(CommandError::CommandFailed(msg(format!("Could not restore: {error}"))));
+                    snapshot_target(shared, &server, &uuid, "before restore").await;
+                    let inv: Items = restore_items(&snap.inv).await;
+                    let ender: Items = restore_items(&snap.ender).await;
+                    let mut stored = store_inventory(&server, &uuid, inv).await;
+                    if stored.is_ok() {
+                        stored = store_ender(&server, &uuid, ender).await;
+                    }
+                    if let Err(error) = stored {
+                        return Err(CommandError::CommandFailed(msg(format!(
+                            "Could not restore: {error}"
+                        ))));
                     }
                     say(&sender, "Inventory and ender chest restored.");
                 } else {
@@ -1312,13 +1548,19 @@ impl CommandHandler for AdminCommand {
                 if !has_node(&sender, "rollback") {
                     return Err(CommandError::PermissionDenied);
                 }
-                let filter = parse_filter(rest).map_err(|e| CommandError::CommandFailed(msg(e)))?;
+                let filter = parse_filter(rest)
+                    .await
+                    .map_err(|e| CommandError::CommandFailed(msg(e)))?;
                 if filter.time < 86_400 {
                     return Err(CommandError::CommandFailed(msg("Give at least t:1d")));
                 }
                 let cutoff = now_secs().saturating_sub(filter.time) / WEEK;
                 let mut removed = 0;
-                for file in fs::read_dir(&shared.data_dir).into_iter().flatten().flatten() {
+                for file in fs::read_dir(&shared.data_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
                     let name = file.file_name().into_string().unwrap_or_default();
                     if let Some(week) = name
                         .strip_prefix("log-")
@@ -1335,7 +1577,11 @@ impl CommandHandler for AdminCommand {
             "status" => {
                 let mut bytes = 0;
                 let mut files = 0;
-                for file in fs::read_dir(&shared.data_dir).into_iter().flatten().flatten() {
+                for file in fs::read_dir(&shared.data_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
                     if file.file_name().to_string_lossy().starts_with("log-") {
                         files += 1;
                         bytes += file.metadata().map_or(0, |meta| meta.len());
@@ -1378,10 +1624,29 @@ fn show_player(shared: &Shared, server: &Server, sender: &CommandSender, name: &
         say(sender, "Unknown player");
         return;
     };
-    let record = shared.state().players.get(&uuid).cloned().unwrap_or_default();
+    let record = shared
+        .state()
+        .players
+        .get(&uuid)
+        .cloned()
+        .unwrap_or_default();
     say(sender, format!("{} ({uuid})", record.name));
-    say(sender, format!("First seen {} ago, last seen {} ago, {} joins", ago(record.first_seen), ago(record.last_seen), record.joins));
-    say(sender, format!("Last place: {} {} {} {}, ip {}", record.world, record.pos[0], record.pos[1], record.pos[2], record.ip));
+    say(
+        sender,
+        format!(
+            "First seen {} ago, last seen {} ago, {} joins",
+            ago(record.first_seen),
+            ago(record.last_seen),
+            record.joins
+        ),
+    );
+    say(
+        sender,
+        format!(
+            "Last place: {} {} {} {}, ip {}",
+            record.world, record.pos[0], record.pos[1], record.pos[2], record.ip
+        ),
+    );
     if let Some(player) = online {
         let (x, y, z) = player.get_position();
         say(
@@ -1399,7 +1664,10 @@ fn show_player(shared: &Shared, server: &Server, sender: &CommandSender, name: &
             ),
         );
     }
-    say(sender, format!("{} snapshots saved", load_snapshots(shared, &uuid).len()));
+    say(
+        sender,
+        format!("{} snapshots saved", load_snapshots(shared, &uuid).len()),
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1416,11 +1684,11 @@ struct Ui {
     inv: pumpkin_plugin_api::inventory::Inventory,
     target: String,
     kind: Kind,
-    confirm_wipe: bool,
+    confirm_wipe: Cell<bool>,
 }
 
 thread_local! {
-    static UIS: RefCell<HashMap<String, Ui>> = RefCell::new(HashMap::new());
+    static UIS: RefCell<HashMap<String, Rc<Ui>>> = RefCell::new(HashMap::new());
 }
 
 type Items = Vec<Option<ItemStack>>;
@@ -1434,15 +1702,15 @@ const GUI_ARMOR: [u32; 5] = [36, 37, 38, 39, 40];
 /// Matching indexes in the 41 slot inventory list.
 const ARMOR_SLOTS: [usize; 5] = [39, 38, 37, 36, 40];
 
-fn pane(name: &str) -> ItemStack {
+async fn pane(name: &str) -> ItemStack {
     let stack = ItemStack::new("minecraft:gray_stained_glass_pane", 1);
-    stack.set_custom_name(Some(msg(name)));
+    stack.set_custom_name(Some(msg(name))).await;
     stack
 }
 
-fn button(item: &str, name: &str) -> ItemStack {
+async fn button(item: &str, name: &str) -> ItemStack {
     let stack = ItemStack::new(item, 1);
-    stack.set_custom_name(Some(msg(name)));
+    stack.set_custom_name(Some(msg(name))).await;
     stack
 }
 
@@ -1454,11 +1722,11 @@ fn gui_to_inv(slot: u32) -> Option<u32> {
     }
 }
 
-fn clone_stack(stack: &ItemStack) -> ItemStack {
-    let fresh = ItemStack::new(&item_id(stack), stack.get_count());
-    for value in stack.get_components() {
+async fn clone_stack(stack: &ItemStack) -> ItemStack {
+    let fresh = ItemStack::new(&item_id(stack).await, stack.get_count().await);
+    for value in stack.get_components().await {
         if component_name(value.component).is_some() {
-            fresh.set_component(value.component, &value.value);
+            fresh.set_component(value.component, value.value).await;
         }
     }
     fresh
@@ -1474,81 +1742,109 @@ fn target_inventory(server: &Server, id: &str) -> Option<Items> {
     if let Some(player) = parse_uuid(id).and_then(|uuid| server.get_player_by_uuid(uuid)) {
         return Some(read_inventory(&player));
     }
-    server.get_offline_inventory(parse_uuid(id)?).map(|items| pad(items, 41))
+    server
+        .get_offline_inventory(parse_uuid(id)?)
+        .map(|items| pad(items, 41))
 }
 
 fn target_ender(server: &Server, id: &str) -> Option<Items> {
     if let Some(player) = parse_uuid(id).and_then(|uuid| server.get_player_by_uuid(uuid)) {
         return Some(read_ender(&player));
     }
-    server.get_offline_ender_chest(parse_uuid(id)?).map(|items| pad(items, 27))
+    server
+        .get_offline_ender_chest(parse_uuid(id)?)
+        .map(|items| pad(items, 27))
 }
 
-fn store_inventory(server: &Server, id: &str, items: Items) -> Result<(), String> {
+async fn store_inventory(server: &Server, id: &str, items: Items) -> Result<(), String> {
     if let Some(player) = parse_uuid(id).and_then(|uuid| server.get_player_by_uuid(uuid)) {
-        write_inventory(&player, items);
+        write_inventory(&player, items).await;
         return Ok(());
     }
     server.set_offline_inventory(parse_uuid(id).ok_or("bad uuid")?, items)
 }
 
-fn store_ender(server: &Server, id: &str, items: Items) -> Result<(), String> {
+async fn store_ender(server: &Server, id: &str, items: Items) -> Result<(), String> {
     if let Some(player) = parse_uuid(id).and_then(|uuid| server.get_player_by_uuid(uuid)) {
         for (slot, item) in items.into_iter().enumerate().take(27) {
-            player.set_ender_chest_item(slot as u8, item);
+            player.set_ender_chest_item(slot as u8, item).await;
         }
         return Ok(());
     }
     server.set_offline_ender_chest(parse_uuid(id).ok_or("bad uuid")?, items)
 }
 
-fn fill_ui(ui: &Ui, items: &Items) {
+async fn clone_slot(items: &Items, slot: usize) -> Option<ItemStack> {
+    match items.get(slot)?.as_ref() {
+        Some(stack) => Some(clone_stack(stack).await),
+        None => None,
+    }
+}
+
+async fn fill_ui(ui: &Ui, items: &Items) {
     let inv = &ui.inv;
     match ui.kind {
         Kind::Inventory => {
             for slot in 0..INV_SIZE {
-                inv.set_item(slot, None);
+                inv.set_item(slot, None).await;
             }
             for slot in 0..36 {
                 if let Some(inv_slot) = gui_to_inv(slot) {
-                    inv.set_item(slot, items.get(inv_slot as usize).and_then(Option::as_ref).map(clone_stack));
+                    inv.set_item(slot, clone_slot(items, inv_slot as usize).await)
+                        .await;
                 }
             }
             for (gui_slot, item_slot) in GUI_ARMOR.iter().zip(ARMOR_SLOTS) {
-                inv.set_item(*gui_slot, items.get(item_slot).and_then(Option::as_ref).map(clone_stack));
+                inv.set_item(*gui_slot, clone_slot(items, item_slot).await)
+                    .await;
             }
             for slot in 41..INV_SIZE {
-                inv.set_item(slot, Some(pane(" ")));
+                inv.set_item(slot, Some(pane(" ").await)).await;
             }
-            inv.set_item(SLOT_REFRESH, Some(button("minecraft:clock", "Refresh from the player")));
+            inv.set_item(
+                SLOT_REFRESH,
+                Some(button("minecraft:clock", "Refresh from the player").await),
+            )
+            .await;
             inv.set_item(
                 SLOT_WIPE,
-                Some(if ui.confirm_wipe {
-                    button("minecraft:tnt", "CLICK AGAIN: wipe the whole inventory")
+                Some(if ui.confirm_wipe.get() {
+                    button("minecraft:tnt", "CLICK AGAIN: wipe the whole inventory").await
                 } else {
-                    button("minecraft:barrier", "Wipe inventory (a snapshot is saved)")
+                    button("minecraft:barrier", "Wipe inventory (a snapshot is saved)").await
                 }),
-            );
+            )
+            .await;
         }
         Kind::Ender => {
             for slot in 0..36 {
-                inv.set_item(slot, None);
+                inv.set_item(slot, None).await;
             }
-            for (slot, item) in items.iter().enumerate().take(27) {
-                inv.set_item(slot as u32, item.as_ref().map(clone_stack));
+            for slot in 0..items.len().min(27) {
+                inv.set_item(slot as u32, clone_slot(items, slot).await)
+                    .await;
             }
             for slot in 27..36 {
-                inv.set_item(slot, Some(pane(" ")));
+                inv.set_item(slot, Some(pane(" ").await)).await;
             }
-            inv.set_item(ENDER_WIPE - 1, Some(button("minecraft:clock", "Refresh from the player")));
+            inv.set_item(
+                ENDER_WIPE - 1,
+                Some(button("minecraft:clock", "Refresh from the player").await),
+            )
+            .await;
             inv.set_item(
                 ENDER_WIPE,
-                Some(if ui.confirm_wipe {
-                    button("minecraft:tnt", "CLICK AGAIN: wipe the ender chest")
+                Some(if ui.confirm_wipe.get() {
+                    button("minecraft:tnt", "CLICK AGAIN: wipe the ender chest").await
                 } else {
-                    button("minecraft:barrier", "Wipe ender chest (a snapshot is saved)")
+                    button(
+                        "minecraft:barrier",
+                        "Wipe ender chest (a snapshot is saved)",
+                    )
+                    .await
                 }),
-            );
+            )
+            .await;
         }
     }
 }
@@ -1561,7 +1857,7 @@ fn load_ui(server: &Server, ui: &Ui) -> Option<Items> {
 }
 
 /// Writes what the admin sees back to the player, online or from the save file.
-fn sync_to_target(server: &Server, ui: &Ui) {
+async fn sync_to_target(server: &Server, ui: &Ui) {
     let Some(mut items) = load_ui(server, ui) else {
         return;
     };
@@ -1576,13 +1872,13 @@ fn sync_to_target(server: &Server, ui: &Ui) {
             for (gui_slot, item_slot) in GUI_ARMOR.iter().zip(ARMOR_SLOTS) {
                 items[item_slot] = inv.get_item(*gui_slot);
             }
-            store_inventory(server, &ui.target, items)
+            store_inventory(server, &ui.target, items).await
         }
         Kind::Ender => {
             for slot in 0..27u32 {
                 items[slot as usize] = inv.get_item(slot);
             }
-            store_ender(server, &ui.target, items)
+            store_ender(server, &ui.target, items).await
         }
     };
     if let Err(error) = result {
@@ -1590,33 +1886,42 @@ fn sync_to_target(server: &Server, ui: &Ui) {
     }
 }
 
-fn open_ui(server: &Server, viewer: &Player, target: &str, target_name: &str, kind: Kind) -> bool {
+async fn open_ui(
+    server: &Server,
+    viewer: &Player,
+    target: &str,
+    target_name: &str,
+    kind: Kind,
+) -> bool {
     let (screen, title) = match kind {
         Kind::Inventory => (Screen::Generic9x6, format!("{target_name} - inventory")),
         Kind::Ender => (Screen::Generic9x4, format!("{target_name} - ender chest")),
     };
     let gui = Gui::new(screen, msg(title));
-    gui.set_allow_grab_items(true);
-    gui.set_allow_put_items(true);
+    gui.set_allow_grab_items(true).await;
+    gui.set_allow_put_items(true).await;
     let ui = Ui {
-        inv: gui.get_inventory(),
+        inv: gui.get_inventory().await,
         target: target.to_string(),
         kind,
-        confirm_wipe: false,
+        confirm_wipe: Cell::new(false),
     };
     let Some(items) = load_ui(server, &ui) else {
         return false;
     };
-    fill_ui(&ui, &items);
-    viewer.open_gui(gui);
-    UIS.with(|uis| uis.borrow_mut().insert(viewer.get_id().to_string(), ui));
+    fill_ui(&ui, &items).await;
+    viewer.open_gui(gui).await;
+    UIS.with(|uis| {
+        uis.borrow_mut()
+            .insert(viewer.get_id().to_string(), Rc::new(ui))
+    });
     true
 }
 
 struct ViewCommand(Arc<Shared>, Kind);
 
 impl CommandHandler for ViewCommand {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
@@ -1626,7 +1931,9 @@ impl CommandHandler for ViewCommand {
             return Err(CommandError::PermissionDenied);
         }
         let Some(viewer) = sender.as_player() else {
-            return Err(CommandError::CommandFailed(msg("Only players can use this")));
+            return Err(CommandError::CommandFailed(msg(
+                "Only players can use this",
+            )));
         };
         let name = match args.get_value("player") {
             Arg::Simple(value) => value,
@@ -1635,11 +1942,21 @@ impl CommandHandler for ViewCommand {
         let Some(uuid) = resolve_uuid(&self.0, &server, &name) else {
             return Err(CommandError::CommandFailed(msg("Unknown player")));
         };
-        let display = server
-            .get_player_by_name(&name)
-            .map_or_else(|| self.0.state().players.get(&uuid).map(|r| r.name.clone()).unwrap_or(name), |p| p.get_name());
-        if !open_ui(&server, &viewer, &uuid, &display, self.1) {
-            return Err(CommandError::CommandFailed(msg("This player has no saved data")));
+        let display = server.get_player_by_name(&name).map_or_else(
+            || {
+                self.0
+                    .state()
+                    .players
+                    .get(&uuid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or(name)
+            },
+            |p| p.get_name(),
+        );
+        if !open_ui(&server, &viewer, &uuid, &display, self.1).await {
+            return Err(CommandError::CommandFailed(msg(
+                "This player has no saved data",
+            )));
         }
         Ok(1)
     }
@@ -1648,21 +1965,32 @@ impl CommandHandler for ViewCommand {
 struct ClickHandler(Arc<Shared>);
 
 impl EventHandler<InventoryClickEvent> for ClickHandler {
-    fn handle(&self, _server: Server, mut event: EventData<InventoryClickEvent>) -> EventData<InventoryClickEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, InventoryClickEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let viewer = event.player.get_id().to_string();
         let kind = UIS.with(|uis| uis.borrow().get(&viewer).map(|ui| ui.kind));
         let Some(kind) = kind else {
-            log_container_click(&self.0, &event);
-            return event;
+            log_container_click(&self.0, &event).await;
+            return;
         };
-        let size = if kind == Kind::Inventory { INV_SIZE } else { 36 };
+        let size = if kind == Kind::Inventory {
+            INV_SIZE
+        } else {
+            36
+        };
         let Ok(raw) = u32::try_from(event.raw_slot) else {
-            return event;
+            return;
         };
         if raw >= size {
-            return event;
+            return;
         }
-        let (wipe, refresh) = if kind == Kind::Inventory { (SLOT_WIPE, SLOT_REFRESH) } else { (ENDER_WIPE, ENDER_WIPE - 1) };
+        let (wipe, refresh) = if kind == Kind::Inventory {
+            (SLOT_WIPE, SLOT_REFRESH)
+        } else {
+            (ENDER_WIPE, ENDER_WIPE - 1)
+        };
         let locked = raw == wipe
             || raw == refresh
             || (kind == Kind::Inventory && raw >= 41)
@@ -1670,68 +1998,84 @@ impl EventHandler<InventoryClickEvent> for ClickHandler {
         if locked {
             event.cancelled = true;
             let shared = Arc::clone(&self.0);
-            schedule_delayed_task(1, move |server| handle_button(&shared, &server, &viewer, raw, wipe, refresh));
+            schedule_delayed_task(1, move |server| async move {
+                handle_button(&shared, &server, &viewer, raw, wipe, refresh).await;
+            });
         } else {
-            schedule_delayed_task(1, move |server| sync_viewer(&server, &viewer));
+            schedule_delayed_task(1, move |server| async move {
+                sync_viewer(&server, &viewer).await;
+            });
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
-fn sync_viewer(server: &Server, viewer: &str) {
-    UIS.with(|uis| {
-        if let Some(ui) = uis.borrow().get(viewer) {
-            sync_to_target(server, ui);
-        }
-    });
+async fn sync_viewer(server: &Server, viewer: &str) {
+    if let Some(ui) = open_view(viewer) {
+        sync_to_target(server, &ui).await;
+    }
 }
 
-fn handle_button(shared: &Shared, server: &Server, viewer: &str, raw: u32, wipe: u32, refresh: u32) {
-    UIS.with(|uis| {
-        let mut uis = uis.borrow_mut();
-        let Some(ui) = uis.get_mut(viewer) else {
-            return;
-        };
-        if raw == refresh {
-            ui.confirm_wipe = false;
-        } else if raw == wipe {
-            if ui.confirm_wipe {
-                snapshot_target(shared, server, &ui.target, "before wipe");
-                let _ = match ui.kind {
-                    Kind::Inventory => store_inventory(server, &ui.target, (0..41).map(|_| None).collect()),
-                    Kind::Ender => store_ender(server, &ui.target, (0..27).map(|_| None).collect()),
-                };
-                ui.confirm_wipe = false;
-                if let Some(admin) = parse_uuid(viewer).and_then(|id| server.get_player_by_uuid(id)) {
-                    admin.send_system_message(
-                        msg("Wiped. Undo with /co snapshot restore <name> <number>"),
-                        false,
-                    );
+fn open_view(viewer: &str) -> Option<Rc<Ui>> {
+    UIS.with(|uis| uis.borrow().get(viewer).cloned())
+}
+
+async fn handle_button(
+    shared: &Shared,
+    server: &Server,
+    viewer: &str,
+    raw: u32,
+    wipe: u32,
+    refresh: u32,
+) {
+    let Some(ui) = open_view(viewer) else {
+        return;
+    };
+    if raw == refresh {
+        ui.confirm_wipe.set(false);
+    } else if raw == wipe {
+        if ui.confirm_wipe.get() {
+            snapshot_target(shared, server, &ui.target, "before wipe").await;
+            let _ = match ui.kind {
+                Kind::Inventory => {
+                    store_inventory(server, &ui.target, (0..41).map(|_| None).collect()).await
                 }
-            } else {
-                ui.confirm_wipe = true;
+                Kind::Ender => {
+                    store_ender(server, &ui.target, (0..27).map(|_| None).collect()).await
+                }
+            };
+            ui.confirm_wipe.set(false);
+            if let Some(admin) = parse_uuid(viewer).and_then(|id| server.get_player_by_uuid(id)) {
+                admin.send_system_message(
+                    msg("Wiped. Undo with /co snapshot restore <name> <number>"),
+                    false,
+                );
             }
         } else {
-            return;
+            ui.confirm_wipe.set(true);
         }
-        if let Some(items) = load_ui(server, ui) {
-            fill_ui(ui, &items);
-        }
-    });
+    } else {
+        return;
+    }
+    if let Some(items) = load_ui(server, &ui) {
+        fill_ui(&ui, &items).await;
+    }
 }
 
 struct CloseHandler(Arc<Shared>);
 
 impl EventHandler<InventoryCloseEvent> for CloseHandler {
-    fn handle(&self, _server: Server, event: EventData<InventoryCloseEvent>) -> EventData<InventoryCloseEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, InventoryCloseEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         let viewer = event.player.get_id().to_string();
         if UIS.with(|uis| uis.borrow().contains_key(&viewer)) {
-            schedule_delayed_task(1, move |server| {
-                sync_viewer(&server, &viewer);
+            schedule_delayed_task(1, move |server| async move {
+                sync_viewer(&server, &viewer).await;
                 UIS.with(|uis| uis.borrow_mut().remove(&viewer));
             });
         }
-        event
     }
 }
 
@@ -1761,37 +2105,46 @@ fn touch_player(shared: &Shared, player: &Player, joined: bool) {
 struct JoinHandler(Arc<Shared>);
 
 impl EventHandler<PlayerJoinEvent> for JoinHandler {
-    fn handle(&self, _server: Server, event: EventData<PlayerJoinEvent>) -> EventData<PlayerJoinEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerJoinEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         touch_player(&self.0, &event.player, true);
-        snapshot(&self.0, &event.player, "join");
-        event
+        snapshot(&self.0, &event.player, "join").await;
     }
 }
 
 struct LeaveHandler(Arc<Shared>);
 
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    fn handle(&self, _server: Server, event: EventData<PlayerLeaveEvent>) -> EventData<PlayerLeaveEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         touch_player(&self.0, &event.player, false);
-        snapshot(&self.0, &event.player, "quit");
-        self.0.state().inspecting.remove(&event.player.get_id().to_string());
-        event
+        snapshot(&self.0, &event.player, "quit").await;
+        self.0
+            .state()
+            .inspecting
+            .remove(&event.player.get_id().to_string());
     }
 }
 
 struct DeathHandler(Arc<Shared>);
 
 impl EventHandler<PlayerDeathEvent> for DeathHandler {
-    fn handle(&self, _server: Server, event: EventData<PlayerDeathEvent>) -> EventData<PlayerDeathEvent> {
-        snapshot(&self.0, &event.player, "death");
-        event
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerDeathEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
+        snapshot(&self.0, &event.player, "death").await;
     }
 }
 
 struct TickHandler(Arc<Shared>);
 
 impl EventHandler<ServerTickEndEvent> for TickHandler {
-    fn handle(&self, server: Server, event: EventData<ServerTickEndEvent>) -> EventData<ServerTickEndEvent> {
+    async fn handle(&self, server: Server, _event: EventRef<'_, ServerTickEndEvent>) {
         let due = {
             let mut state = self.0.state();
             state.ticks += 1;
@@ -1806,9 +2159,8 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
             for player in server.get_all_players() {
                 touch_player(&self.0, &player, false);
             }
-            self.0.flush();
+            self.0.flush().await;
         }
-        event
     }
 }
 
@@ -1849,7 +2201,7 @@ impl Plugin for AdminPlugin {
         }
     }
 
-    fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         let data_dir = PathBuf::from(context.get_data_folder());
         let _ = fs::create_dir_all(data_dir.join("snapshots"));
         let rolled: HashSet<u64> = fs::read_to_string(data_dir.join("rolled.json"))
@@ -1870,51 +2222,115 @@ impl Plugin for AdminPlugin {
             data_dir,
             last_id: AtomicU64::new(0),
         });
-        register_permission(&context, "use", "Look up history, inspect and see player data");
-        register_permission(&context, "rollback", "Roll back, restore and purge the block log");
-        register_permission(&context, "invsee", "See and edit inventories and ender chests, restore snapshots");
+        register_permission(
+            &context,
+            "use",
+            "Look up history, inspect and see player data",
+        );
+        register_permission(
+            &context,
+            "rollback",
+            "Roll back, restore and purge the block log",
+        );
+        register_permission(
+            &context,
+            "invsee",
+            "See and edit inventories and ender chests, restore snapshots",
+        );
 
         let greedy = CommandNode::argument(
             "args",
-            &pumpkin_plugin_api::command::ArgumentType::String(pumpkin_plugin_api::command::StringType::Greedy),
+            &pumpkin_plugin_api::command::ArgumentType::String(
+                pumpkin_plugin_api::command::StringType::Greedy,
+            ),
         )
         .suggest(AdminSuggestions(Arc::clone(&shared)));
         let command = Command::new(&["co".to_string(), "admin".to_string()], "Admin toolkit")
             .execute(AdminCommand(Arc::clone(&shared)))
             .then(greedy.execute(AdminCommand(Arc::clone(&shared))));
-        context.register_command(command, &format!("{PLUGIN_NAME}:use"));
+        context
+            .register_command(command, format!("{PLUGIN_NAME}:use"))
+            .await;
 
         for (name, kind) in [("invsee", Kind::Inventory), ("endersee", Kind::Ender)] {
             let player = CommandNode::argument(
                 "player",
-                &pumpkin_plugin_api::command::ArgumentType::String(pumpkin_plugin_api::command::StringType::SingleWord),
+                &pumpkin_plugin_api::command::ArgumentType::String(
+                    pumpkin_plugin_api::command::StringType::SingleWord,
+                ),
             )
             .execute(ViewCommand(Arc::clone(&shared), kind));
             let command = Command::new(&[name.to_string()], "Inspect a player").then(player);
-            context.register_command(command, &format!("{PLUGIN_NAME}:use"));
+            context
+                .register_command(command, format!("{PLUGIN_NAME}:use"))
+                .await;
         }
 
         macro_rules! handler {
             ($handler:expr, $priority:expr, $blocking:expr) => {
-                context.register_event_handler($handler, $priority, $blocking)?;
+                context.register_event_handler($handler, $priority, $blocking);
             };
         }
-        handler!(BreakHandler(Arc::clone(&shared)), EventPriority::Lowest, true);
-        handler!(PlaceHandler(Arc::clone(&shared)), EventPriority::Lowest, true);
-        handler!(BurnHandler(Arc::clone(&shared)), EventPriority::Lowest, true);
-        handler!(ExplodeHandler(Arc::clone(&shared)), EventPriority::Lowest, true);
-        handler!(InteractHandler(Arc::clone(&shared)), EventPriority::High, true);
-        handler!(ClickHandler(Arc::clone(&shared)), EventPriority::Normal, true);
-        handler!(CloseHandler(Arc::clone(&shared)), EventPriority::Normal, false);
-        handler!(JoinHandler(Arc::clone(&shared)), EventPriority::Normal, true);
-        handler!(LeaveHandler(Arc::clone(&shared)), EventPriority::Normal, true);
-        handler!(DeathHandler(Arc::clone(&shared)), EventPriority::Lowest, true);
-        handler!(TickHandler(Arc::clone(&shared)), EventPriority::Normal, false);
+        handler!(
+            BreakHandler(Arc::clone(&shared)),
+            EventPriority::Lowest,
+            true
+        );
+        handler!(
+            PlaceHandler(Arc::clone(&shared)),
+            EventPriority::Lowest,
+            true
+        );
+        handler!(
+            BurnHandler(Arc::clone(&shared)),
+            EventPriority::Lowest,
+            true
+        );
+        handler!(
+            ExplodeHandler(Arc::clone(&shared)),
+            EventPriority::Lowest,
+            true
+        );
+        handler!(
+            InteractHandler(Arc::clone(&shared)),
+            EventPriority::High,
+            true
+        );
+        handler!(
+            ClickHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            true
+        );
+        handler!(
+            CloseHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            false
+        );
+        handler!(
+            JoinHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            true
+        );
+        handler!(
+            LeaveHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            true
+        );
+        handler!(
+            DeathHandler(Arc::clone(&shared)),
+            EventPriority::Lowest,
+            true
+        );
+        handler!(
+            TickHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            false
+        );
         info!("Admin tools ready");
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
         Ok(())
     }
 }

@@ -13,7 +13,7 @@ use std::{
 use pumpkin_plugin_api::{
     Context, Plugin, PluginMetadata, Server,
     common::BlockPos,
-    events::{BlockBreakEvent, BlockPlaceEvent, EventData, EventHandler, EventPriority},
+    events::{BlockBreakEvent, BlockPlaceEvent, EventHandler, EventPriority, EventRef},
     scheduler::schedule_delayed_task,
     server::CommandSender,
     world::{World, block_state_to_info},
@@ -177,13 +177,13 @@ fn scan(shared: &Arc<Shared>, server: &Server, key: &WorldKey, cut: Pos, log: u8
     for (turn, positions) in turns {
         let shared = Arc::clone(shared);
         let key = key.clone();
-        schedule_delayed_task(turn, move |server| {
-            fall(&shared, &server, &key, &positions, log);
+        schedule_delayed_task(turn, move |server| async move {
+            fall(&shared, &server, &key, &positions, log).await;
         });
     }
 }
 
-fn fall(shared: &Shared, server: &Server, key: &WorldKey, positions: &[Pos], log: u8) {
+async fn fall(shared: &Shared, server: &Server, key: &WorldKey, positions: &[Pos], log: u8) {
     {
         let mut state = shared.state();
         for pos in positions {
@@ -216,10 +216,12 @@ fn fall(shared: &Shared, server: &Server, key: &WorldKey, positions: &[Pos], log
             } else {
                 "air"
             };
-            server.execute_command(
-                &format!("{prefix}setblock {x} {y} {z} minecraft:{left} destroy"),
-                CommandSender::Console,
-            );
+            server
+                .execute_command(
+                    format!("{prefix}setblock {x} {y} {z} minecraft:{left} destroy"),
+                    CommandSender::Console,
+                )
+                .await;
         }
     }
 }
@@ -227,26 +229,25 @@ fn fall(shared: &Shared, server: &Server, key: &WorldKey, positions: &[Pos], log
 struct BreakHandler(Arc<Shared>);
 
 impl EventHandler<BlockBreakEvent> for BreakHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<BlockBreakEvent>,
-    ) -> EventData<BlockBreakEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, BlockBreakEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         let name = event
             .block
             .strip_prefix("minecraft:")
             .unwrap_or(&event.block);
         let Cell::Log { species, natural } = rules::classify(name, false) else {
-            return event;
+            return;
         };
         let (Some(player), false) = (event.player.as_ref(), event.cancelled) else {
-            return event;
+            return;
         };
         let world = player.get_world();
         let key = (world.get_name(), world.get_dimension());
         let cut = (event.block_pos.x, event.block_pos.y, event.block_pos.z);
         let shared = Arc::clone(&self.0);
-        schedule_delayed_task(SCAN_DELAY, move |server| {
+        schedule_delayed_task(SCAN_DELAY, move |server| async move {
             let Some(world) = find_world(&server, &key) else {
                 return;
             };
@@ -264,24 +265,22 @@ impl EventHandler<BlockBreakEvent> for BreakHandler {
                 scan(&shared, &server, &key, cut, species);
             }
         });
-        event
     }
 }
 
 struct PlaceHandler(Arc<Shared>);
 
 impl EventHandler<BlockPlaceEvent> for PlaceHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<BlockPlaceEvent>,
-    ) -> EventData<BlockPlaceEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, BlockPlaceEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         let name = event
             .block_placed
             .strip_prefix("minecraft:")
             .unwrap_or(&event.block_placed);
         if event.cancelled || !matches!(rules::classify(name, false), Cell::Log { .. }) {
-            return event;
+            return;
         }
         let world = event.player.get_world();
         let pos = (event.block_pos.x, event.block_pos.y, event.block_pos.z);
@@ -293,7 +292,6 @@ impl EventHandler<BlockPlaceEvent> for PlaceHandler {
         if new {
             self.0.save();
         }
-        event
     }
 }
 
@@ -318,7 +316,7 @@ impl Plugin for LeafDecayPlugin {
         }
     }
 
-    fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         let folder = PathBuf::from(context.get_data_folder());
         let _ = fs::create_dir_all(&folder);
         let file = folder.join(PLACED_FILE);
@@ -347,8 +345,8 @@ impl Plugin for LeafDecayPlugin {
             BreakHandler(Arc::clone(&shared)),
             EventPriority::Lowest,
             false,
-        )?;
-        context.register_event_handler(PlaceHandler(shared), EventPriority::Lowest, false)?;
+        );
+        context.register_event_handler(PlaceHandler(shared), EventPriority::Lowest, false);
         Ok(())
     }
 }

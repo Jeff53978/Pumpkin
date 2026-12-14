@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    ffi::{CStr, CString},
     fs,
+    io::Write,
+    os::fd::{AsRawFd, FromRawFd},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -11,7 +14,7 @@ use pumpkin_plugin_api::{
     command::{Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, StringType},
     commands::CommandHandler,
     events::{
-        EventData, EventHandler, EventPriority, PlayerCustomPayloadEvent, PlayerLeaveEvent,
+        EventHandler, EventPriority, EventRef, PlayerCustomPayloadEvent, PlayerLeaveEvent,
         ServerTickEndEvent,
     },
     permission,
@@ -255,7 +258,7 @@ impl Plugin for VoxyVssPlugin {
         }
     }
 
-    fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         let config = Arc::new(load_config(&context));
         let cache_dir = Arc::new(PathBuf::from(context.get_data_folder()).join("lod-cache"));
         if let Err(error) = fs::create_dir_all(&*cache_dir) {
@@ -270,14 +273,14 @@ impl Plugin for VoxyVssPlugin {
             },
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler(
             LeaveHandler {
                 sessions: Arc::clone(&self.sessions),
             },
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler(
             TickHandler {
                 sessions: Arc::clone(&self.sessions),
@@ -288,7 +291,7 @@ impl Plugin for VoxyVssPlugin {
             },
             EventPriority::Normal,
             false,
-        )?;
+        );
         xaero::register(
             &context,
             config.xaero.clone(),
@@ -299,7 +302,8 @@ impl Plugin for VoxyVssPlugin {
             Arc::clone(&self.pregen),
             Arc::clone(&self.adaptive),
             Arc::clone(&config),
-        );
+        )
+        .await;
         info!(
             config_path = "plugins/data/pumpkin-voxy-vss/vss-server-config.json",
             enabled = config.enabled,
@@ -315,13 +319,13 @@ impl Plugin for VoxyVssPlugin {
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
         info!("Voxy VSS plugin unloaded");
         Ok(())
     }
 }
 
-fn register_lod_command(
+async fn register_lod_command(
     context: &Context,
     pregen: Arc<Mutex<VecDeque<PregenJob>>>,
     adaptive: Arc<Mutex<Adaptive>>,
@@ -382,7 +386,9 @@ fn register_lod_command(
     // `/voxy` and `/vss` are taken by the client mod, so the server command uses its own root.
     let command = Command::new(&[LOD_COMMAND.into()], "Pre-generate and cache Voxy LODs");
     let command = command.then(pregen_node).then(status).then(cancel);
-    context.register_command(command, LOD_COMMAND_PERMISSION);
+    context
+        .register_command(command, LOD_COMMAND_PERMISSION.to_string())
+        .await;
 }
 
 /// A server-wide pre-generation area, processed on the tick independently of any player.
@@ -427,7 +433,7 @@ struct LodCommandHandler {
 }
 
 impl CommandHandler for LodCommandHandler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
@@ -592,23 +598,22 @@ struct CustomPayloadHandler {
 }
 
 impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<PlayerCustomPayloadEvent>,
-    ) -> EventData<PlayerCustomPayloadEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, PlayerCustomPayloadEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         match event.channel.as_str() {
             HANDSHAKE => {
                 let Some((version, _capabilities)) = decode_handshake(&event.data) else {
                     warn!(player = %event.player.get_name(), "Ignoring malformed Voxy VSS handshake");
-                    return event;
+                    return;
                 };
                 let player_name = event.player.get_name();
                 info!(player = %player_name, protocol = version, "Received Voxy VSS handshake");
 
                 if !matches!(version, PROTOCOL_V18 | PROTOCOL_V20) {
                     warn!(player = %player_name, protocol = version, "Voxy VSS protocol is unsupported; expected 18 or 20");
-                    return event;
+                    return;
                 }
 
                 if let Ok(mut sessions) = self.sessions.lock() {
@@ -637,7 +642,9 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
                 }
 
                 if let Some(java_player) = event.player.as_java() {
-                    java_player.send_custom_payload(SESSION_CONFIG, &response);
+                    java_player
+                        .send_custom_payload(SESSION_CONFIG.to_string(), response)
+                        .await;
                     info!(player = %player_name, protocol = version, "Accepted Voxy VSS session");
                 } else {
                     warn!(player = %player_name, "Voxy VSS handshake arrived for a non-Java player");
@@ -650,7 +657,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
                         decode_requests(&event.data, self.config.max_requests_per_packet)
                     else {
                         warn!(player = %player_name, "Ignoring malformed Voxy VSS chunk request");
-                        return event;
+                        return;
                     };
                     let (player_x, _, player_z) = event.player.get_position();
                     let request_center = (
@@ -717,7 +724,6 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
             }
             _ => {}
         }
-        event
     }
 }
 
@@ -851,13 +857,9 @@ struct TickHandler {
 }
 
 impl EventHandler<ServerTickEndEvent> for TickHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<ServerTickEndEvent>,
-    ) -> EventData<ServerTickEndEvent> {
+    async fn handle(&self, server: Server, _event: EventRef<'_, ServerTickEndEvent>) {
         if !self.config.enabled {
-            return event;
+            return;
         }
         // Column serialization and cache I/O run on the tick thread, so cap the time spent per tick.
         let tick_started = std::time::Instant::now();
@@ -869,21 +871,20 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
             }
             adaptive.limits(&self.config)
         }) else {
-            return event;
+            return;
         };
-        let players_saturated = self.tick_players(&server, tick_started, &limits);
-        let pregen_saturated = self.tick_pregen(&server, tick_started, &limits);
+        let players_saturated = self.tick_players(&server, tick_started, &limits).await;
+        let pregen_saturated = self.tick_pregen(&server, tick_started, &limits).await;
         if let Ok(mut adaptive) = self.adaptive.lock() {
             adaptive.own_tick_time += tick_started.elapsed();
             adaptive.saturated |= players_saturated || pregen_saturated;
         }
-        event
     }
 }
 
 impl TickHandler {
     /// Returns whether a limit held back waiting work.
-    fn tick_players(
+    async fn tick_players(
         &self,
         server: &Server,
         tick_started: std::time::Instant,
@@ -1044,7 +1045,9 @@ impl TickHandler {
                     true
                 });
                 if player_allowed {
-                    java_player.send_custom_payload(VOXEL_COLUMN, &column);
+                    java_player
+                        .send_custom_payload(VOXEL_COLUMN.to_string(), column)
+                        .await;
                     global_tick_budget -= column_bytes;
                     player_tick_budget -= column_bytes;
                 }
@@ -1055,7 +1058,7 @@ impl TickHandler {
 
     /// Advances the first queued pre-generation job; it needs no player and no Voxy session.
     /// Returns whether a limit held back waiting work.
-    fn tick_pregen(
+    async fn tick_pregen(
         &self,
         server: &Server,
         tick_started: std::time::Instant,
@@ -1200,7 +1203,7 @@ impl TickHandler {
         if let Some(job) = finished {
             let seconds = job.started.elapsed().as_secs_f64();
             if job.mode != PregenMode::LodOnly
-                && let Err(error) = world.save()
+                && let Err(error) = world.save().await
             {
                 warn!(dimension = %job.dimension, %error, "Voxy LOD pre-generation completed, but world chunk save failed");
             }
@@ -1298,7 +1301,7 @@ thread_local! {
 
 thread_local! {
     /// Open handles to cache directories. `None` marks a directory that could not be opened.
-    static CACHE_DIR_HANDLES: std::cell::RefCell<HashMap<PathBuf, Option<wasip2::filesystem::types::Descriptor>>> =
+    static CACHE_DIR_HANDLES: std::cell::RefCell<HashMap<PathBuf, Option<fs::File>>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -1306,62 +1309,32 @@ thread_local! {
 /// component on the host for each file, which made writing the cache slower than serializing it.
 /// Returns false when the caller should fall back to `fs::write`.
 fn write_in_cached_dir(path: &Path, data: &[u8]) -> bool {
-    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
     let (Some(parent), Some(name)) = (
         path.parent(),
-        path.file_name().and_then(|name| name.to_str()),
+        path.file_name()
+            .and_then(|name| CString::new(name.as_encoded_bytes()).ok()),
     ) else {
         return false;
     };
     CACHE_DIR_HANDLES.with_borrow_mut(|dirs| {
         let dir = dirs
             .entry(parent.to_path_buf())
-            .or_insert_with(|| open_preopened_subdir(parent));
+            .or_insert_with(|| fs::File::open(parent).ok());
         let Some(dir) = dir else {
             return false;
         };
-        let Ok(file) = dir.open_at(
-            PathFlags::empty(),
-            name,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE,
-            DescriptorFlags::WRITE,
-        ) else {
-            return false;
-        };
-        let mut written = 0;
-        while written < data.len() {
-            match file.write(&data[written..], written as u64) {
-                Ok(count) if count > 0 => written += count as usize,
-                _ => return false,
-            }
-        }
-        true
+        create_at(dir, &name).is_some_and(|mut file| file.write_all(data).is_ok())
     })
 }
 
-fn open_preopened_subdir(dir: &Path) -> Option<wasip2::filesystem::types::Descriptor> {
-    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
-    let dir = dir.to_str()?;
-    for (descriptor, name) in wasip2::filesystem::preopens::get_directories() {
-        let Some(rest) = dir.strip_prefix(name.as_str()) else {
-            continue;
-        };
-        if rest.is_empty() {
-            return Some(descriptor);
-        }
-        let Some(rest) = rest.strip_prefix('/') else {
-            continue;
-        };
-        return descriptor
-            .open_at(
-                PathFlags::empty(),
-                rest,
-                OpenFlags::DIRECTORY,
-                DescriptorFlags::READ | DescriptorFlags::MUTATE_DIRECTORY,
-            )
-            .ok();
-    }
-    None
+/// Creates or empties the file `name` in an open directory.
+fn create_at(dir: &fs::File, name: &CStr) -> Option<fs::File> {
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
+    let mode: libc::c_int = 0o644;
+    // SAFETY: `name` is a C string and `dir` an open descriptor, both alive during the call.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode) };
+    // SAFETY: `openat` just returned this descriptor and nothing else owns it.
+    (fd >= 0).then(|| unsafe { fs::File::from_raw_fd(fd) })
 }
 
 fn save_column(cache_path: &Path, column: &[u8]) {
@@ -1813,11 +1786,10 @@ struct LeaveHandler {
 }
 
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<PlayerLeaveEvent>,
-    ) -> EventData<PlayerLeaveEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         let session = self
             .sessions
             .lock()
@@ -1832,7 +1804,6 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
         {
             release_tickets(&server, &key, forced);
         }
-        event
     }
 }
 

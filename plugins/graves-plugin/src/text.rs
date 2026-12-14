@@ -204,17 +204,17 @@ mod tests {
     fn lang_with_nested_placeholder() {
         let mut vars = HashMap::new();
         vars.insert("player".to_string(), "Steve".to_string());
-        let text = render("<gold><lang:'text.graves.grave_of':'<yellow>${player}'>", &vars);
+        let text = render(
+            "<gold><lang:'text.graves.grave_of':'<yellow>${player}'>",
+            &vars,
+        );
         assert!(text.contains("Grave of"));
         assert!(text.contains("Steve"));
     }
 
     #[test]
     fn translate_fills_percent_s_in_order() {
-        let text = translate(
-            "text.graves.items_xp",
-            &["3".to_string(), "40".to_string()],
-        );
+        let text = translate("text.graves.items_xp", &["3".to_string(), "40".to_string()]);
         assert_eq!(text, "Items: 3 XP: 40");
     }
 }

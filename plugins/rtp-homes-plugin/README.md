@@ -45,5 +45,5 @@ Wie geraakt wordt door een speler of mob, of zelf een speler slaat, is 8 s in co
 ## Bouwen
 
 ```bash
-cargo build --release --target wasm32-wasip2
+cargo build --release --target wasm32-wasip3
 ```

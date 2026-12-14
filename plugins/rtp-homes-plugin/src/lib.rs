@@ -22,7 +22,7 @@ use pumpkin_plugin_api::{
     commands::{CommandHandler, CommandSuggestionHandler},
     common::{BlockPos, NamedColor, Position, RgbColor},
     events::{
-        EntityDamageByEntityEvent, EventData, EventHandler, EventPriority, InventoryClickEvent,
+        EntityDamageByEntityEvent, EventHandler, EventPriority, EventRef, InventoryClickEvent,
         InventoryCloseEvent, PlayerLeaveEvent, PlayerRespawnEvent, ServerTickEndEvent,
     },
     gui::Gui,
@@ -205,8 +205,8 @@ impl Default for Messages {
                 .into(),
             home_not_found: "§cNo home named §f{name}§c.".into(),
             home_limit_reached: "§cYou reached the home limit (§f{max}§c).".into(),
-            home_already_exists:
-                "§cYou already have a home named §f{name}§c. Choose another name.".into(),
+            home_already_exists: "§cYou already have a home named §f{name}§c. Choose another name."
+                .into(),
             home_set: "§aHome §f{name}§a set.".into(),
             home_deleted: "§aHome removed.".into(),
         }
@@ -280,12 +280,15 @@ fn colored(text: &str, color: NamedColor) -> TextComponent {
 
 /// `Teleporting to <destination> in <n> second(s)`, the countdown both mods show above the hotbar.
 fn countdown_text(destination: &str, seconds: u64) -> TextComponent {
-    colored(&format!("Teleporting to {destination} in "), NamedColor::White)
-        .add_child(TextComponent::text(&seconds.to_string()).color_rgb(rgb(ACCENT_COLOR)))
-        .add_child(colored(
-            if seconds == 1 { " second" } else { " seconds" },
-            NamedColor::White,
-        ))
+    colored(
+        &format!("Teleporting to {destination} in "),
+        NamedColor::White,
+    )
+    .add_child(TextComponent::text(&seconds.to_string()).color_rgb(rgb(ACCENT_COLOR)))
+    .add_child(colored(
+        if seconds == 1 { " second" } else { " seconds" },
+        NamedColor::White,
+    ))
 }
 
 fn clear_actionbar(player: &Player) {
@@ -520,29 +523,37 @@ fn own_world(server: &Server, world: &World) -> String {
     survival_world_of(server, &world.get_name())
 }
 
-/// A named world, loading it if nobody has been there since the server started.
-fn named_world(server: &Server, name: &str, dimension: &str) -> World {
+fn loaded_world(server: &Server, name: &str, dimension: &str) -> Option<World> {
     server
         .get_all_worlds()
         .into_iter()
         .find(|world| world.get_name() == name && world.get_dimension() == dimension)
-        .unwrap_or_else(|| {
-            let dimension = match dimension {
-                "minecraft:the_nether" => Dimension::Nether,
-                "minecraft:the_end" => Dimension::End,
-                _ => Dimension::Overworld,
-            };
-            server.create_world(name, dimension)
-        })
 }
+
+/// A named world, loading it if nobody has been there since the server started.
+async fn named_world(server: &Server, name: &str, dimension: &str) -> World {
+    if let Some(world) = loaded_world(server, name, dimension) {
+        return world;
+    }
+    let dimension = match dimension {
+        "minecraft:the_nether" => Dimension::Nether,
+        "minecraft:the_end" => Dimension::End,
+        _ => Dimension::Overworld,
+    };
+    server.create_world(name.to_string(), dimension).await
+}
+
+/// The dimension random teleports of a separate survival world go to.
+const RTP_DIMENSION: &str = "minecraft:overworld";
 
 /// Survival worlds keep separate inventories, so nothing may carry a player from one into
 /// another except the server selector, which swaps them.
 const OTHER_WORLD: &str = "&cThat is in another world. Switch with the server selector first.";
 
+/// The world is loaded by then: see [`load_target_worlds`].
 fn rtp_world(server: &Server, config: &Config, own_world: &str) -> Option<World> {
     if !own_world.is_empty() {
-        return Some(named_world(server, own_world, "minecraft:overworld"));
+        return loaded_world(server, own_world, RTP_DIMENSION);
     }
     find_world(server, &config.rtp.world).or_else(|| server.get_all_worlds().into_iter().next())
 }
@@ -580,7 +591,7 @@ impl Plugin for RtpHomesPlugin {
         }
     }
 
-    fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         let data_dir = PathBuf::from(context.get_data_folder());
         if let Err(error) = fs::create_dir_all(&data_dir) {
             warn!(path = %data_dir.display(), %error, "Could not create the plugin data folder");
@@ -608,33 +619,33 @@ impl Plugin for RtpHomesPlugin {
             TickHandler(Arc::clone(&shared)),
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler(
             DamageHandler(Arc::clone(&shared)),
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler(
             MenuClickHandler(Arc::clone(&shared)),
             EventPriority::Normal,
             true,
-        )?;
+        );
         context.register_event_handler(
             MenuCloseHandler(Arc::clone(&shared)),
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler(
             LeaveHandler(Arc::clone(&shared)),
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler(
             RespawnHandler(Arc::clone(&shared)),
             EventPriority::Normal,
             false,
-        )?;
-        register_commands(&context, &shared);
+        );
+        register_commands(&context, &shared).await;
 
         *self
             .shared
@@ -644,7 +655,7 @@ impl Plugin for RtpHomesPlugin {
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
         if let Some(shared) = self
             .shared
             .lock()
@@ -700,7 +711,7 @@ fn register_permission(context: &Context, node: &str, description: &str) {
     }
 }
 
-fn register_commands(context: &Context, shared: &Arc<Shared>) {
+async fn register_commands(context: &Context, shared: &Arc<Shared>) {
     let command = |names: &[&str], description: &str, node: &str, action: Action| {
         register_permission(context, node, description);
         let names: Vec<String> = names.iter().map(|name| (*name).to_string()).collect();
@@ -713,11 +724,20 @@ fn register_commands(context: &Context, shared: &Arc<Shared>) {
     };
 
     let rtp = command(&["rtp"], "Random teleport", "command.rtp", Action::Rtp);
-    context.register_command(rtp, "command.rtp");
+    context
+        .register_command(rtp, "command.rtp".to_string())
+        .await;
 
-    let home = command(&["home", "homes"], "Teleport to your home", "command.home", Action::Home)
-        .then(home_name(Action::Home));
-    context.register_command(home, "command.home");
+    let home = command(
+        &["home", "homes"],
+        "Teleport to your home",
+        "command.home",
+        Action::Home,
+    )
+    .then(home_name(Action::Home));
+    context
+        .register_command(home, "command.home".to_string())
+        .await;
 
     let sethome = command(
         &["sethome"],
@@ -726,7 +746,9 @@ fn register_commands(context: &Context, shared: &Arc<Shared>) {
         Action::SetHome,
     )
     .then(home_name(Action::SetHome));
-    context.register_command(sethome, "command.sethome");
+    context
+        .register_command(sethome, "command.sethome".to_string())
+        .await;
 
     let delhome = command(
         &["deletehome", "delhome"],
@@ -734,14 +756,18 @@ fn register_commands(context: &Context, shared: &Arc<Shared>) {
         "command.delhome",
         Action::DelHome,
     );
-    context.register_command(delhome, "command.delhome");
+    context
+        .register_command(delhome, "command.delhome".to_string())
+        .await;
 
     register_permission(context, "command.tpr", "Send a teleport request");
     let tpr = Command::new(&["tpr".to_string()], "Send a teleport request").then(
         CommandNode::argument("player", &ArgumentType::Players)
             .execute(Handler::new(shared, Action::Tpr)),
     );
-    context.register_command(tpr, "command.tpr");
+    context
+        .register_command(tpr, "command.tpr".to_string())
+        .await;
 
     for (name, description, action) in [
         ("tpa", "Accept an incoming request", Action::Tpa),
@@ -750,7 +776,7 @@ fn register_commands(context: &Context, shared: &Arc<Shared>) {
     ] {
         let node = format!("command.{name}");
         let command = command(&[name], description, &node, action);
-        context.register_command(command, &node);
+        context.register_command(command, node).await;
     }
 }
 
@@ -763,7 +789,7 @@ fn string_arg(args: &ConsumedArgs, name: &str) -> Option<String> {
 }
 
 impl CommandHandler for Handler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
@@ -777,19 +803,22 @@ impl CommandHandler for Handler {
                         "This command can only be used by a player.",
                     ));
                 }
-                _ => sender.send_error(TextComponent::translate("permissions.requires.player", vec![])),
+                _ => sender.send_error(TextComponent::translate(
+                    "permissions.requires.player",
+                    vec![],
+                )),
             }
             return Ok(0);
         };
         let name = string_arg(&args, "name");
         let result = match self.action {
-            Action::Rtp => start_rtp(&self.shared, &config, &server, &player),
+            Action::Rtp => start_rtp(&self.shared, &config, &server, &player).await,
             Action::Home => match name {
                 Some(name) => start_home(&self.shared, &config, &server, &player, &name),
-                None => open_home_menu(&self.shared, &player, false),
+                None => open_home_menu(&self.shared, &player, false).await,
             },
             Action::SetHome => set_home(&self.shared, &config, &player, name.as_deref()),
-            Action::DelHome => open_home_menu(&self.shared, &player, true),
+            Action::DelHome => open_home_menu(&self.shared, &player, true).await,
             Action::Tpr => {
                 let Arg::Players(mut targets) = args.get_value("player") else {
                     return Ok(0);
@@ -799,7 +828,7 @@ impl CommandHandler for Handler {
                     return Ok(0);
                 }
                 match targets.pop() {
-                    Some(target) => send_request(&self.shared, &config, &player, &target),
+                    Some(target) => send_request(&self.shared, &config, &player, &target).await,
                     None => {
                         sender.send_error(TextComponent::translate(
                             "argument.entity.notfound.player",
@@ -820,7 +849,7 @@ impl CommandHandler for Handler {
 struct HomeSuggestions(Arc<Shared>);
 
 impl CommandSuggestionHandler for HomeSuggestions {
-    fn suggest(
+    async fn suggest(
         &self,
         sender: CommandSender,
         _server: Server,
@@ -940,8 +969,11 @@ fn cancel_pending(state: &mut State, player: &Player, id: &str, message: &str) {
     player.send_system_message(legacy(message, &[]), false);
 }
 
-fn start_rtp(shared: &Shared, config: &Config, server: &Server, player: &Player) -> bool {
+async fn start_rtp(shared: &Shared, config: &Config, server: &Server, player: &Player) -> bool {
     let own = own_world(server, &player.get_world());
+    if !own.is_empty() {
+        named_world(server, &own, RTP_DIMENSION).await;
+    }
     if rtp_world(server, config, &own).is_none() {
         player.send_system_message(legacy(&config.messages.rtp_no_safe_location, &[]), false);
         return false;
@@ -961,7 +993,13 @@ fn start_rtp(shared: &Shared, config: &Config, server: &Server, player: &Player)
     )
 }
 
-fn start_home(shared: &Shared, config: &Config, server: &Server, player: &Player, name: &str) -> bool {
+fn start_home(
+    shared: &Shared,
+    config: &Config,
+    server: &Server,
+    player: &Player,
+    name: &str,
+) -> bool {
     let (_, id) = uuid_key(player);
     let home = shared
         .state()
@@ -985,7 +1023,14 @@ fn start_home(shared: &Shared, config: &Config, server: &Server, player: &Player
         player.send_system_message(legacy(OTHER_WORLD, &[]), false);
         return false;
     }
-    request_teleport(shared, config, player, "home", Kind::Home, Target::Home(home))
+    request_teleport(
+        shared,
+        config,
+        player,
+        "home",
+        Kind::Home,
+        Target::Home(home),
+    )
 }
 
 /// `FiwWarpCommands.setHome`.
@@ -1054,7 +1099,7 @@ fn set_home(shared: &Shared, config: &Config, player: &Player, requested: Option
 }
 
 /// fiw-warp's `HomeMenu`: a 3-row chest with at most two beds in the middle.
-fn open_home_menu(shared: &Shared, player: &Player, delete: bool) -> bool {
+async fn open_home_menu(shared: &Shared, player: &Player, delete: bool) -> bool {
     let (_, id) = uuid_key(player);
     let homes: Vec<(String, Home)> = shared
         .state()
@@ -1068,20 +1113,29 @@ fn open_home_menu(shared: &Shared, player: &Player, delete: bool) -> bool {
                 .collect()
         })
         .unwrap_or_default();
-    let title = if delete { "Delete a Home" } else { "Your Homes" };
+    let title = if delete {
+        "Delete a Home"
+    } else {
+        "Your Homes"
+    };
     let gui = Gui::new(Screen::Generic9x3, TextComponent::text(title));
-    gui.set_allow_grab_items(false);
-    gui.set_allow_put_items(false);
+    gui.set_allow_grab_items(false).await;
+    gui.set_allow_put_items(false).await;
     for slot in 0..MENU_SIZE {
         let pane = ItemStack::new("minecraft:gray_stained_glass_pane", 1);
-        pane.set_custom_name(Some(TextComponent::text("Gray Stained Glass Pane").italic(false)));
-        gui.set_item(slot, pane);
+        pane.set_custom_name(Some(
+            TextComponent::text("Gray Stained Glass Pane").italic(false),
+        ))
+        .await;
+        gui.set_item(slot, pane).await;
     }
     if homes.is_empty() {
         let item = ItemStack::new("minecraft:red_bed", 1);
-        item.set_custom_name(Some(TextComponent::text("No homes set").italic(false)));
-        item.set_lore(vec![TextComponent::text("Use /sethome to save a home")]);
-        gui.set_item(13, item);
+        item.set_custom_name(Some(TextComponent::text("No homes set").italic(false)))
+            .await;
+        item.set_lore(vec![TextComponent::text("Use /sethome to save a home")])
+            .await;
+        gui.set_item(13, item).await;
     }
     let slots: &[u32] = if homes.len() == 1 { &[13] } else { &[12, 14] };
     let mut open = Vec::new();
@@ -1092,7 +1146,8 @@ fn open_home_menu(shared: &Shared, player: &Player, delete: bool) -> bool {
             "minecraft:purple_bed"
         };
         let item = ItemStack::new(bed, 1);
-        item.set_custom_name(Some(TextComponent::text(name).italic(false)));
+        item.set_custom_name(Some(TextComponent::text(name).italic(false)))
+            .await;
         let mut lore = Vec::new();
         if delete {
             lore.push(colored("Click to delete", NamedColor::Red).italic(false));
@@ -1106,32 +1161,34 @@ fn open_home_menu(shared: &Shared, player: &Player, delete: bool) -> bool {
             .color_rgb(rgb(ACCENT_COLOR))
             .italic(false),
         );
-        item.set_lore(lore);
-        gui.set_item(slot, item);
+        item.set_lore(lore).await;
+        gui.set_item(slot, item).await;
         open.push((slot, name.clone()));
     }
-    player.open_gui(gui);
+    player.open_gui(gui).await;
     // Set after opening: opening closes the previous menu, which clears its entry.
-    shared
-        .state()
-        .open_menus
-        .insert(id, OpenMenu { delete, slots: open });
+    shared.state().open_menus.insert(
+        id,
+        OpenMenu {
+            delete,
+            slots: open,
+        },
+    );
     true
 }
 
 struct MenuClickHandler(Arc<Shared>);
 
 impl EventHandler<InventoryClickEvent> for MenuClickHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<InventoryClickEvent>,
-    ) -> EventData<InventoryClickEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, InventoryClickEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let (uuid, id) = uuid_key(&event.player);
         let clicked = {
             let state = self.0.state();
             let Some(menu) = state.open_menus.get(&id) else {
-                return event;
+                return;
             };
             let home = u32::try_from(event.slot).ok().and_then(|slot| {
                 menu.slots
@@ -1144,15 +1201,18 @@ impl EventHandler<InventoryClickEvent> for MenuClickHandler {
         // Nothing in the menu can be moved.
         event.cancelled = true;
         let Some((home, delete)) = clicked else {
-            return event;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         };
         let shared = Arc::clone(&self.0);
         // Act on the next tick, outside the click handling.
-        schedule_delayed_task(1, move |server| {
+        schedule_delayed_task(1, move |server| async move {
             let Some(player) = find_player(&server, uuid) else {
                 return;
             };
-            player.close_inventory();
+            player.close_inventory().await;
             let config = shared.config();
             if delete {
                 delete_home(&shared, &config, &player, &home);
@@ -1160,7 +1220,7 @@ impl EventHandler<InventoryClickEvent> for MenuClickHandler {
                 start_home(&shared, &config, &server, &player, &home);
             }
         });
-        event
+        let _ = event_ref.set(event);
     }
 }
 
@@ -1186,14 +1246,12 @@ fn delete_home(shared: &Shared, config: &Config, player: &Player, name: &str) {
 struct MenuCloseHandler(Arc<Shared>);
 
 impl EventHandler<InventoryCloseEvent> for MenuCloseHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<InventoryCloseEvent>,
-    ) -> EventData<InventoryCloseEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, InventoryCloseEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         let (_, id) = uuid_key(&event.player);
         self.0.state().open_menus.remove(&id);
-        event
     }
 }
 
@@ -1217,7 +1275,12 @@ fn portal_burst(world: &World, position: Position) {
 
 /// `Teleporter.warmupEffect`; flamex-tpa uses the same burst.
 fn warmup_effect(player: &Player) {
-    teleport_particles(&player.get_world(), player.get_position(), Particle::Portal, 6);
+    teleport_particles(
+        &player.get_world(),
+        player.get_position(),
+        Particle::Portal,
+        6,
+    );
 }
 
 /// flamex-tpa `spawnTeleportParticles`.
@@ -1235,18 +1298,26 @@ fn teleport_particles(world: &World, position: Position, particle: Particle, cou
 // flamex-tpa: teleport requests
 // ---------------------------------------------------------------------------------------------
 
-fn send_request(shared: &Shared, config: &Config, sender: &Player, target: &Player) -> bool {
+async fn send_request(shared: &Shared, config: &Config, sender: &Player, target: &Player) -> bool {
     let (sender_uuid, sender_id) = uuid_key(sender);
     let (target_uuid, target_id) = uuid_key(target);
     let target_name = target.get_name();
     if sender_id == target_id {
-        tell(sender, "You cannot send a teleport request to yourself.", NamedColor::Red);
+        tell(
+            sender,
+            "You cannot send a teleport request to yourself.",
+            NamedColor::Red,
+        );
         return false;
     }
     let mut state = shared.state();
     if state.teleports.contains_key(&sender_id) {
         drop(state);
-        tell(sender, "You already have a teleport countdown in progress.", NamedColor::Red);
+        tell(
+            sender,
+            "You already have a teleport countdown in progress.",
+            NamedColor::Red,
+        );
         return false;
     }
     let tick = state.tick;
@@ -1294,9 +1365,10 @@ fn send_request(shared: &Shared, config: &Config, sender: &Player, target: &Play
         },
     );
     state.incoming.insert(target_id, sender_id.clone());
-    state
-        .tpa_cooldowns
-        .insert(sender_id, tick + config.tpa.cooldown_seconds * TICKS_PER_SECOND);
+    state.tpa_cooldowns.insert(
+        sender_id,
+        tick + config.tpa.cooldown_seconds * TICKS_PER_SECOND,
+    );
     drop(state);
     tell(
         sender,
@@ -1308,9 +1380,9 @@ fn send_request(shared: &Shared, config: &Config, sender: &Player, target: &Play
     );
 
     // `playerLine`: role glyph, name, separator, message.
-    let glyph = if sender.has_permission(OWNER_ROLE) {
+    let glyph = if sender.has_permission(OWNER_ROLE.to_string()).await {
         "\u{e004} "
-    } else if sender.has_permission(ADMIN_ROLE) {
+    } else if sender.has_permission(ADMIN_ROLE.to_string()).await {
         "\u{e005} "
     } else {
         ""
@@ -1346,13 +1418,21 @@ fn take_incoming(shared: &Shared, server: &Server, target: &Player) -> Option<Tp
         .and_then(|requester| state.remove_request(&requester));
     let Some(request) = request else {
         drop(state);
-        tell(target, "You have no pending teleport request.", NamedColor::Red);
+        tell(
+            target,
+            "You have no pending teleport request.",
+            NamedColor::Red,
+        );
         return None;
     };
     if request.expires <= state.tick {
         drop(state);
         expire(server, &request);
-        tell(target, "That teleport request has expired.", NamedColor::Red);
+        tell(
+            target,
+            "That teleport request has expired.",
+            NamedColor::Red,
+        );
         return None;
     }
     Some(request)
@@ -1453,7 +1533,10 @@ fn cancel_request(shared: &Shared, server: &Server, sender: &Player) -> bool {
     };
     tell(
         sender,
-        &format!("Your teleport request to {} was cancelled.", request.target_name),
+        &format!(
+            "Your teleport request to {} was cancelled.",
+            request.target_name
+        ),
         NamedColor::Gray,
     );
     if let Some(target) = find_player(server, request.target) {
@@ -1491,7 +1574,7 @@ fn show_tpa_countdown(player: &Player, target_name: &str, seconds: u64) {
 }
 
 /// flamex-tpa `completeTeleport`.
-fn complete_tpa(requester: &Player, target: &Player) {
+async fn complete_tpa(requester: &Player, target: &Player) {
     teleport_particles(
         &requester.get_world(),
         requester.get_position(),
@@ -1499,12 +1582,14 @@ fn complete_tpa(requester: &Player, target: &Player) {
         18,
     );
     let world = target.get_world();
-    requester.teleport(
-        target.get_position(),
-        Some(target.get_yaw()),
-        Some(target.get_pitch()),
-        world,
-    );
+    requester
+        .teleport(
+            target.get_position(),
+            Some(target.get_yaw()),
+            Some(target.get_pitch()),
+            world,
+        )
+        .await;
     clear_actionbar(requester);
     let world = requester.get_world();
     teleport_particles(&world, requester.get_position(), Particle::Portal, 36);
@@ -1536,13 +1621,12 @@ fn complete_tpa(requester: &Player, target: &Player) {
 struct DamageHandler(Arc<Shared>);
 
 impl EventHandler<EntityDamageByEntityEvent> for DamageHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<EntityDamageByEntityEvent>,
-    ) -> EventData<EntityDamageByEntityEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, EntityDamageByEntityEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         if event.cancelled || event.entity_id == event.damager_id {
-            return event;
+            return;
         }
         let mut victim = None;
         let mut attacker = None;
@@ -1572,7 +1656,6 @@ impl EventHandler<EntityDamageByEntityEvent> for DamageHandler {
                 mark_combat(&mut state, &config, attacker);
             }
         }
-        event
     }
 }
 
@@ -1594,36 +1677,32 @@ fn mark_combat(state: &mut State, config: &Config, player: &Player) {
 /// `CombatManager.showTimer`.
 fn show_combat(player: &Player, seconds: u64) {
     player.show_actionbar(
-        colored("Combat: ", NamedColor::White).add_child(
-            TextComponent::text(&format!("{seconds}s")).color_rgb(rgb(ACCENT_COLOR)),
-        ),
+        colored("Combat: ", NamedColor::White)
+            .add_child(TextComponent::text(&format!("{seconds}s")).color_rgb(rgb(ACCENT_COLOR))),
     );
 }
 
 struct RespawnHandler(Arc<Shared>);
 
 impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<PlayerRespawnEvent>,
-    ) -> EventData<PlayerRespawnEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerRespawnEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         // flamex-tpa `resetCombatTimer`.
         clear_actionbar(&event.player);
         let (_, id) = uuid_key(&event.player);
         self.0.state().combat.remove(&id);
-        event
     }
 }
 
 struct LeaveHandler(Arc<Shared>);
 
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<PlayerLeaveEvent>,
-    ) -> EventData<PlayerLeaveEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         let player = &event.player;
         let (_, id) = uuid_key(player);
         let name = player.get_name();
@@ -1681,7 +1760,6 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                 tell(&other, &message, color);
             }
         }
-        event
     }
 }
 
@@ -1699,12 +1777,9 @@ enum Deferred {
 }
 
 impl EventHandler<ServerTickEndEvent> for TickHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<ServerTickEndEvent>,
-    ) -> EventData<ServerTickEndEvent> {
+    async fn handle(&self, server: Server, _event: EventRef<'_, ServerTickEndEvent>) {
         let config = self.0.config();
+        load_target_worlds(&self.0, &server).await;
         let mut deferred = Vec::new();
         {
             let mut state = self.0.state();
@@ -1716,7 +1791,7 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
         for action in deferred {
             match action {
                 Deferred::Teleport(player, pending, position, rotation, world) => {
-                    complete_teleport(&player, &pending, position, rotation, world, &config);
+                    complete_teleport(&player, &pending, position, rotation, world, &config).await;
                 }
                 Deferred::Expire(request) => expire(&server, &request),
                 // Either of them may have changed worlds during the countdown.
@@ -1724,14 +1799,32 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                     if own_world(&server, &requester.get_world())
                         == own_world(&server, &target.get_world())
                     {
-                        complete_tpa(&requester, &target);
+                        complete_tpa(&requester, &target).await;
                     } else {
                         requester.send_system_message(legacy(OTHER_WORLD, &[]), false);
                     }
                 }
             }
         }
-        event
+    }
+}
+
+/// Loads the worlds pending teleports go to, before the tick takes the state lock.
+async fn load_target_worlds(shared: &Shared, server: &Server) {
+    let targets: Vec<(String, String)> = shared
+        .state()
+        .pending
+        .values()
+        .filter_map(|pending| match &pending.target {
+            Target::Rtp(search) if !search.own_world.is_empty() => {
+                Some((search.own_world.clone(), RTP_DIMENSION.to_string()))
+            }
+            Target::Home(home) => Some((home.world_name.clone()?, home.world.clone())),
+            Target::Rtp(_) => None,
+        })
+        .collect();
+    for (name, dimension) in targets {
+        named_world(server, &name, &dimension).await;
     }
 }
 
@@ -1798,9 +1891,15 @@ fn tick_pending(state: &mut State, config: &Config, server: &Server, deferred: &
             Target::Home(home) => home
                 .world_name
                 .as_deref()
-                .map(|name| named_world(server, name, &home.world))
+                .and_then(|name| loaded_world(server, name, &home.world))
                 .or_else(|| find_world(server, &home.world))
-                .map(|world| ((home.x, home.y, home.z), Some((home.yaw, home.pitch)), world)),
+                .map(|world| {
+                    (
+                        (home.x, home.y, home.z),
+                        Some((home.yaw, home.pitch)),
+                        world,
+                    )
+                }),
         };
         let Some(pending) = state.pending.remove(&id) else {
             continue;
@@ -1818,16 +1917,19 @@ fn tick_pending(state: &mut State, config: &Config, server: &Server, deferred: &
         if cooldown == 0 {
             state.cooldowns.remove(&(id.clone(), pending.kind));
         } else {
-            state
-                .cooldowns
-                .insert((id.clone(), pending.kind), tick + cooldown * TICKS_PER_SECOND);
+            state.cooldowns.insert(
+                (id.clone(), pending.kind),
+                tick + cooldown * TICKS_PER_SECOND,
+            );
         }
-        deferred.push(Deferred::Teleport(player, pending, position, rotation, world));
+        deferred.push(Deferred::Teleport(
+            player, pending, position, rotation, world,
+        ));
     }
 }
 
 /// `TeleportManager.complete` and `Teleporter.teleport`.
-fn complete_teleport(
+async fn complete_teleport(
     player: &Player,
     pending: &Pending,
     position: Position,
@@ -1841,14 +1943,14 @@ fn complete_teleport(
     {
         // Kept loaded for the countdown; unforce after the player is there.
         let dimension = world.get_dimension();
-        schedule_delayed_task(40, move |server| {
+        schedule_delayed_task(40, move |server| async move {
             if let Some(world) = find_world(&server, &dimension) {
                 world.set_chunk_force_loaded(cx, cz, false);
             }
         });
     }
     let (yaw, pitch) = rotation.unzip();
-    player.teleport(position, yaw, pitch, world);
+    player.teleport(position, yaw, pitch, world).await;
     portal_burst(&player.get_world(), player.get_position());
     player.send_system_message(
         legacy(&config.messages.teleported, &[("label", pending.label)]),
@@ -1886,7 +1988,10 @@ fn tick_tpa(state: &mut State, server: &Server, deferred: &mut Vec<Deferred>) {
             if let Some(removed) = state.teleports.remove(&id) {
                 tell(
                     &requester,
-                    &format!("{} left the server; teleport cancelled.", removed.target_name),
+                    &format!(
+                        "{} left the server; teleport cancelled.",
+                        removed.target_name
+                    ),
                     NamedColor::Red,
                 );
             }

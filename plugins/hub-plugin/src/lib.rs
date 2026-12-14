@@ -29,14 +29,14 @@ use pumpkin_plugin_api::{
     common::{BlockPos, GameMode, NamedColor, Position, RgbColor},
     data_components::DataComponent,
     events::{
-        BlockBreakEvent, BlockPlaceEvent, EntityChangeBlockEvent, EntityDamageByEntityEvent, EntityDamageEvent,
-        EntityPickupItemEvent, EventData, EventHandler, EventPriority, FoodLevelChangeEvent,
-        InteractAction, InventoryClickEvent, InventoryCloseEvent, PlayerChatEvent,
-        PlayerCommandPreprocessEvent, PlayerDropItemEvent, PlayerInteractEntityEvent,
-        PlayerInteractEvent, PlayerJoinEvent, PlayerLeaveEvent, PlayerSwapHandsEvent,
-        PlayerToggleFlightEvent, ServerTickEndEvent,
-        PlayerChangeWorldEvent, PlayerDeathEvent, PlayerRespawnEvent,
+        BlockBreakEvent, BlockPlaceEvent, EntityChangeBlockEvent, EntityDamageByEntityEvent,
+        EntityDamageEvent, EntityPickupItemEvent, EventHandler, EventPriority, EventRef,
+        FoodLevelChangeEvent, InventoryClickEvent, InventoryCloseEvent, PlayerChangeWorldEvent,
+        PlayerChatEvent, PlayerCommandPreprocessEvent, PlayerDeathEvent, PlayerDropItemEvent,
+        PlayerInteractEntityEvent, PlayerInteractEvent, PlayerJoinEvent, PlayerLeaveEvent,
+        PlayerRespawnEvent, PlayerSwapHandsEvent, PlayerToggleFlightEvent, ServerTickEndEvent,
     },
+    events_wit::InteractAction,
     gui::Gui,
     item_stack::ItemStack,
     particles::Particle,
@@ -590,7 +590,15 @@ impl Default for Config {
             ]),
             blocked_words: words(&["fuck", "shit", "bitch"]),
             survival_commands: words(&[
-                "rtp", "home", "homes", "sethome", "deletehome", "delhome", "tpr", "tpa", "tpdeny",
+                "rtp",
+                "home",
+                "homes",
+                "sethome",
+                "deletehome",
+                "delhome",
+                "tpr",
+                "tpa",
+                "tpdeny",
                 "tpcancel",
             ]),
             time_of_day: 12_500,
@@ -696,8 +704,10 @@ fn colored(text: &str, color: u32) -> TextComponent {
 
 fn hex_code(hex: &str) -> Option<String> {
     let hex = hex.trim_start_matches('#');
-    (hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()))
-        .then(|| hex.chars().fold("§x".to_string(), |code, c| format!("{code}§{c}")))
+    (hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| {
+        hex.chars()
+            .fold("§x".to_string(), |code, c| format!("{code}§{c}"))
+    })
 }
 
 fn parse_rgb(hex: &str) -> Option<(f64, f64, f64)> {
@@ -920,10 +930,12 @@ struct Snapshot {
 
 const ENDER_SLOTS: u8 = 27;
 
-fn read_ender_chest(player: &Player) -> Result<Vec<Option<StoredItem>>, String> {
-    (0..ENDER_SLOTS)
-        .map(|slot| store_checked(player.get_ender_chest_item(slot)))
-        .collect()
+async fn read_ender_chest(player: &Player) -> Result<Vec<Option<StoredItem>>, String> {
+    let mut items = Vec::with_capacity(usize::from(ENDER_SLOTS));
+    for slot in 0..ENDER_SLOTS {
+        items.push(store_checked(player.get_ender_chest_item(slot)).await?);
+    }
+    Ok(items)
 }
 
 fn component_name(component: DataComponent) -> Option<&'static str> {
@@ -941,8 +953,8 @@ fn component_by_name(name: &str) -> Option<DataComponent> {
 }
 
 /// The item's namespaced id; `get_registry_key` leaves out the `minecraft:` namespace.
-fn item_id(stack: &ItemStack) -> String {
-    let key = stack.get_registry_key();
+async fn item_id(stack: &ItemStack) -> String {
+    let key = stack.get_registry_key().await;
     if key.contains(':') {
         key
     } else {
@@ -950,24 +962,25 @@ fn item_id(stack: &ItemStack) -> String {
     }
 }
 
-fn store_item(stack: &ItemStack) -> Option<StoredItem> {
+async fn store_item(stack: &ItemStack) -> Option<StoredItem> {
     let components = stack
         .get_components()
+        .await
         .into_iter()
         .map(|value| component_name(value.component).map(|name| (name.to_string(), value.value)))
         .collect::<Option<Vec<_>>>()?;
     Some(StoredItem {
-        id: stack.get_registry_key(),
-        count: stack.get_count(),
+        id: stack.get_registry_key().await,
+        count: stack.get_count().await,
         components,
     })
 }
 
-fn restore_item(item: &StoredItem) -> ItemStack {
+async fn restore_item(item: &StoredItem) -> ItemStack {
     let stack = ItemStack::new(&item.id, item.count);
     for (name, value) in &item.components {
         match component_by_name(name) {
-            Some(component) => stack.set_component(component, value),
+            Some(component) => stack.set_component(component, value.to_vec()).await,
             None => warn!(item = %item.id, component = %name, "Unknown stored item component"),
         }
     }
@@ -975,19 +988,23 @@ fn restore_item(item: &StoredItem) -> ItemStack {
 }
 
 /// Stores a slot and checks that the stored copy builds the same item again.
-fn store_checked(stack: Option<ItemStack>) -> Result<Option<StoredItem>, String> {
+async fn store_checked(stack: Option<ItemStack>) -> Result<Option<StoredItem>, String> {
     let Some(stack) = stack else {
         return Ok(None);
     };
-    if item_id(&stack) == "minecraft:air" || stack.get_count() == 0 {
+    if item_id(&stack).await == "minecraft:air" || stack.get_count().await == 0 {
         return Ok(None);
     }
-    let stored = store_item(&stack)
-        .ok_or_else(|| format!("{} has a component without a name", stack.get_registry_key()))?;
-    let copy = restore_item(&stored);
-    let same = copy.get_registry_key() == stored.id
-        && copy.get_count() == stored.count
-        && copy.get_components().len() == stored.components.len();
+    let Some(stored) = store_item(&stack).await else {
+        return Err(format!(
+            "{} has a component without a name",
+            stack.get_registry_key().await
+        ));
+    };
+    let copy = restore_item(&stored).await;
+    let same = copy.get_registry_key().await == stored.id
+        && copy.get_count().await == stored.count
+        && copy.get_components().await.len() == stored.components.len();
     if !same {
         return Err(format!("{} does not survive a round trip", stored.id));
     }
@@ -1043,11 +1060,11 @@ fn gamemode_from(name: &str) -> GameMode {
     }
 }
 
-fn take_snapshot(player: &Player) -> Result<Snapshot, String> {
+async fn take_snapshot(player: &Player) -> Result<Snapshot, String> {
     let inventory = player.get_inventory();
     let mut main = Vec::with_capacity(MAIN_SLOTS as usize);
     for slot in 0..MAIN_SLOTS {
-        main.push(store_checked(player.get_inventory_item(slot))?);
+        main.push(store_checked(player.get_inventory_item(slot)).await?);
     }
     let effects = player
         .get_active_effects()
@@ -1072,34 +1089,54 @@ fn take_snapshot(player: &Player) -> Result<Snapshot, String> {
         experience_points: player.get_experience_points(),
         effects,
         main,
-        helmet: store_checked(inventory.get_helmet())?,
-        chestplate: store_checked(inventory.get_chestplate())?,
-        leggings: store_checked(inventory.get_leggings())?,
-        boots: store_checked(inventory.get_boots())?,
-        off_hand: store_checked(inventory.get_off_hand())?,
+        helmet: store_checked(inventory.get_helmet()).await?,
+        chestplate: store_checked(inventory.get_chestplate()).await?,
+        leggings: store_checked(inventory.get_leggings()).await?,
+        boots: store_checked(inventory.get_boots()).await?,
+        off_hand: store_checked(inventory.get_off_hand()).await?,
         ender: None,
     })
 }
 
-fn apply_snapshot_items(player: &Player, snapshot: &Snapshot) {
+async fn restore_slot(item: &Option<StoredItem>) -> Option<ItemStack> {
+    match item {
+        Some(item) => Some(restore_item(item).await),
+        None => None,
+    }
+}
+
+async fn apply_snapshot_items(player: &Player, snapshot: &Snapshot) {
     let inventory = player.get_inventory();
-    inventory.clear_all();
+    inventory.clear_all().await;
     for (slot, item) in snapshot.main.iter().enumerate() {
         if let (Ok(slot), Some(item)) = (u8::try_from(slot), item) {
-            player.set_inventory_item(slot, Some(restore_item(item)));
+            player
+                .set_inventory_item(slot, Some(restore_item(item).await))
+                .await;
         }
     }
-    let restore = |item: &Option<StoredItem>| item.as_ref().map(restore_item);
-    inventory.set_helmet(restore(&snapshot.helmet));
-    inventory.set_chestplate(restore(&snapshot.chestplate));
-    inventory.set_leggings(restore(&snapshot.leggings));
-    inventory.set_boots(restore(&snapshot.boots));
-    inventory.set_off_hand(restore(&snapshot.off_hand));
+    inventory
+        .set_helmet(restore_slot(&snapshot.helmet).await)
+        .await;
+    inventory
+        .set_chestplate(restore_slot(&snapshot.chestplate).await)
+        .await;
+    inventory
+        .set_leggings(restore_slot(&snapshot.leggings).await)
+        .await;
+    inventory
+        .set_boots(restore_slot(&snapshot.boots).await)
+        .await;
+    inventory
+        .set_off_hand(restore_slot(&snapshot.off_hand).await)
+        .await;
     if let Some(ender) = &snapshot.ender {
-        player.clear_ender_chest();
+        player.clear_ender_chest().await;
         for (slot, item) in ender.iter().enumerate() {
             if let (Ok(slot), Some(item)) = (u8::try_from(slot), item) {
-                player.set_ender_chest_item(slot, Some(restore_item(item)));
+                player
+                    .set_ender_chest_item(slot, Some(restore_item(item).await))
+                    .await;
             }
         }
     }
@@ -1175,6 +1212,21 @@ struct State {
     hub_seen: HashSet<String>,
     /// Players who died and have not respawned yet.
     dead: HashSet<String>,
+    /// Players whose inventory is being swapped. That waits on the server, and a second switch
+    /// in the meantime would store or restore the same items again.
+    switching: HashSet<String>,
+}
+
+/// Marks a player as switching until it is dropped.
+struct SwitchLock<'a> {
+    shared: &'a Shared,
+    id: String,
+}
+
+impl Drop for SwitchLock<'_> {
+    fn drop(&mut self) {
+        self.shared.state().switching.remove(&self.id);
+    }
 }
 
 struct Shared {
@@ -1195,6 +1247,15 @@ impl Shared {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `None` while this player is already switching.
+    fn lock_switch(&self, id: &str) -> Option<SwitchLock<'_>> {
+        let free = self.state().switching.insert(id.to_string());
+        free.then(|| SwitchLock {
+            shared: self,
+            id: id.to_string(),
+        })
     }
 
     fn snapshot_path(&self, id: &str) -> PathBuf {
@@ -1291,12 +1352,24 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(data_dir: &Path, name: &str
     }
 }
 
-fn hub_world(server: &Server, config: &Config) -> World {
-    server
+/// The world by that name, created when the server does not have it yet.
+async fn extra_overworld(server: &Server, name: &str) -> World {
+    let loaded = server
         .get_all_worlds()
         .into_iter()
-        .find(|world| world.get_name() == config.world)
-        .unwrap_or_else(|| server.create_world(&config.world, Dimension::Overworld))
+        .find(|world| world.get_name() == name);
+    match loaded {
+        Some(world) => world,
+        None => {
+            server
+                .create_world(name.to_string(), Dimension::Overworld)
+                .await
+        }
+    }
+}
+
+async fn hub_world(server: &Server, config: &Config) -> World {
+    extra_overworld(server, &config.world).await
 }
 
 fn dimension_from(name: &str) -> Dimension {
@@ -1354,7 +1427,7 @@ fn fresh_state(extra: &ExtraWorld) -> Snapshot {
 /// Every survival world has its own inventory, ender chest, health, experience and place.
 /// `pending` is what the player had when they came to the hub. Going to another world, it is
 /// stored under the world it came from and replaced by what they had in `target`.
-fn switch_world(
+async fn switch_world(
     shared: &Shared,
     config: &Config,
     player: &Player,
@@ -1388,7 +1461,7 @@ fn switch_world(
 
     let mut stored = pending;
     if stored.ender.is_none() {
-        stored.ender = Some(read_ender_chest(player)?);
+        stored.ender = Some(read_ender_chest(player).await?);
     }
     fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
     let contents = serde_json::to_string(&stored).map_err(|error| error.to_string())?;
@@ -1428,16 +1501,16 @@ fn can_use_test_world(config: &Config, player: &Player) -> bool {
 
 /// From the lobby to the staff test world. The survival snapshot stays stored, so the
 /// player counts as on the lobby side and `/hub` or the selector bring them back.
-fn enter_test_world(shared: &Shared, server: &Server, player: &Player) {
+async fn enter_test_world(shared: &Shared, server: &Server, player: &Player) {
     let config = shared.config();
-    if !shared.has_snapshot(&player.get_id().to_string()) {
+    let id = player.get_id().to_string();
+    let Some(_switching) = shared.lock_switch(&id) else {
+        return;
+    };
+    if !shared.has_snapshot(&id) {
         return;
     }
-    let world = server
-        .get_all_worlds()
-        .into_iter()
-        .find(|world| world.get_name() == config.test_world.world)
-        .unwrap_or_else(|| server.create_world(&config.test_world.world, Dimension::Overworld));
+    let world = extra_overworld(server, &config.test_world.world).await;
     {
         let mut state = shared.state();
         let tick = state.tick;
@@ -1448,7 +1521,7 @@ fn enter_test_world(shared: &Shared, server: &Server, player: &Player) {
     if let Some(mut snapshot) = shared.read_snapshot(&player.get_id().to_string())
         && snapshot.ender.is_none()
     {
-        let saved = read_ender_chest(player).and_then(|ender| {
+        let saved = read_ender_chest(player).await.and_then(|ender| {
             snapshot.ender = Some(ender);
             shared.write_snapshot(&player.get_id().to_string(), &snapshot)
         });
@@ -1456,14 +1529,21 @@ fn enter_test_world(shared: &Shared, server: &Server, player: &Player) {
             error!(%reason, "Could not save the ender chest; not entering the test world");
             return;
         }
-        player.clear_ender_chest();
+        player.clear_ender_chest().await;
     }
     player.clear_effects();
-    player.get_inventory().clear_all();
+    player.get_inventory().clear_all().await;
     set_flight(shared, player, false);
-    player.set_gamemode(GameMode::Creative);
+    player.set_gamemode(GameMode::Creative).await;
     let spawn = &config.test_world.spawn;
-    player.teleport(spot_position(spawn), Some(spawn.yaw), Some(spawn.pitch), world);
+    player
+        .teleport(
+            spot_position(spawn),
+            Some(spawn.yaw),
+            Some(spawn.pitch),
+            world,
+        )
+        .await;
     refresh_visibility(shared, server);
 }
 
@@ -1544,7 +1624,7 @@ impl Plugin for HubPlugin {
         }
     }
 
-    fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         let data_dir = PathBuf::from(context.get_data_folder());
         if let Err(error) = fs::create_dir_all(data_dir.join("snapshots")) {
             warn!(path = %data_dir.display(), %error, "Could not create the hub data folder");
@@ -1563,7 +1643,7 @@ impl Plugin for HubPlugin {
             state: Mutex::new(state),
         });
 
-        let world = hub_world(&context.get_server(), &config);
+        let world = hub_world(&context.get_server(), &config).await;
         info!(world = %world.get_name(), "Hub world ready");
 
         let commands = [
@@ -1580,42 +1660,132 @@ impl Plugin for HubPlugin {
                 label,
                 destination,
             });
-            context.register_command(command, &format!("{PLUGIN_NAME}:{node}"));
+            context
+                .register_command(command, format!("{PLUGIN_NAME}:{node}"))
+                .await;
         }
 
         macro_rules! handler {
             ($handler:expr, $priority:expr, $blocking:expr) => {
-                context.register_event_handler($handler, $priority, $blocking)?;
+                context.register_event_handler($handler, $priority, $blocking);
             };
         }
-        handler!(TickHandler(Arc::clone(&shared)), EventPriority::Normal, false);
-        handler!(JoinHandler(Arc::clone(&shared)), EventPriority::Normal, true);
-        handler!(LeaveHandler(Arc::clone(&shared)), EventPriority::Normal, true);
-        handler!(DamageHandler(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(PvpHandler(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(FoodHandler(Arc::clone(&shared)), EventPriority::Normal, true);
-        handler!(DropHandler(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(TrampleHandler(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(PickupHandler(Arc::clone(&shared)), EventPriority::Normal, true);
-        handler!(SwapHandler(Arc::clone(&shared)), EventPriority::Normal, true);
-        handler!(ClickHandler(Arc::clone(&shared)), EventPriority::Normal, true);
-        handler!(CloseHandler(Arc::clone(&shared)), EventPriority::Normal, false);
-        handler!(InteractHandler(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(EntityInteractHandler(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(BreakHandler(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(PlaceHandler(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(CommandHandlerEvent(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(ChatHandler(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(FlightHandler(Arc::clone(&shared)), EventPriority::Normal, true);
-        handler!(DeathHandler(Arc::clone(&shared)), EventPriority::Lowest, false);
-        handler!(RespawnWorldHandler(Arc::clone(&shared)), EventPriority::Highest, true);
-        handler!(RespawnHandler(Arc::clone(&shared)), EventPriority::Lowest, false);
+        handler!(
+            TickHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            false
+        );
+        handler!(
+            JoinHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            true
+        );
+        handler!(
+            LeaveHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            true
+        );
+        handler!(
+            DamageHandler(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            PvpHandler(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            FoodHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            true
+        );
+        handler!(
+            DropHandler(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            TrampleHandler(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            PickupHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            true
+        );
+        handler!(
+            SwapHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            true
+        );
+        handler!(
+            ClickHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            true
+        );
+        handler!(
+            CloseHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            false
+        );
+        handler!(
+            InteractHandler(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            EntityInteractHandler(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            BreakHandler(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            PlaceHandler(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            CommandHandlerEvent(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            ChatHandler(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            FlightHandler(Arc::clone(&shared)),
+            EventPriority::Normal,
+            true
+        );
+        handler!(
+            DeathHandler(Arc::clone(&shared)),
+            EventPriority::Lowest,
+            false
+        );
+        handler!(
+            RespawnWorldHandler(Arc::clone(&shared)),
+            EventPriority::Highest,
+            true
+        );
+        handler!(
+            RespawnHandler(Arc::clone(&shared)),
+            EventPriority::Lowest,
+            false
+        );
 
         info!("Hub loaded");
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
         Ok(())
     }
 }
@@ -1650,7 +1820,7 @@ struct HubCommand {
 }
 
 impl CommandHandler for HubCommand {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
@@ -1670,19 +1840,23 @@ impl CommandHandler for HubCommand {
             },
             Destination::Survival => match player {
                 Some(player) if self.shared.has_snapshot(&player.get_id().to_string()) => {
-                    connect_to_survival(&self.shared, &server, &player, None);
+                    connect_to_survival(&self.shared, &server, &player, None).await;
                 }
                 // From an extra world the main one is still another server: store what the
                 // player has here and load their main survival state.
                 Some(player)
-                    if survival_group(
-                        &self.shared.config(),
-                        &player.get_world().get_name(),
-                    ) != MAIN_GROUP =>
+                    if survival_group(&self.shared.config(), &player.get_world().get_name())
+                        != MAIN_GROUP =>
                 {
                     let id = player.get_id().to_string();
-                    match take_snapshot(&player).and_then(|snapshot| self.shared.write_snapshot(&id, &snapshot)) {
-                        Ok(()) => connect_to_survival(&self.shared, &server, &player, Some(MAIN_GROUP)),
+                    match take_snapshot(&player)
+                        .await
+                        .and_then(|snapshot| self.shared.write_snapshot(&id, &snapshot))
+                    {
+                        Ok(()) => {
+                            connect_to_survival(&self.shared, &server, &player, Some(MAIN_GROUP))
+                                .await
+                        }
                         Err(reason) => error!(%reason, "Could not save the state for /survival"),
                     }
                 }
@@ -1789,9 +1963,13 @@ fn begin_countdown(shared: &Shared, player: &Player, label: &str) {
 fn play_countdown_tick(player: &Player, seconds: u64, label: &str) {
     // The survival server's answer to the proxy's particle message.
     let (x, y, z) = player.get_position();
-    player
-        .get_world()
-        .spawn_particle(Particle::Portal, (x, y + 1.0, z), (0.38, 0.8, 0.38), 0.08, 28);
+    player.get_world().spawn_particle(
+        Particle::Portal,
+        (x, y + 1.0, z),
+        (0.38, 0.8, 0.38),
+        0.08,
+        28,
+    );
     player.play_sound(Sound::UiButtonClick, SoundCategory::Master, 0.7, 1.0);
     let unit = if seconds == 1 { "second" } else { "seconds" };
     player.show_actionbar(
@@ -1813,7 +1991,10 @@ fn cancel_countdown(shared: &Shared, player: &Player, moved: bool) {
     player.show_actionbar(TextComponent::text(""));
     if moved {
         player.play_sound(Sound::EntityVillagerNo, SoundCategory::Master, 0.8, 1.0);
-        player.send_system_message(colored("Teleport cancelled because you moved.", ERROR_RED), false);
+        player.send_system_message(
+            colored("Teleport cancelled because you moved.", ERROR_RED),
+            false,
+        );
     }
 }
 
@@ -1823,7 +2004,7 @@ enum CountdownStep {
     Connect,
 }
 
-fn tick_countdowns(shared: &Shared, config: &Config, server: &Server) {
+async fn tick_countdowns(shared: &Shared, config: &Config, server: &Server) {
     let ids: Vec<String> = shared.state().countdowns.keys().cloned().collect();
     for id in ids {
         let player = server
@@ -1865,12 +2046,15 @@ fn tick_countdowns(shared: &Shared, config: &Config, server: &Server) {
         match step {
             CountdownStep::Tick(seconds, label) => play_countdown_tick(&player, seconds, &label),
             CountdownStep::Moved => {
-                info!("Cancelling /hub countdown for {} after movement.", player.get_name());
+                info!(
+                    "Cancelling /hub countdown for {} after movement.",
+                    player.get_name()
+                );
                 cancel_countdown(shared, &player, true);
             }
             CountdownStep::Connect => {
                 player.show_actionbar(TextComponent::text(""));
-                if enter_hub(shared, config, server, &player, HubEntry::Switch) {
+                if enter_hub(shared, config, server, &player, HubEntry::Switch).await {
                     player.play_sound(
                         Sound::EntityEndermanTeleport,
                         SoundCategory::Master,
@@ -1917,11 +2101,22 @@ enum HubEntry {
 }
 
 /// Moves a player onto the lobby. False when the survival state could not be saved.
-fn enter_hub(shared: &Shared, config: &Config, server: &Server, player: &Player, entry: HubEntry) -> bool {
+async fn enter_hub(
+    shared: &Shared,
+    config: &Config,
+    server: &Server,
+    player: &Player,
+    entry: HubEntry,
+) -> bool {
     let id = player.get_id().to_string();
     let name = player.get_name();
+    let Some(_switching) = shared.lock_switch(&id) else {
+        return false;
+    };
     if !shared.has_snapshot(&id) {
-        let saved = take_snapshot(player).and_then(|snapshot| shared.write_snapshot(&id, &snapshot));
+        let saved = take_snapshot(player)
+            .await
+            .and_then(|snapshot| shared.write_snapshot(&id, &snapshot));
         if let Err(reason) = saved {
             // Nothing is touched, so the player keeps their survival state where they are.
             error!(player = %name, %reason, "Could not save the survival state for the hub");
@@ -1971,26 +2166,28 @@ fn enter_hub(shared: &Shared, config: &Config, server: &Server, player: &Player,
     }
 
     player.clear_effects();
-    player.set_gamemode(GameMode::Adventure);
+    player.set_gamemode(GameMode::Adventure).await;
     player.set_flying(false);
     set_flight(shared, player, config.double_jump.enabled && !is_op(player));
-    give_hub_items(config, player, false);
+    give_hub_items(config, player, false).await;
     // DeluxeHub `join_settings`: heal and extinguish.
-    player.set_food_level(20);
+    player.set_food_level(20).await;
     player.set_health(player.get_max_health());
     player.as_entity().set_fire_ticks(0);
-    player.teleport(
-        spot_position(&config.spawn),
-        Some(config.spawn.yaw),
-        Some(config.spawn.pitch),
-        hub_world(server, config),
-    );
-    update_experience(shared, server);
+    player
+        .teleport(
+            spot_position(&config.spawn),
+            Some(config.spawn.yaw),
+            Some(config.spawn.pitch),
+            hub_world(server, config).await,
+        )
+        .await;
+    update_experience(shared, server).await;
     refresh_visibility(shared, server);
 
     let uuid = player.get_id();
     // FlamexHubPortal: particles one tick after the spawn teleport, for the player alone.
-    schedule_delayed_task(1, move |server| {
+    schedule_delayed_task(1, move |server| async move {
         if let Some(player) = server.get_player_by_uuid(uuid) {
             let (x, y, z) = player.get_position();
             let at = (x, y + SPAWN_PARTICLE_Y, z);
@@ -2000,32 +2197,39 @@ fn enter_hub(shared: &Shared, config: &Config, server: &Server, player: &Player,
     });
     let first_join = shared.first_hub_join(&id);
     let shared_config = config.clone();
-    schedule_delayed_task(JOIN_ACTION_DELAY_TICKS, move |server| {
+    schedule_delayed_task(JOIN_ACTION_DELAY_TICKS, move |server| async move {
         if let Some(player) = server.get_player_by_uuid(uuid) {
-            run_join_actions(&shared_config, &server, &player, first_join);
+            run_join_actions(&shared_config, &server, &player, first_join).await;
         }
     });
     true
 }
 
 /// DeluxeHub `join_events`, then the first-join firework.
-fn run_join_actions(config: &Config, server: &Server, player: &Player, first_join: bool) {
+async fn run_join_actions(config: &Config, server: &Server, player: &Player, first_join: bool) {
     let name = player.get_name();
     player.send_title_animation(20, 40, 20);
     player.show_subtitle(config.text(&config.subtitle.replace("{player}", &name)));
     player.show_title(config.text(&config.title.replace("{player}", &name)));
-    player.play_sound(Sound::EntityEndermanTeleport, SoundCategory::Master, 1.0, 1.0);
-    server.execute_command(
-        &format!("effect give {name} minecraft:resistance infinite 4 true"),
-        ServerCommandSender::Console,
+    player.play_sound(
+        Sound::EntityEndermanTeleport,
+        SoundCategory::Master,
+        1.0,
+        1.0,
     );
+    server
+        .execute_command(
+            format!("effect give {name} minecraft:resistance infinite 4 true"),
+            ServerCommandSender::Console,
+        )
+        .await;
     if first_join {
-        spawn_firework(server, player);
+        spawn_firework(server, player).await;
     }
 }
 
 /// DeluxeHub's firework: a large ball, power 1, with flicker and trail.
-fn spawn_firework(server: &Server, player: &Player) {
+async fn spawn_firework(server: &Server, player: &Player) {
     // Bukkit's `setFireworkMeta`: 10 * (1 + power) + random(6) + random(7).
     let (x, y, z) = player.get_position();
     let seed = player
@@ -2048,18 +2252,28 @@ fn spawn_firework(server: &Server, player: &Player) {
          colors:[I;{colors}],has_trail:1b,has_twinkle:1b}}]}}}}}}}}",
         name = player.get_name(),
     );
-    server.execute_command(&command, ServerCommandSender::Console);
+    server
+        .execute_command(command, ServerCommandSender::Console)
+        .await;
 }
 
 /// Sends a player from the lobby back to survival, where they were.
-fn connect_to_survival(shared: &Shared, server: &Server, player: &Player, target: Option<&str>) {
+async fn connect_to_survival(
+    shared: &Shared,
+    server: &Server,
+    player: &Player,
+    target: Option<&str>,
+) {
     let config = shared.config();
     let id = player.get_id().to_string();
+    let Some(_switching) = shared.lock_switch(&id) else {
+        return;
+    };
     let Some(snapshot) = shared.read_snapshot(&id) else {
         return;
     };
     let name = player.get_name();
-    let snapshot = match switch_world(shared, &config, player, &id, snapshot, target) {
+    let snapshot = match switch_world(shared, &config, player, &id, snapshot, target).await {
         Ok(snapshot) => snapshot,
         Err(reason) => {
             // Nothing has been changed; the player stays in the hub.
@@ -2084,30 +2298,39 @@ fn connect_to_survival(shared: &Shared, server: &Server, player: &Player, target
     let gamemode = gamemode_from(&snapshot.gamemode);
     player.set_flying(false);
     player.set_allow_flight(false);
-    player.set_gamemode(gamemode);
+    player.set_gamemode(gamemode).await;
     player.clear_effects();
-    apply_snapshot_items(player, &snapshot);
+    apply_snapshot_items(player, &snapshot).await;
     let destination = &snapshot;
     let extra = survival_group(&config, &destination.world) != MAIN_GROUP;
-    let world = loaded_world(server, &destination.world, &destination.dimension)
-        .filter(|world| world.get_name() != config.world)
-        .or_else(|| {
-            // After a restart an extra world is only loaded once somebody goes there.
-            extra.then(|| {
-                server.create_world(&destination.world, dimension_from(&destination.dimension))
-            })
-        })
-        .or_else(|| server.get_world_by_name(&config.survival_world));
+    let mut world = loaded_world(server, &destination.world, &destination.dimension)
+        .filter(|world| world.get_name() != config.world);
+    if world.is_none() && extra {
+        // After a restart an extra world is only loaded once somebody goes there.
+        world = Some(
+            server
+                .create_world(
+                    destination.world.clone(),
+                    dimension_from(&destination.dimension),
+                )
+                .await,
+        );
+    }
+    let world = world.or_else(|| server.get_world_by_name(&config.survival_world));
     match world {
-        Some(world) => player.teleport(
-            (destination.x, destination.y, destination.z),
-            Some(destination.yaw),
-            Some(destination.pitch),
-            world,
-        ),
+        Some(world) => {
+            player
+                .teleport(
+                    (destination.x, destination.y, destination.z),
+                    Some(destination.yaw),
+                    Some(destination.pitch),
+                    world,
+                )
+                .await
+        }
         None => warn!(world = %snapshot.world, "Survival world of a hub snapshot is gone"),
     }
-    restore_survival_stats(player, &snapshot);
+    restore_survival_stats(player, &snapshot).await;
     shared.retire_snapshot(&id);
     shared.set_last_server(&id, LAST_SERVER_SURVIVAL);
 
@@ -2118,19 +2341,23 @@ fn connect_to_survival(shared: &Shared, server: &Server, player: &Player, target
         &TextComponent::text(&format!("{name} joined the survival")).color_named(NamedColor::Green),
     );
     refresh_visibility(shared, server);
-    update_experience(shared, server);
+    update_experience(shared, server).await;
 }
 
-fn restore_survival_stats(player: &Player, snapshot: &Snapshot) {
+async fn restore_survival_stats(player: &Player, snapshot: &Snapshot) {
     player.set_health(snapshot.health.clamp(1.0, player.get_max_health()));
-    player.set_food_level(snapshot.food.min(20));
+    player.set_food_level(snapshot.food.min(20)).await;
     player.set_saturation(snapshot.saturation.clamp(0.0, 20.0));
-    player.set_experience_level(snapshot.experience_level);
-    player.set_experience_progress(snapshot.experience_progress);
-    player.set_experience_points(snapshot.experience_points);
+    player.set_experience_level(snapshot.experience_level).await;
+    player
+        .set_experience_progress(snapshot.experience_progress)
+        .await;
+    player
+        .set_experience_points(snapshot.experience_points)
+        .await;
     for effect in &snapshot.effects {
         match restore_effect(effect) {
-            Some(effect) => player.add_effect(effect),
+            Some(effect) => player.add_effect(effect).await,
             None => warn!(effect = %effect.effect, "Unknown stored effect"),
         }
     }
@@ -2138,8 +2365,11 @@ fn restore_survival_stats(player: &Player, snapshot: &Snapshot) {
 
 /// Restores the survival state of a player who left the hub world some other way (another
 /// plugin, an admin teleport), where they are.
-fn restore_in_place(shared: &Shared, server: &Server, player: &Player) {
+async fn restore_in_place(shared: &Shared, server: &Server, player: &Player) {
     let id = player.get_id().to_string();
+    let Some(_switching) = shared.lock_switch(&id) else {
+        return;
+    };
     let Some(snapshot) = shared.read_snapshot(&id) else {
         return;
     };
@@ -2152,10 +2382,10 @@ fn restore_in_place(shared: &Shared, server: &Server, player: &Player) {
     clear_sidebar(player, entry.as_ref());
     player.set_flying(false);
     player.set_allow_flight(false);
-    player.set_gamemode(gamemode_from(&snapshot.gamemode));
+    player.set_gamemode(gamemode_from(&snapshot.gamemode)).await;
     player.clear_effects();
-    apply_snapshot_items(player, &snapshot);
-    restore_survival_stats(player, &snapshot);
+    apply_snapshot_items(player, &snapshot).await;
+    restore_survival_stats(player, &snapshot).await;
     shared.retire_snapshot(&id);
     shared.set_last_server(&id, LAST_SERVER_SURVIVAL);
     refresh_visibility(shared, server);
@@ -2165,20 +2395,24 @@ fn restore_in_place(shared: &Shared, server: &Server, player: &Player) {
 // Hub items
 // ---------------------------------------------------------------------------------------------
 
-fn item(item: &HubItem, config: &Config) -> ItemStack {
+async fn item(item: &HubItem, config: &Config) -> ItemStack {
     let stack = ItemStack::new(&item.material, 1);
-    stack.set_custom_name(Some(config.text(&item.name).italic(false)));
-    stack.set_lore(
-        item.lore
-            .iter()
-            .map(|line| config.text(line).italic(false))
-            .collect(),
-    );
+    stack
+        .set_custom_name(Some(config.text(&item.name).italic(false)))
+        .await;
+    stack
+        .set_lore(
+            item.lore
+                .iter()
+                .map(|line| config.text(line).italic(false))
+                .collect(),
+        )
+        .await;
     stack
 }
 
-fn give_hub_items(config: &Config, player: &Player, hidden: bool) {
-    player.get_inventory().clear_all();
+async fn give_hub_items(config: &Config, player: &Player, hidden: bool) {
+    player.get_inventory().clear_all().await;
     let items = &config.items;
     let hider = if hidden {
         &items.hider_hidden
@@ -2186,12 +2420,14 @@ fn give_hub_items(config: &Config, player: &Player, hidden: bool) {
         &items.hider_shown
     };
     for hub_item in [&items.info, &items.selector, hider] {
-        player.set_inventory_item(hub_item.slot, Some(item(hub_item, config)));
+        player
+            .set_inventory_item(hub_item.slot, Some(item(hub_item, config).await))
+            .await;
     }
 }
 
 /// Whether the hub items are where they belong and nothing else is in the inventory.
-fn hub_items_intact(config: &Config, player: &Player, hidden: bool) -> bool {
+async fn hub_items_intact(config: &Config, player: &Player, hidden: bool) -> bool {
     let items = &config.items;
     let hider = if hidden {
         &items.hider_hidden
@@ -2203,19 +2439,22 @@ fn hub_items_intact(config: &Config, player: &Player, hidden: bool) -> bool {
         .map(|hub_item| (hub_item.slot, hub_item.material.as_str()))
         .collect();
     let inventory = player.get_inventory();
-    if inventory.get_off_hand().is_some_and(|stack| stack.get_count() > 0) {
+    if let Some(stack) = inventory.get_off_hand()
+        && stack.get_count().await > 0
+    {
         return false;
     }
-    (0..MAIN_SLOTS).all(|slot| {
-        let stack = player
-            .get_inventory_item(slot)
-            .filter(|stack| stack.get_count() > 0 && item_id(stack) != "minecraft:air");
-        match (expected.get(&slot), stack) {
-            (Some(material), Some(stack)) => item_id(&stack) == *material,
-            (None, None) => true,
-            _ => false,
+    for slot in 0..MAIN_SLOTS {
+        let found = match player.get_inventory_item(slot) {
+            Some(stack) if stack.get_count().await > 0 => Some(item_id(&stack).await),
+            _ => None,
+        };
+        let found = found.as_deref().filter(|id| *id != "minecraft:air");
+        if expected.get(&slot).copied() != found {
+            return false;
         }
-    })
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2259,15 +2498,15 @@ fn refresh_visibility(shared: &Shared, server: &Server) {
 }
 
 /// FlamexHubPortal: the experience bar shows how many players are on the lobby.
-fn update_experience(shared: &Shared, server: &Server) {
+async fn update_experience(shared: &Shared, server: &Server) {
     let hub = players_on(shared, server, true, None);
     let level = i32::try_from(hub.len()).unwrap_or(i32::MAX);
     let total = experience_for_level(level);
     for player in hub {
         if player.get_experience_level() != level || player.get_experience_progress() != 0.0 {
-            player.set_experience_level(level);
-            player.set_experience_progress(0.0);
-            player.set_experience_points(total);
+            player.set_experience_level(level).await;
+            player.set_experience_progress(0.0).await;
+            player.set_experience_points(total).await;
         }
     }
 }
@@ -2276,7 +2515,9 @@ fn rank(config: &Config, player: &Player) -> String {
     let group = config
         .ranks
         .iter()
-        .find(|group| player.has_permission_set(&format!("pumpkin-roles:role.{group}")) == Some(true))
+        .find(|group| {
+            player.has_permission_set(&format!("pumpkin-roles:role.{group}")) == Some(true)
+        })
         .cloned()
         .unwrap_or_else(|| "default".into());
     config.rank_names.get(&group).cloned().unwrap_or(group)
@@ -2315,10 +2556,20 @@ fn update_sidebar(shared: &Shared, config: &Config, hub_count: usize, player: &P
     let scoreboard = java.get_scoreboard();
     let title = config.text(&fill(&config.sidebar.title));
     if old.is_empty() {
-        scoreboard.add_objective(SIDEBAR, title, RenderType::Integer, Some(NumberFormat::Blank));
+        scoreboard.add_objective(
+            SIDEBAR,
+            title,
+            RenderType::Integer,
+            Some(NumberFormat::Blank),
+        );
         scoreboard.set_display_slot(DisplaySlot::Sidebar, SIDEBAR);
     } else {
-        scoreboard.update_objective(SIDEBAR, title, RenderType::Integer, Some(NumberFormat::Blank));
+        scoreboard.update_objective(
+            SIDEBAR,
+            title,
+            RenderType::Integer,
+            Some(NumberFormat::Blank),
+        );
     }
     for line in old.iter().filter(|line| !lines.contains(line)) {
         scoreboard.remove_score(line, SIDEBAR);
@@ -2349,11 +2600,7 @@ fn clear_sidebar(player: &Player, entry: Option<&HubPlayer>) {
 struct TickHandler(Arc<Shared>);
 
 impl EventHandler<ServerTickEndEvent> for TickHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<ServerTickEndEvent>,
-    ) -> EventData<ServerTickEndEvent> {
+    async fn handle(&self, server: Server, _event: EventRef<'_, ServerTickEndEvent>) {
         let config = self.0.config();
         let tick = {
             let mut state = self.0.state();
@@ -2366,39 +2613,44 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
             state.portal_ready.retain(|_, ready| *ready > now);
             state.tick
         };
-        tick_countdowns(&self.0, &config, &server);
+        tick_countdowns(&self.0, &config, &server).await;
         let world = server
             .get_all_worlds()
             .into_iter()
             .find(|world| world.get_name() == config.world);
         if let Some(world) = &world {
-            let globe_loaded = tick_globe(&config, world, tick);
+            let globe_loaded = tick_globe(&config, world, tick).await;
             // The NPCs stand next to the globe, so they go up once its chunk is loaded.
             if globe_loaded && !self.0.state().npcs_spawned {
-                spawn_npcs(&self.0, &config, &server, world);
+                spawn_npcs(&self.0, &config, &server, world).await;
             }
-            tick_npcs(&self.0, &config, &server);
+            tick_npcs(&self.0, &config, &server).await;
             clear_hostile_mobs(world);
             // FlamexHubPortal's seasonal lock: pinned every tick, so the hub clock never moves.
             world.set_time_of_day(config.time_of_day);
             if tick.is_multiple_of(20) && world.is_raining() != config.snowfall {
-                world.set_raining(config.snowfall);
+                world.set_raining(config.snowfall).await;
             }
         }
         if tick.is_multiple_of(20) {
-            update_experience(&self.0, &server);
+            update_experience(&self.0, &server).await;
             refresh_visibility(&self.0, &server);
         }
         tick_announcements(&self.0, &config, &server, tick);
         let hub_count = players_on(&self.0, &server, true, None).len();
         for player in &server.get_all_players() {
-            tick_player(&self.0, &config, &server, player, tick, hub_count);
+            tick_player(&self.0, &config, &server, player, tick, hub_count).await;
         }
-        event
     }
 }
 
-fn tick_player(
+/// Compares with a namespaced id; `get_block` leaves out the `minecraft:` namespace.
+fn is_block(world: &World, pos: BlockPos, id: &str) -> bool {
+    let name = world.get_block(pos).name;
+    name == id || id.strip_prefix("minecraft:") == Some(name.as_str())
+}
+
+async fn tick_player(
     shared: &Shared,
     config: &Config,
     server: &Server,
@@ -2408,31 +2660,30 @@ fn tick_player(
 ) {
     let id = player.get_id().to_string();
     let in_world = in_hub_world(player, config);
-    let (tracked, entered_tick, joining, left_tick, countdown) = {
+    let (tracked, entered_tick, busy, left_tick, countdown) = {
         let state = shared.state();
         let entry = state.hub.get(&id);
         (
             entry.is_some(),
             entry.map_or(0, |entry| entry.entered_tick),
-            state.joining.contains(&id),
+            state.joining.contains(&id) || state.switching.contains(&id),
             state.left.get(&id).copied(),
             state.countdowns.contains_key(&id),
         )
     };
-    if joining || left_tick.is_some_and(|left| tick.saturating_sub(left) <= TELEPORT_GRACE_TICKS)
-    {
+    if busy || left_tick.is_some_and(|left| tick.saturating_sub(left) <= TELEPORT_GRACE_TICKS) {
         return;
     }
     let settled = tick.saturating_sub(entered_tick) > TELEPORT_GRACE_TICKS;
     if tracked && !in_world && settled && !in_test_world(player, config) {
         info!(player = %player.get_name(), "Left the hub world without /survival; restoring");
-        restore_in_place(shared, server, player);
+        restore_in_place(shared, server, player).await;
         return;
     }
     if !tracked {
         if in_world && !countdown {
             info!(player = %player.get_name(), "Entered the hub world without /hub; storing");
-            enter_hub(shared, config, server, player, HubEntry::Switch);
+            enter_hub(shared, config, server, player, HubEntry::Switch).await;
         }
         return;
     }
@@ -2445,12 +2696,14 @@ fn tick_player(
     // DeluxeHub's `disable_void_death`: back to the lobby location.
     if y < f64::from(world.get_min_y()) - 10.0 {
         player.as_entity().set_fall_distance(0.0);
-        player.teleport(
-            spot_position(&config.lobby_spawn),
-            Some(config.lobby_spawn.yaw),
-            Some(config.lobby_spawn.pitch),
-            player.get_world(),
-        );
+        player
+            .teleport(
+                spot_position(&config.lobby_spawn),
+                Some(config.lobby_spawn.yaw),
+                Some(config.lobby_spawn.pitch),
+                player.get_world(),
+            )
+            .await;
     }
 
     let feet = BlockPos {
@@ -2472,7 +2725,10 @@ fn tick_player(
     entry.last_block_y = Some(feet.y);
     let flight_allowed = entry.flight_allowed;
     let jump_player = config.double_jump.enabled
-        && matches!(player.get_gamemode(), GameMode::Adventure | GameMode::Survival)
+        && matches!(
+            player.get_gamemode(),
+            GameMode::Adventure | GameMode::Survival
+        )
         && !is_op(player);
     let launchpad_ready = config.launchpad.enabled && tick >= entry.launch_ready_tick;
     drop(state);
@@ -2481,8 +2737,8 @@ fn tick_player(
     }
 
     if launchpad_ready
-        && world.get_block(feet).name == config.launchpad.plate
-        && world.get_block(below).name == config.launchpad.base
+        && is_block(&world, feet, &config.launchpad.plate)
+        && is_block(&world, below, &config.launchpad.base)
     {
         if let Some(entry) = shared.state().hub.get_mut(&id) {
             entry.launch_ready_tick = tick + LAUNCHPAD_COOLDOWN_TICKS;
@@ -2496,11 +2752,11 @@ fn tick_player(
             .hub
             .get(&id)
             .is_some_and(|entry| entry.hide_players);
-        if !can_build(player) && !hub_items_intact(config, player, hidden) {
-            give_hub_items(config, player, hidden);
+        if !can_build(player) && !hub_items_intact(config, player, hidden).await {
+            give_hub_items(config, player, hidden).await;
         }
         if player.get_food_level() < 20 {
-            player.set_food_level(20);
+            player.set_food_level(20).await;
         }
     }
     let sidebar_due = {
@@ -2508,7 +2764,8 @@ fn tick_player(
         state.hub.get(&id).is_some_and(|entry| {
             tick >= entry.sidebar_from_tick
                 && (entry.sidebar_lines.is_empty()
-                    || tick.saturating_sub(entry.sidebar_from_tick)
+                    || tick
+                        .saturating_sub(entry.sidebar_from_tick)
                         .is_multiple_of(config.sidebar.refresh_ticks))
         })
     };
@@ -2586,7 +2843,10 @@ fn launch(player: &Player, power: f64, power_y: f64) {
 /// DeluxeHub's AutoBroadcast: the announcements in turn, to the lobby.
 fn tick_announcements(shared: &Shared, config: &Config, server: &Server, tick: u64) {
     let announcements = &config.announcements;
-    if !announcements.enabled || announcements.messages.is_empty() || tick < ANNOUNCEMENT_FIRST_DELAY_TICKS {
+    if !announcements.enabled
+        || announcements.messages.is_empty()
+        || tick < ANNOUNCEMENT_FIRST_DELAY_TICKS
+    {
         return;
     }
     if !(tick - ANNOUNCEMENT_FIRST_DELAY_TICKS).is_multiple_of(announcements.delay_seconds * 20) {
@@ -2618,7 +2878,7 @@ fn tick_announcements(shared: &Shared, config: &Config, server: &Server, tick: u
 // ---------------------------------------------------------------------------------------------
 
 /// FlamexHubPortal's globe: it bobs and turns, and its labels and click box follow it.
-fn tick_globe(config: &Config, world: &World, tick: u64) -> bool {
+async fn tick_globe(config: &Config, world: &World, tick: u64) -> bool {
     let globe = &config.globe;
     let mut item = None;
     let mut others = Vec::new();
@@ -2640,17 +2900,19 @@ fn tick_globe(config: &Config, world: &World, tick: u64) -> bool {
     let (x, _, z) = item.get_position();
     let y = globe.base_y + (tick as f64 * 0.05).sin() * 0.2;
     let yaw = item.get_yaw() + 2.0;
-    item.teleport((x, y, z), item.get_world());
+    item.teleport((x, y, z), item.get_world()).await;
     item.set_rotation(yaw, item.get_pitch());
     for (entity, offset) in others {
-        entity.teleport((x, y + offset, z), entity.get_world());
+        entity
+            .teleport((x, y + offset, z), entity.get_world())
+            .await;
         entity.set_rotation(yaw, entity.get_pitch());
     }
     true
 }
 
 /// The two Citizens NPCs, as mannequins with the same skins, re-created on every start.
-fn spawn_npcs(shared: &Shared, config: &Config, server: &Server, world: &World) {
+async fn spawn_npcs(shared: &Shared, config: &Config, server: &Server, world: &World) {
     shared.state().npcs_spawned = true;
     for entity in world.get_entities() {
         if entity.get_type() == EntityType::Mannequin {
@@ -2674,7 +2936,9 @@ fn spawn_npcs(shared: &Shared, config: &Config, server: &Server, world: &World) 
             value = npc.skin_value,
             signature = npc.skin_signature,
         );
-        server.execute_command(&command, ServerCommandSender::Console);
+        server
+            .execute_command(command, ServerCommandSender::Console)
+            .await;
     }
     let mut npcs = Vec::new();
     for npc in &config.npcs {
@@ -2702,7 +2966,7 @@ fn angle_byte(degrees: f32) -> u8 {
 }
 
 /// Citizens' LookClose, head only: each NPC turns its head to the closest lobby player in range.
-fn tick_npcs(shared: &Shared, config: &Config, server: &Server) {
+async fn tick_npcs(shared: &Shared, config: &Config, server: &Server) {
     let npcs = shared.state().npcs.clone();
     if npcs.is_empty() {
         return;
@@ -2713,7 +2977,15 @@ fn tick_npcs(shared: &Shared, config: &Config, server: &Server) {
         .filter(|player| in_hub_world(player, config))
         .collect();
     let range_sq = config.npc_look_range * config.npc_look_range;
-    for (index, Npc { entity_id, eye, head }) in npcs.into_iter().enumerate() {
+    for (
+        index,
+        Npc {
+            entity_id,
+            eye,
+            head,
+        },
+    ) in npcs.into_iter().enumerate()
+    {
         let target = viewers
             .iter()
             .map(|player| {
@@ -2736,22 +3008,21 @@ fn tick_npcs(shared: &Shared, config: &Config, server: &Server) {
         if let Some(npc) = shared.state().npcs.get_mut(index) {
             npc.head = Some(new_head);
         }
-        let body = config
-            .npcs
-            .get(index)
-            .map_or(0, |npc| angle_byte(npc.yaw));
+        let body = config.npcs.get(index).map_or(0, |npc| angle_byte(npc.yaw));
         for viewer in &viewers {
             if let Some(java) = viewer.as_java() {
-                java.send_packet(&ClientboundPacket::CHeadRot(CHeadRot {
+                java.send_packet(ClientboundPacket::CHeadRot(CHeadRot {
                     entity_id,
                     head_yaw: new_head.0,
-                }));
-                java.send_packet(&ClientboundPacket::CUpdateEntityRot(CUpdateEntityRot {
+                }))
+                .await;
+                java.send_packet(ClientboundPacket::CUpdateEntityRot(CUpdateEntityRot {
                     entity_id,
                     yaw: body,
                     pitch: new_head.1,
                     on_ground: true,
-                }));
+                }))
+                .await;
             }
         }
     }
@@ -2764,7 +3035,10 @@ fn tick_npcs(shared: &Shared, config: &Config, server: &Server) {
 struct JoinHandler(Arc<Shared>);
 
 impl EventHandler<PlayerJoinEvent> for JoinHandler {
-    fn handle(&self, _server: Server, mut event: EventData<PlayerJoinEvent>) -> EventData<PlayerJoinEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerJoinEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         // Every join line comes from here, per side, the way each server sent its own.
         event.cancelled = true;
         let player = &event.player;
@@ -2774,21 +3048,21 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         self.0.state().joining.insert(id.clone());
         let shared = Arc::clone(&self.0);
         // Give the join a few ticks to finish (spawn, inventory) before moving the player.
-        schedule_delayed_task(5, move |server| {
+        schedule_delayed_task(5, move |server| async move {
             shared.state().joining.remove(&id);
             let Some(player) = server.get_player_by_uuid(uuid) else {
                 return;
             };
             let config = shared.config();
-            rejoin(&shared, &config, &server, &player);
+            rejoin(&shared, &config, &server, &player).await;
         });
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 /// A returning player comes back where they logged out: in the test world or a survival
 /// world. New players, and players who left on the lobby, join on the hub spawn.
-fn rejoin(shared: &Shared, config: &Config, server: &Server, player: &Player) {
+async fn rejoin(shared: &Shared, config: &Config, server: &Server, player: &Player) {
     let id = player.get_id().to_string();
     let name = player.get_name();
     let returning = shared.state().hub_seen.contains(&id);
@@ -2819,17 +3093,16 @@ fn rejoin(shared: &Shared, config: &Config, server: &Server, player: &Player) {
         refresh_visibility(shared, server);
         return;
     }
-    enter_hub(shared, config, server, player, HubEntry::Join);
+    enter_hub(shared, config, server, player, HubEntry::Join).await;
 }
 
 struct LeaveHandler(Arc<Shared>);
 
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EventData<PlayerLeaveEvent>,
-    ) -> EventData<PlayerLeaveEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         event.cancelled = true;
         let id = event.player.get_id().to_string();
         let name = event.player.get_name();
@@ -2867,7 +3140,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                 LAST_SERVER_SURVIVAL
             },
         );
-        event
+        let _ = event_ref.set(event);
     }
 }
 
@@ -2878,33 +3151,34 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
 struct DamageHandler(Arc<Shared>);
 
 impl EventHandler<EntityDamageEvent> for DamageHandler {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EventData<EntityDamageEvent>,
-    ) -> EventData<EntityDamageEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, EntityDamageEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         if player_by_entity_id(&server, event.entity_id)
             .is_some_and(|player| in_hub_world(&player, &config))
         {
             event.cancelled = true;
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct PvpHandler(Arc<Shared>);
 
 impl EventHandler<EntityDamageByEntityEvent> for PvpHandler {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EventData<EntityDamageByEntityEvent>,
-    ) -> EventData<EntityDamageByEntityEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, EntityDamageByEntityEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         let victim = player_by_entity_id(&server, event.entity_id);
         let attacker = player_by_entity_id(&server, event.damager_id);
-        if let Some(victim) = victim.as_ref().filter(|player| in_hub_world(player, &config)) {
+        if let Some(victim) = victim
+            .as_ref()
+            .filter(|player| in_hub_world(player, &config))
+        {
             event.cancelled = true;
             // DeluxeHub tells the victim, unless the attacker may fight here.
             if !attacker.as_ref().is_some_and(is_op) {
@@ -2924,18 +3198,23 @@ impl EventHandler<EntityDamageByEntityEvent> for PvpHandler {
                     victim.send_system_message(config.text(&config.messages.pvp), false);
                 }
             }
-            return event;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         }
         if event.cancelled || event.damage <= 0.0 || event.entity_id == event.damager_id {
-            return event;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         }
         if let Some(victim) = &victim {
-            let by_mob = attacker.is_some()
-                || victim
-                    .get_world()
-                    .get_entities()
-                    .iter()
-                    .any(|entity| entity.get_id() as i32 == event.damager_id && entity.is_mob());
+            let by_mob =
+                attacker.is_some()
+                    || victim.get_world().get_entities().iter().any(|entity| {
+                        entity.get_id() as i32 == event.damager_id && entity.is_mob()
+                    });
             if by_mob {
                 mark_combat(&self.0, victim);
             }
@@ -2943,18 +3222,17 @@ impl EventHandler<EntityDamageByEntityEvent> for PvpHandler {
         if let Some(attacker) = &attacker {
             mark_combat(&self.0, attacker);
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct FoodHandler(Arc<Shared>);
 
 impl EventHandler<FoodLevelChangeEvent> for FoodHandler {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EventData<FoodLevelChangeEvent>,
-    ) -> EventData<FoodLevelChangeEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, FoodLevelChangeEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         // Only hunger loss: the hub's own top-up to 20 must go through.
         if let Some(player) = player_by_entity_id(&server, event.entity_id)
@@ -2963,56 +3241,53 @@ impl EventHandler<FoodLevelChangeEvent> for FoodHandler {
         {
             event.cancelled = true;
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct DropHandler(Arc<Shared>);
 
 impl EventHandler<PlayerDropItemEvent> for DropHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<PlayerDropItemEvent>,
-    ) -> EventData<PlayerDropItemEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerDropItemEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         if in_hub_world(&event.player, &self.0.config()) {
             event.cancelled = true;
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct TrampleHandler(Arc<Shared>);
 
 impl EventHandler<EntityChangeBlockEvent> for TrampleHandler {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EventData<EntityChangeBlockEvent>,
-    ) -> EventData<EntityChangeBlockEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, EntityChangeBlockEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         if player_by_entity_id(&server, event.entity_id)
             .is_some_and(|player| in_hub_world(&player, &config))
         {
             event.cancelled = true;
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct PickupHandler(Arc<Shared>);
 
 impl EventHandler<EntityPickupItemEvent> for PickupHandler {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EventData<EntityPickupItemEvent>,
-    ) -> EventData<EntityPickupItemEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, EntityPickupItemEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         let Some(player) = player_by_entity_id(&server, event.entity_id)
             .filter(|player| in_hub_world(player, &config) && !is_op(player))
         else {
-            return event;
+            return;
         };
         event.cancelled = true;
         let id = player.get_id().to_string();
@@ -3030,33 +3305,31 @@ impl EventHandler<EntityPickupItemEvent> for PickupHandler {
         if send {
             player.send_system_message(config.text(&config.messages.item_pickup), false);
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct SwapHandler(Arc<Shared>);
 
 impl EventHandler<PlayerSwapHandsEvent> for SwapHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<PlayerSwapHandsEvent>,
-    ) -> EventData<PlayerSwapHandsEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerSwapHandsEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         if in_hub_world(&event.player, &self.0.config()) {
             event.cancelled = true;
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct BreakHandler(Arc<Shared>);
 
 impl EventHandler<BlockBreakEvent> for BreakHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<BlockBreakEvent>,
-    ) -> EventData<BlockBreakEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, BlockBreakEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         if event
             .player
@@ -3065,22 +3338,21 @@ impl EventHandler<BlockBreakEvent> for BreakHandler {
         {
             event.cancelled = true;
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct PlaceHandler(Arc<Shared>);
 
 impl EventHandler<BlockPlaceEvent> for PlaceHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<BlockPlaceEvent>,
-    ) -> EventData<BlockPlaceEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, BlockPlaceEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         if in_hub_world(&event.player, &self.0.config()) && !can_build(&event.player) {
             event.cancelled = true;
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
@@ -3092,32 +3364,33 @@ impl EventHandler<BlockPlaceEvent> for PlaceHandler {
 fn unknown_command(command: &str) -> [TextComponent; 2] {
     [
         TextComponent::translate("command.unknown.command", vec![]).color_named(NamedColor::Red),
-        TextComponent::text("").color_named(NamedColor::Red).add_child(
-            TextComponent::text("")
-                .color_named(NamedColor::Gray)
-                .click_suggest_command(&format!("/{command}"))
-                .add_child(
-                    TextComponent::text(command)
-                        .color_named(NamedColor::Red)
-                        .underlined(true),
-                )
-                .add_child(
-                    TextComponent::translate("command.context.here", vec![])
-                        .color_named(NamedColor::Red)
-                        .italic(true),
-                ),
-        ),
+        TextComponent::text("")
+            .color_named(NamedColor::Red)
+            .add_child(
+                TextComponent::text("")
+                    .color_named(NamedColor::Gray)
+                    .click_suggest_command(&format!("/{command}"))
+                    .add_child(
+                        TextComponent::text(command)
+                            .color_named(NamedColor::Red)
+                            .underlined(true),
+                    )
+                    .add_child(
+                        TextComponent::translate("command.context.here", vec![])
+                            .color_named(NamedColor::Red)
+                            .italic(true),
+                    ),
+            ),
     ]
 }
 
 struct CommandHandlerEvent(Arc<Shared>);
 
 impl EventHandler<PlayerCommandPreprocessEvent> for CommandHandlerEvent {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<PlayerCommandPreprocessEvent>,
-    ) -> EventData<PlayerCommandPreprocessEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerCommandPreprocessEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         let command = event.command.trim().trim_start_matches('/').to_string();
         let root = command
@@ -3129,10 +3402,16 @@ impl EventHandler<PlayerCommandPreprocessEvent> for CommandHandlerEvent {
         if root == "help" {
             event.cancelled = true;
             send_help(&event.player);
-            return event;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         }
         if !self.0.has_snapshot(&event.player.get_id().to_string()) {
-            return event;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         }
         if !is_op(&event.player)
             && config
@@ -3149,18 +3428,21 @@ impl EventHandler<PlayerCommandPreprocessEvent> for CommandHandlerEvent {
                 event.player.send_system_message(line, false);
             }
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct ChatHandler(Arc<Shared>);
 
 impl EventHandler<PlayerChatEvent> for ChatHandler {
-    fn handle(&self, server: Server, mut event: EventData<PlayerChatEvent>) -> EventData<PlayerChatEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, PlayerChatEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         let player = &event.player;
         if event.cancelled || is_op(player) || !self.0.has_snapshot(&player.get_id().to_string()) {
-            return event;
+            return;
         }
         let message = event.message.trim().to_string();
         let lower = message.to_lowercase();
@@ -3169,18 +3451,23 @@ impl EventHandler<PlayerChatEvent> for ChatHandler {
             .iter()
             .any(|word| lower.contains(&word.to_lowercase()))
         {
-            return event;
+            return;
         }
         // DeluxeHub's anti-swear.
         event.cancelled = true;
         player.send_system_message(config.text(&config.messages.anti_swear_blocked), false);
-        let notice = config.messages.anti_swear_notify
+        let notice = config
+            .messages
+            .anti_swear_notify
             .replace("{player}", &player.get_name())
             .replace("{word}", &message);
-        for admin in players_on(&self.0, &server, true, None).iter().filter(|other| is_op(other)) {
+        for admin in players_on(&self.0, &server, true, None)
+            .iter()
+            .filter(|other| is_op(other))
+        {
             admin.send_system_message(config.text(&notice), false);
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
@@ -3191,20 +3478,22 @@ impl EventHandler<PlayerChatEvent> for ChatHandler {
 struct FlightHandler(Arc<Shared>);
 
 impl EventHandler<PlayerToggleFlightEvent> for FlightHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<PlayerToggleFlightEvent>,
-    ) -> EventData<PlayerToggleFlightEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerToggleFlightEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         let player = &event.player;
         if !config.double_jump.enabled
             || !event.is_flying
             || is_op(player)
             || !in_hub_world(player, &config)
-            || !matches!(player.get_gamemode(), GameMode::Adventure | GameMode::Survival)
+            || !matches!(
+                player.get_gamemode(),
+                GameMode::Adventure | GameMode::Survival
+            )
         {
-            return event;
+            return;
         }
         event.cancelled = true;
         let (x, y, z) = player.get_position();
@@ -3214,14 +3503,20 @@ impl EventHandler<PlayerToggleFlightEvent> for FlightHandler {
             z: z.floor() as i32,
         };
         if player.get_world().get_block(below).is_solid {
-            return event;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         }
         let id = player.get_id().to_string();
         let wait = {
             let mut state = self.0.state();
             let tick = state.tick;
             let Some(entry) = state.hub.get_mut(&id) else {
-                return event;
+                {
+                    let _ = event_ref.set(event);
+                    return;
+                }
             };
             if tick < entry.jump_ready_tick {
                 Some((entry.jump_ready_tick - tick).div_ceil(20))
@@ -3240,11 +3535,14 @@ impl EventHandler<PlayerToggleFlightEvent> for FlightHandler {
                 ),
                 false,
             );
-            return event;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         }
         launch(player, config.double_jump.power, config.double_jump.power_y);
         set_flight(&self.0, player, false);
-        event
+        let _ = event_ref.set(event);
     }
 }
 
@@ -3262,21 +3560,20 @@ enum HubAction {
 }
 
 impl EventHandler<PlayerInteractEvent> for InteractHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<PlayerInteractEvent>,
-    ) -> EventData<PlayerInteractEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerInteractEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         if !matches!(
             event.action,
             InteractAction::RightClickAir | InteractAction::RightClickBlock
         ) {
-            return event;
+            return;
         }
         let config = self.0.config();
         let player = &event.player;
         if !in_hub_world(player, &config) {
-            return event;
+            return;
         }
         // FlamexHubPortal: nothing to use in the hub unless building, but the globe can be clicked.
         let aiming_at_globe = player
@@ -3288,10 +3585,10 @@ impl EventHandler<PlayerInteractEvent> for InteractHandler {
         }
         let slot = player.get_selected_slot();
         let items = &config.items;
-        let held = player
-            .get_inventory_item(slot)
-            .map(|stack| item_id(&stack))
-            .unwrap_or_default();
+        let held = match player.get_inventory_item(slot) {
+            Some(stack) => item_id(&stack).await,
+            None => String::new(),
+        };
         let id = player.get_id().to_string();
         let uuid = player.get_id();
         let action = if slot == items.info.slot && held == items.info.material {
@@ -3303,23 +3600,32 @@ impl EventHandler<PlayerInteractEvent> for InteractHandler {
         {
             HubAction::Hider
         } else {
-            return event;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         };
         event.cancelled = true;
         {
             let mut state = self.0.state();
             let tick = state.tick;
             let Some(entry) = state.hub.get_mut(&id) else {
-                return event;
+                {
+                    let _ = event_ref.set(event);
+                    return;
+                }
             };
             if tick < entry.item_used_tick + ITEM_USE_DEBOUNCE_TICKS {
-                return event;
+                {
+                    let _ = event_ref.set(event);
+                    return;
+                }
             }
             entry.item_used_tick = tick;
         }
         let shared = Arc::clone(&self.0);
         // Act on the next tick, outside the interact handling.
-        schedule_delayed_task(1, move |server| {
+        schedule_delayed_task(1, move |server| async move {
             let Some(player) = server.get_player_by_uuid(uuid) else {
                 return;
             };
@@ -3330,26 +3636,25 @@ impl EventHandler<PlayerInteractEvent> for InteractHandler {
                         player.send_system_message(config.text(line), false);
                     }
                 }
-                HubAction::Selector => open_selector(&shared, &config, &player),
-                HubAction::Hider => toggle_hider(&shared, &config, &server, &player),
+                HubAction::Selector => open_selector(&shared, &config, &player).await,
+                HubAction::Hider => toggle_hider(&shared, &config, &server, &player).await,
             }
         });
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct EntityInteractHandler(Arc<Shared>);
 
 impl EventHandler<PlayerInteractEntityEvent> for EntityInteractHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<PlayerInteractEntityEvent>,
-    ) -> EventData<PlayerInteractEntityEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerInteractEntityEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         let player = &event.player;
         if !in_hub_world(player, &config) {
-            return event;
+            return;
         }
         let entity = player
             .get_world()
@@ -3357,7 +3662,7 @@ impl EventHandler<PlayerInteractEntityEvent> for EntityInteractHandler {
             .into_iter()
             .find(|entity| entity.get_id() as i32 == event.entity_id);
         let Some(uuid) = entity.map(|entity| entity.get_uuid().to_string()) else {
-            return event;
+            return;
         };
         let globe = &config.globe;
         if uuid == globe.title || uuid == globe.subtitle {
@@ -3368,7 +3673,11 @@ impl EventHandler<PlayerInteractEntityEvent> for EntityInteractHandler {
             let ready = {
                 let mut state = self.0.state();
                 let tick = state.tick;
-                if state.portal_ready.get(&id).is_some_and(|&ready| ready > tick) {
+                if state
+                    .portal_ready
+                    .get(&id)
+                    .is_some_and(|&ready| ready > tick)
+                {
                     false
                 } else {
                     state.portal_ready.insert(id, tick + PORTAL_COOLDOWN_TICKS);
@@ -3378,18 +3687,18 @@ impl EventHandler<PlayerInteractEntityEvent> for EntityInteractHandler {
             if ready {
                 let shared = Arc::clone(&self.0);
                 let uuid = player.get_id();
-                schedule_delayed_task(1, move |server| {
+                schedule_delayed_task(1, move |server| async move {
                     if let Some(player) = server.get_player_by_uuid(uuid) {
-                        connect_to_survival(&shared, &server, &player, None);
+                        connect_to_survival(&shared, &server, &player, None).await;
                     }
                 });
             }
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
-fn toggle_hider(shared: &Shared, config: &Config, server: &Server, player: &Player) {
+async fn toggle_hider(shared: &Shared, config: &Config, server: &Server, player: &Player) {
     let id = player.get_id().to_string();
     let hidden = {
         let mut state = shared.state();
@@ -3401,7 +3710,12 @@ fn toggle_hider(shared: &Shared, config: &Config, server: &Server, player: &Play
             let left = (entry.hider_ready_tick - tick).div_ceil(20);
             drop(state);
             player.send_system_message(
-                config.text(&config.messages.cooldown.replace("{time}", &left.to_string())),
+                config.text(
+                    &config
+                        .messages
+                        .cooldown
+                        .replace("{time}", &left.to_string()),
+                ),
                 false,
             );
             return;
@@ -3422,7 +3736,9 @@ fn toggle_hider(shared: &Shared, config: &Config, server: &Server, player: &Play
     } else {
         &config.items.hider_shown
     };
-    player.set_inventory_item(hider.slot, Some(item(hider, config)));
+    player
+        .set_inventory_item(hider.slot, Some(item(hider, config).await))
+        .await;
 }
 
 fn menu_screen(rows: usize) -> Screen {
@@ -3436,11 +3752,11 @@ fn menu_screen(rows: usize) -> Screen {
     }
 }
 
-fn open_selector(shared: &Shared, config: &Config, player: &Player) {
+async fn open_selector(shared: &Shared, config: &Config, player: &Player) {
     let selector = &config.selector;
     let gui = Gui::new(menu_screen(selector.rows), config.text(&selector.title));
-    gui.set_allow_grab_items(false);
-    gui.set_allow_put_items(false);
+    gui.set_allow_grab_items(false).await;
+    gui.set_allow_put_items(false).await;
     let size = (selector.rows * 9) as u32;
     let test_entry = can_use_test_world(config, player).then_some(&config.test_world.entry);
     for slot in 0..size {
@@ -3457,21 +3773,24 @@ fn open_selector(shared: &Shared, config: &Config, player: &Player) {
             })
             .or(test_entry.filter(|entry| entry.slot == slot));
         let stack = match entry {
-            Some(entry) => item(
-                &HubItem {
-                    slot: 0,
-                    material: entry.material.clone(),
-                    name: entry.name.clone(),
-                    lore: entry.lore.clone(),
-                },
-                config,
-            ),
+            Some(entry) => {
+                item(
+                    &HubItem {
+                        slot: 0,
+                        material: entry.material.clone(),
+                        name: entry.name.clone(),
+                        lore: entry.lore.clone(),
+                    },
+                    config,
+                )
+                .await
+            }
             // DeluxeHub's filler has no name of its own.
             None => ItemStack::new(&selector.filler, 1),
         };
-        gui.set_item(slot, stack);
+        gui.set_item(slot, stack).await;
     }
-    player.open_gui(gui);
+    player.open_gui(gui).await;
     // Set after opening: opening closes the previous menu, which clears its entry.
     shared
         .state()
@@ -3482,11 +3801,10 @@ fn open_selector(shared: &Shared, config: &Config, player: &Player) {
 struct ClickHandler(Arc<Shared>);
 
 impl EventHandler<InventoryClickEvent> for ClickHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: EventData<InventoryClickEvent>,
-    ) -> EventData<InventoryClickEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, InventoryClickEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         let config = self.0.config();
         let uuid = event.player.get_id();
         let id = uuid.to_string();
@@ -3496,13 +3814,21 @@ impl EventHandler<InventoryClickEvent> for ClickHandler {
             if in_hub_world(&event.player, &config) && !can_build(&event.player) {
                 event.cancelled = true;
             }
-            return event;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         }
         // Nothing in the selector can be moved.
         event.cancelled = true;
         let slot = u32::try_from(event.slot).ok();
-        let is_entry =
-            slot.is_some_and(|slot| config.selector.entries.iter().any(|entry| entry.slot == slot));
+        let is_entry = slot.is_some_and(|slot| {
+            config
+                .selector
+                .entries
+                .iter()
+                .any(|entry| entry.slot == slot)
+        });
         let extra = config
             .extra_worlds
             .iter()
@@ -3513,40 +3839,41 @@ impl EventHandler<InventoryClickEvent> for ClickHandler {
             && slot == Some(config.test_world.entry.slot)
             && can_use_test_world(&config, &event.player);
         if !is_entry && !is_test && extra.is_none() {
-            return event;
+            {
+                let _ = event_ref.set(event);
+                return;
+            }
         }
         let shared = Arc::clone(&self.0);
         // `[CLOSE]` and `[PROXY] survival`, on the next tick, outside the click handling.
-        schedule_delayed_task(1, move |server| {
+        schedule_delayed_task(1, move |server| async move {
             let Some(player) = server.get_player_by_uuid(uuid) else {
                 return;
             };
-            player.close_inventory();
+            player.close_inventory().await;
             if is_test {
-                enter_test_world(&shared, &server, &player);
+                enter_test_world(&shared, &server, &player).await;
             } else {
                 // The main entry always leads to the main world, an extra one to its own.
                 let target = extra.as_deref().unwrap_or(MAIN_GROUP);
-                connect_to_survival(&shared, &server, &player, Some(target));
+                connect_to_survival(&shared, &server, &player, Some(target)).await;
             }
         });
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct CloseHandler(Arc<Shared>);
 
 impl EventHandler<InventoryCloseEvent> for CloseHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<InventoryCloseEvent>,
-    ) -> EventData<InventoryCloseEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, InventoryCloseEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         self.0
             .state()
             .open_menus
             .remove(&event.player.get_id().to_string());
-        event
     }
 }
 
@@ -3555,16 +3882,14 @@ pumpkin_plugin_api::register_plugin!(HubPlugin);
 struct DeathHandler(Arc<Shared>);
 
 impl EventHandler<PlayerDeathEvent> for DeathHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<PlayerDeathEvent>,
-    ) -> EventData<PlayerDeathEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerDeathEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         self.0
             .state()
             .dead
             .insert(event.player.get_id().to_string());
-        event
     }
 }
 
@@ -3576,7 +3901,10 @@ fn respawn_spot(config: &Config, world: &str) -> Option<(String, Spot)> {
         return Some((config.world.clone(), config.spawn.clone()));
     }
     if config.test_world.enabled && world_in_group(world, &config.test_world.world) {
-        return Some((config.test_world.world.clone(), config.test_world.spawn.clone()));
+        return Some((
+            config.test_world.world.clone(),
+            config.test_world.spawn.clone(),
+        ));
     }
     config
         .extra_worlds
@@ -3588,49 +3916,47 @@ fn respawn_spot(config: &Config, world: &str) -> Option<(String, Spot)> {
 struct RespawnWorldHandler(Arc<Shared>);
 
 impl EventHandler<PlayerChangeWorldEvent> for RespawnWorldHandler {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EventData<PlayerChangeWorldEvent>,
-    ) -> EventData<PlayerChangeWorldEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, PlayerChangeWorldEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         if !self
             .0
             .state()
             .dead
             .contains(&event.player.get_id().to_string())
         {
-            return event;
+            return;
         }
         let config = self.0.config();
         let died_in = event.previous_world.get_name();
         let Some((target, spot)) = respawn_spot(&config, &died_in) else {
-            return event;
+            return;
         };
         // A bed or anchor inside the same group is fine.
         if world_in_group(&event.new_world.get_name(), &target) {
-            return event;
+            return;
         }
         let Some(world) = loaded_world(&server, &target, "minecraft:overworld")
             .or_else(|| server.get_world_by_name(&target))
         else {
-            return event;
+            return;
         };
         event.new_world = world;
         event.position = spot_position(&spot);
         event.yaw = spot.yaw;
         event.pitch = spot.pitch;
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct RespawnHandler(Arc<Shared>);
 
 impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<PlayerRespawnEvent>,
-    ) -> EventData<PlayerRespawnEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerRespawnEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         let id = event.player.get_id().to_string();
         self.0.state().dead.remove(&id);
         let config = self.0.config();
@@ -3638,18 +3964,21 @@ impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
         let uuid = event.player.get_id();
         let shared = Arc::clone(&self.0);
         // The client is still rebuilding its world; fix the state a tick later.
-        schedule_delayed_task(2, move |server| {
+        schedule_delayed_task(2, move |server| async move {
             let Some(player) = server.get_player_by_uuid(uuid) else {
                 return;
             };
             if world_in_group(&name, &config.world) {
-                player.set_gamemode(GameMode::Adventure);
-                set_flight(&shared, &player, config.double_jump.enabled && !is_op(&player));
-                give_hub_items(&config, &player, false);
+                player.set_gamemode(GameMode::Adventure).await;
+                set_flight(
+                    &shared,
+                    &player,
+                    config.double_jump.enabled && !is_op(&player),
+                );
+                give_hub_items(&config, &player, false).await;
             } else if config.test_world.enabled && world_in_group(&name, &config.test_world.world) {
-                player.set_gamemode(GameMode::Creative);
+                player.set_gamemode(GameMode::Creative).await;
             }
         });
-        event
     }
 }

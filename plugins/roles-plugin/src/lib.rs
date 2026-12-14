@@ -23,7 +23,7 @@ use pumpkin_plugin_api::{
     commands::{CommandHandler, CommandSuggestionHandler},
     common::NamedColor,
     events::{
-        EventData, EventHandler, EventPriority, PlayerChatEvent, PlayerJoinEvent, PlayerLeaveEvent,
+        EventHandler, EventPriority, EventRef, PlayerChatEvent, PlayerJoinEvent, PlayerLeaveEvent,
         ServerTickEndEvent,
     },
     permission,
@@ -573,7 +573,7 @@ impl Plugin for RolesPlugin {
         }
     }
 
-    fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_load(&self, context: Context) -> pumpkin_plugin_api::Result<()> {
         let data_dir = PathBuf::from(context.get_data_folder());
         if let Err(error) = fs::create_dir_all(&data_dir) {
             warn!(path = %data_dir.display(), %error, "Could not create the plugin data folder");
@@ -605,29 +605,29 @@ impl Plugin for RolesPlugin {
             JoinHandler(Arc::clone(&shared)),
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler(
             LeaveHandler(Arc::clone(&shared)),
             EventPriority::Normal,
             false,
-        )?;
+        );
         context.register_event_handler(
             ChatHandler(Arc::clone(&shared)),
             EventPriority::Normal,
             true,
-        )?;
+        );
         context.register_event_handler(
             TabHandler(Arc::clone(&shared)),
             EventPriority::Normal,
             false,
-        )?;
-        register_commands(&context, &shared);
+        );
+        register_commands(&context, &shared).await;
         apply_all(&context.get_server(), &shared);
         info!("Roles loaded");
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
         Ok(())
     }
 }
@@ -635,11 +635,10 @@ impl Plugin for RolesPlugin {
 struct JoinHandler(Arc<Shared>);
 
 impl EventHandler<PlayerJoinEvent> for JoinHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<PlayerJoinEvent>,
-    ) -> EventData<PlayerJoinEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, PlayerJoinEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         let mut state = self.0.state();
         sync_teams(&server, &state.config, &state.data);
         apply(&server, &mut state, &event.player);
@@ -647,20 +646,21 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         let tick = state.tick;
         state.pending_nametags.insert(
             event.player.get_id().to_string(),
-            NAMETAG_RESEND_DELAYS.iter().map(|delay| tick + delay).collect(),
+            NAMETAG_RESEND_DELAYS
+                .iter()
+                .map(|delay| tick + delay)
+                .collect(),
         );
-        event
     }
 }
 
 struct LeaveHandler(Arc<Shared>);
 
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    fn handle(
-        &self,
-        _server: Server,
-        event: EventData<PlayerLeaveEvent>,
-    ) -> EventData<PlayerLeaveEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         let id = event.player.get_id().to_string();
         let nodes = {
             let mut state = self.0.state();
@@ -671,7 +671,6 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
         for node in nodes {
             event.player.unset_permission(&node);
         }
-        event
     }
 }
 
@@ -682,13 +681,12 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
 struct ChatHandler(Arc<Shared>);
 
 impl EventHandler<PlayerChatEvent> for ChatHandler {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EventData<PlayerChatEvent>,
-    ) -> EventData<PlayerChatEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, PlayerChatEvent>) {
+        let Ok(mut event) = event_ref.get() else {
+            return;
+        };
         if event.cancelled {
-            return event;
+            return;
         }
         // Replace the vanilla chat line with the role's format.
         event.cancelled = true;
@@ -701,7 +699,7 @@ impl EventHandler<PlayerChatEvent> for ChatHandler {
         };
         let format = config.chat_format.clone();
         let color_permission = config.chat_color_permission.clone();
-        let colors = player.has_permission(&color_permission);
+        let colors = player.has_permission(color_permission).await;
 
         // The message itself never goes through `&` parsing unless allowed, and never through
         // the format placeholders.
@@ -754,18 +752,14 @@ impl EventHandler<PlayerChatEvent> for ChatHandler {
                 Err(error) => warn!(%error, "Could not build a chat line"),
             }
         }
-        event
+        let _ = event_ref.set(event);
     }
 }
 
 struct TabHandler(Arc<Shared>);
 
 impl EventHandler<ServerTickEndEvent> for TabHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<ServerTickEndEvent>,
-    ) -> EventData<ServerTickEndEvent> {
+    async fn handle(&self, server: Server, _event: EventRef<'_, ServerTickEndEvent>) {
         let mut state = self.0.state();
         state.tick += 1;
         resend_nametags(&server, &mut state);
@@ -776,12 +770,11 @@ impl EventHandler<ServerTickEndEvent> for TabHandler {
             .tick
             .is_multiple_of(state.config.tab_update_ticks.max(1))
         {
-            return event;
+            return;
         }
         for player in server.get_all_players() {
             update_tab(&server, &state, &player);
         }
-        event
     }
 }
 
@@ -866,7 +859,7 @@ fn greedy(name: &str) -> CommandNode {
     CommandNode::argument(name, &ArgumentType::String(StringType::Greedy))
 }
 
-fn register_commands(context: &Context, shared: &Arc<Shared>) {
+async fn register_commands(context: &Context, shared: &Arc<Shared>) {
     let permission = permission::Permission {
         node: format!("{PLUGIN_NAME}:command.role"),
         description: "Manage roles".into(),
@@ -928,7 +921,9 @@ fn register_commands(context: &Context, shared: &Arc<Shared>) {
                     .execute(handler(Action::Reset)),
             ),
         );
-    context.register_command(command, "command.role");
+    context
+        .register_command(command, "command.role".to_string())
+        .await;
 }
 
 fn string_arg(args: &ConsumedArgs, name: &str) -> Option<String> {
@@ -947,7 +942,7 @@ fn valid_role_name(name: &str) -> bool {
 }
 
 impl CommandHandler for Handler {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
@@ -1276,7 +1271,7 @@ fn show_role(data: &Data, name: &str, sender: &CommandSender, config: &Config) {
 struct RoleSuggestions(Arc<Shared>);
 
 impl CommandSuggestionHandler for RoleSuggestions {
-    fn suggest(
+    async fn suggest(
         &self,
         _sender: CommandSender,
         _server: Server,
@@ -1290,7 +1285,7 @@ impl CommandSuggestionHandler for RoleSuggestions {
 struct PlayerSuggestions;
 
 impl CommandSuggestionHandler for PlayerSuggestions {
-    fn suggest(
+    async fn suggest(
         &self,
         _sender: CommandSender,
         server: Server,

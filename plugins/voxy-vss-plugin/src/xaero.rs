@@ -22,7 +22,7 @@ use std::{
 use pumpkin_plugin_api::{
     Context, Server,
     events::{
-        EventData, EventHandler, EventPriority, PlayerCustomPayloadEvent, PlayerJoinEvent,
+        EventHandler, EventPriority, EventRef, PlayerCustomPayloadEvent, PlayerJoinEvent,
         PlayerLeaveEvent, ServerTickEndEvent,
     },
     player::Player,
@@ -544,7 +544,8 @@ impl XaeroWriter<'_> {
         if overlay {
             self.out.push(1);
             // A water overlay: no block state, the light and how much of it the water takes.
-            let overlay_params = (SURFACE_LIGHT << 4) | (i32::from(pix.water.min(MAX_WATER_OPACITY)) << 11);
+            let overlay_params =
+                (SURFACE_LIGHT << 4) | (i32::from(pix.water.min(MAX_WATER_OPACITY)) << 11);
             self.out.extend_from_slice(&overlay_params.to_be_bytes());
         }
         if pix.biome != 0 {
@@ -769,7 +770,11 @@ fn load_region(dir: &Path, key: RegionKey, palettes: &mut Palettes) -> Option<Re
             let biome = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
             tile.push(Pix {
                 state: *states.get(state)?,
-                biome: if biome == 0 { 0 } else { biomes.get(biome - 1)? + 1 },
+                biome: if biome == 0 {
+                    0
+                } else {
+                    biomes.get(biome - 1)? + 1
+                },
                 height: i16::from_le_bytes([bytes[4], bytes[5]]),
                 top: i16::from_le_bytes([bytes[6], bytes[7]]),
                 water: bytes[8],
@@ -873,7 +878,8 @@ impl Xaero {
         let tick = inner.tick;
         let now = now_seconds();
         if let Some(region) = inner.regions.get_mut(&key) {
-            region.tiles[chunk_x.rem_euclid(32) as usize * REGION_CHUNKS + chunk_z.rem_euclid(32) as usize] = Some(tile);
+            region.tiles[chunk_x.rem_euclid(32) as usize * REGION_CHUNKS
+                + chunk_z.rem_euclid(32) as usize] = Some(tile);
             region.modified = now;
             region.zip = None;
             region.dirty = true;
@@ -923,10 +929,14 @@ impl Xaero {
         inner.flush_queue.clear();
     }
 
-    fn on_join(&self, player: &Player) {
+    async fn on_join(&self, player: &Player) {
         let Some(java) = player.as_java() else { return };
         if self.config.send_channel_register {
-            java.send_custom_payload(REGISTER, format!("{SYNC_REQUEST}\0").as_bytes());
+            java.send_custom_payload(
+                REGISTER.to_string(),
+                format!("{SYNC_REQUEST}\0").as_bytes().to_vec(),
+            )
+            .await;
         }
         let mut data = Vec::new();
         put_utf(&mut data, MAPSYNCER_VERSION);
@@ -935,10 +945,11 @@ impl Xaero {
         data.push(UPDATE_MODE_DISABLED);
         data.extend_from_slice(&0_i32.to_be_bytes());
         put_utf(&mut data, &self.config.server_name);
-        java.send_custom_payload(SERVER_INSTALLED, &data);
+        java.send_custom_payload(SERVER_INSTALLED.to_string(), data)
+            .await;
     }
 
-    fn request(&self, server: &Server, player: &Player, data: &[u8]) {
+    async fn request(&self, server: &Server, player: &Player, data: &[u8]) {
         let Some(request) = parse_request(data) else {
             warn!(player = %player.get_name(), "Ignoring a malformed MapSyncer request");
             return;
@@ -953,7 +964,9 @@ impl Xaero {
             sync_all: request.sync_all,
             dimension: request.dimension.clone(),
         });
-        if request.total_parts > MAX_REQUEST_PARTS || entry.meta.len() + request.meta.len() > MAX_REQUEST_ENTRIES {
+        if request.total_parts > MAX_REQUEST_PARTS
+            || entry.meta.len() + request.meta.len() > MAX_REQUEST_ENTRIES
+        {
             inner.pending.remove(&key);
             return;
         }
@@ -966,10 +979,10 @@ impl Xaero {
             return;
         };
         drop(inner);
-        self.start_job(server, player, done);
+        self.start_job(server, player, done).await;
     }
 
-    fn start_job(&self, _server: &Server, player: &Player, request: Pending) {
+    async fn start_job(&self, _server: &Server, player: &Player, request: Pending) {
         let dims: Vec<Dim> = if request.sync_all {
             Dim::ALL.to_vec()
         } else {
@@ -978,7 +991,7 @@ impl Xaero {
         let name = player.get_name();
         let Some(java) = player.as_java() else { return };
         if dims.is_empty() {
-            send_response(&java, self.config.world_id, &[], true, "dim_not_available");
+            send_response(&java, self.config.world_id, &[], true, "dim_not_available").await;
             return;
         }
         let (px, _, pz) = player.get_position();
@@ -1013,7 +1026,7 @@ impl Xaero {
         candidates.sort_by_key(|(_, x, z)| (x - center_x).pow(2) + (z - center_z).pow(2));
         if candidates.is_empty() {
             drop(inner);
-            send_response(&java, self.config.world_id, &[], true, "no_cache");
+            send_response(&java, self.config.world_id, &[], true, "no_cache").await;
             return;
         }
         let total = candidates.len();
@@ -1031,7 +1044,7 @@ impl Xaero {
         );
     }
 
-    fn tick(&self, server: &Server) {
+    async fn tick(&self, server: &Server) {
         let (tick, flush_due) = {
             let mut inner = self.inner();
             inner.tick += 1;
@@ -1041,7 +1054,10 @@ impl Xaero {
             )
         };
         let busy = {
-            let mut last = self.last_tick.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut last = self
+                .last_tick
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let now = std::time::Instant::now();
             let busy = last.is_some_and(|before| now.duration_since(before) > BUSY_TICK);
             *last = Some(now);
@@ -1049,7 +1065,7 @@ impl Xaero {
         };
         self.capture_near_players(server, tick);
         self.backfill_tick(server, tick, busy);
-        self.advance_jobs(server);
+        self.advance_jobs(server).await;
         if flush_due {
             self.flush(8);
         }
@@ -1059,7 +1075,9 @@ impl Xaero {
         // Captured chunks that have long since been due again do not need to be remembered.
         if tick % (TICKS_PER_SECOND * 60) == 0 {
             let limit = self.config.recapture_seconds * TICKS_PER_SECOND;
-            inner.captured.retain(|_, at| tick.saturating_sub(*at) < limit);
+            inner
+                .captured
+                .retain(|_, at| tick.saturating_sub(*at) < limit);
         }
     }
 
@@ -1072,12 +1090,17 @@ impl Xaero {
         let tick = inner.tick;
         inner.regions.get_mut(&key).is_none_or(|region| {
             region.used = tick;
-            region.tiles[chunk_x.rem_euclid(32) as usize * REGION_CHUNKS + chunk_z.rem_euclid(32) as usize].is_none()
+            region.tiles
+                [chunk_x.rem_euclid(32) as usize * REGION_CHUNKS + chunk_z.rem_euclid(32) as usize]
+                .is_none()
         })
     }
 
     fn backfill_tick(&self, server: &Server, tick: u64, busy: bool) {
-        let mut state = self.backfill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .backfill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state;
         if state.finished {
             return;
@@ -1104,7 +1127,9 @@ impl Xaero {
             let (dim, chunk_x, chunk_z, since) = state.in_flight[index];
             polled += 1;
             let world = find_world(dim);
-            let chunk = world.as_ref().and_then(|world| world.get_chunk(chunk_x, chunk_z));
+            let chunk = world
+                .as_ref()
+                .and_then(|world| world.get_chunk(chunk_x, chunk_z));
             if let Some(chunk) = chunk {
                 self.capture(dim, chunk_x, chunk_z, &chunk);
                 state.done += 1;
@@ -1120,9 +1145,13 @@ impl Xaero {
 
         if !busy {
             let mut started = 0;
-            while started < self.config.backfill_chunks_per_tick && state.in_flight.len() < self.config.backfill_in_flight {
+            while started < self.config.backfill_chunks_per_tick
+                && state.in_flight.len() < self.config.backfill_in_flight
+            {
                 let Some(((dim, region_x, region_z), list)) = state.current.as_mut() else {
-                    let Some(next) = state.queue.pop_front() else { break };
+                    let Some(next) = state.queue.pop_front() else {
+                        break;
+                    };
                     let mut list = state.buckets.remove(&next).unwrap_or_default();
                     list.sort_unstable();
                     list.dedup();
@@ -1142,7 +1171,9 @@ impl Xaero {
                     state.done += 1;
                     continue;
                 }
-                let Some(world) = find_world(dim) else { continue };
+                let Some(world) = find_world(dim) else {
+                    continue;
+                };
                 if let Some(chunk) = world.get_chunk(chunk_x, chunk_z) {
                     self.capture(dim, chunk_x, chunk_z, &chunk);
                     state.done += 1;
@@ -1155,12 +1186,18 @@ impl Xaero {
         }
 
         if tick % (TICKS_PER_SECOND * 60) == 0 {
-            info!(done = state.done, total = state.columns, "Xaero map backfill");
+            info!(
+                done = state.done,
+                total = state.columns,
+                "Xaero map backfill"
+            );
         }
         if state.current.is_none() && state.queue.is_empty() && state.in_flight.is_empty() {
             state.finished = true;
             self.flush(usize::MAX);
-            if let Err(error) = fs::write(self.dir.join(BACKFILL_DONE_FILE), state.columns.to_string()) {
+            if let Err(error) =
+                fs::write(self.dir.join(BACKFILL_DONE_FILE), state.columns.to_string())
+            {
                 warn!(%error, "Could not record the finished Xaero backfill");
             }
             info!(columns = state.columns, "Xaero map backfill finished");
@@ -1176,16 +1213,24 @@ impl Xaero {
                     let mut keys: Vec<RegionKey> = state.buckets.keys().copied().collect();
                     keys.sort_by_key(|(dim, x, z)| (*dim as u8, *x, *z));
                     state.queue = keys.into();
-                    info!(columns = state.columns, regions = state.queue.len(), "Xaero map backfill started");
+                    info!(
+                        columns = state.columns,
+                        regions = state.queue.len(),
+                        "Xaero map backfill started"
+                    );
                     return;
                 };
                 match fs::read_dir(&path) {
                     Ok(reader) => state.reader = Some((dim, reader)),
-                    Err(error) => warn!(path = %path.display(), %error, "Could not read the LOD cache for the Xaero backfill"),
+                    Err(error) => {
+                        warn!(path = %path.display(), %error, "Could not read the LOD cache for the Xaero backfill")
+                    }
                 }
                 continue;
             }
-            let Some((dim, reader)) = state.reader.as_mut() else { continue };
+            let Some((dim, reader)) = state.reader.as_mut() else {
+                continue;
+            };
             let dim = *dim;
             let Some(entry) = reader.next() else {
                 state.reader = None;
@@ -1201,7 +1246,8 @@ impl Xaero {
             else {
                 continue;
             };
-            let local = u16::try_from(chunk_x.rem_euclid(32) * 32 + chunk_z.rem_euclid(32)).unwrap_or(0);
+            let local =
+                u16::try_from(chunk_x.rem_euclid(32) * 32 + chunk_z.rem_euclid(32)).unwrap_or(0);
             state
                 .buckets
                 .entry((dim, chunk_x.div_euclid(32), chunk_z.div_euclid(32)))
@@ -1230,7 +1276,9 @@ impl Xaero {
             let mut cursor = self.inner().cursors.get(&name).copied().unwrap_or(0);
             let mut rendered = 0;
             let mut looked = 0;
-            while rendered < self.config.capture_chunks_per_tick && looked < self.config.capture_chunks_per_tick * 16 {
+            while rendered < self.config.capture_chunks_per_tick
+                && looked < self.config.capture_chunks_per_tick * 16
+            {
                 let offset = cursor % area;
                 cursor += 1;
                 looked += 1;
@@ -1255,10 +1303,14 @@ impl Xaero {
         }
     }
 
-    fn advance_jobs(&self, server: &Server) {
+    async fn advance_jobs(&self, server: &Server) {
         let names: Vec<String> = self.inner().jobs.keys().cloned().collect();
         for name in names {
-            let Some(player) = server.get_all_players().into_iter().find(|p| p.get_name() == name) else {
+            let Some(player) = server
+                .get_all_players()
+                .into_iter()
+                .find(|p| p.get_name() == name)
+            else {
                 self.inner().jobs.remove(&name);
                 continue;
             };
@@ -1266,15 +1318,12 @@ impl Xaero {
                 self.inner().jobs.remove(&name);
                 continue;
             };
-            self.advance_job(&name, &java);
+            self.advance_job(&name, &java).await;
         }
     }
 
-    fn advance_job(&self, name: &str, java: &pumpkin_plugin_api::player::JavaPlayer) {
-        let mut guard = self.inner();
-        let inner = &mut *guard;
-        let tick = inner.tick;
-        let Some(mut job) = inner.jobs.remove(name) else {
+    async fn advance_job(&self, name: &str, java: &pumpkin_plugin_api::player::JavaPlayer) {
+        let Some(mut job) = self.take_job(name) else {
             return;
         };
         if !job.announced {
@@ -1283,16 +1332,71 @@ impl Xaero {
             progress.extend_from_slice(&0_i32.to_be_bytes());
             progress.extend_from_slice(&i32::try_from(job.total).unwrap_or(0).to_be_bytes());
             put_utf(&mut progress, "Sync started");
-            java.send_custom_payload(SYNC_PROGRESS, &progress);
+            java.send_custom_payload(SYNC_PROGRESS.to_string(), progress)
+                .await;
         }
+        self.queue_regions(&mut job);
+        let finished = job.candidates.is_empty();
+        let mut batch: Vec<Part> = Vec::new();
+        let mut bytes = 0;
+        while let Some(part) = job.out.front() {
+            if !batch.is_empty() && bytes + part.data.len() > self.config.max_packet_bytes {
+                break;
+            }
+            bytes += part.data.len();
+            batch.extend(job.out.pop_front());
+        }
+        let terminal = finished && job.out.is_empty();
+        if !batch.is_empty() {
+            job.sent = true;
+            send_parts(java, self.config.world_id, &batch, terminal, "ok").await;
+            if !terminal {
+                let mut progress = Vec::new();
+                progress.extend_from_slice(&i32::try_from(job.done).unwrap_or(0).to_be_bytes());
+                progress.extend_from_slice(&i32::try_from(job.total).unwrap_or(0).to_be_bytes());
+                put_utf(
+                    &mut progress,
+                    &format!("Sending regions {}/{}", job.done, job.total),
+                );
+                java.send_custom_payload(SYNC_PROGRESS.to_string(), progress)
+                    .await;
+            }
+        } else if terminal {
+            send_response(
+                java,
+                self.config.world_id,
+                &[],
+                true,
+                if job.sent { "ok" } else { "uptodate" },
+            )
+            .await;
+        }
+        if !terminal {
+            self.inner().jobs.insert(name.to_string(), job);
+        }
+    }
+
+    fn take_job(&self, name: &str) -> Option<Job> {
+        self.inner().jobs.remove(name)
+    }
+
+    /// Fills the job's outgoing parts with the regions this tick may look at.
+    fn queue_regions(&self, job: &mut Job) {
+        let mut guard = self.inner();
+        let inner = &mut *guard;
+        let tick = inner.tick;
         for _ in 0..self.config.regions_per_tick {
             if job.out.len() * PART_BYTES >= self.config.max_packet_bytes * 4 {
                 break;
             }
-            let Some(key) = job.candidates.pop_front() else { break };
+            let Some(key) = job.candidates.pop_front() else {
+                break;
+            };
             job.done += 1;
             Self::ensure_region(&self.dir, inner, key);
-            let Some(region) = inner.regions.get_mut(&key) else { continue };
+            let Some(region) = inner.regions.get_mut(&key) else {
+                continue;
+            };
             region.used = tick;
             if region.tiles.iter().all(Option::is_none) {
                 continue;
@@ -1302,7 +1406,9 @@ impl Xaero {
                 let hash = format!("{:08x}", crc32fast::hash(&data));
                 region.zip = Some((data, hash));
             }
-            let Some((data, hash)) = &region.zip else { continue };
+            let Some((data, hash)) = &region.zip else {
+                continue;
+            };
             let timestamp = region.modified;
             let path = format!("{}/{}_{}", key.0.folder(), key.1, key.2);
             if let Some((client_time, client_hash)) = job.meta.get(&path)
@@ -1327,33 +1433,6 @@ impl Xaero {
                     total,
                 });
             }
-        }
-        let finished = job.candidates.is_empty();
-        let mut batch: Vec<Part> = Vec::new();
-        let mut bytes = 0;
-        while let Some(part) = job.out.front() {
-            if !batch.is_empty() && bytes + part.data.len() > self.config.max_packet_bytes {
-                break;
-            }
-            bytes += part.data.len();
-            batch.extend(job.out.pop_front());
-        }
-        let terminal = finished && job.out.is_empty();
-        if !batch.is_empty() {
-            job.sent = true;
-            send_parts(java, self.config.world_id, &batch, terminal, "ok");
-            if !terminal {
-                let mut progress = Vec::new();
-                progress.extend_from_slice(&i32::try_from(job.done).unwrap_or(0).to_be_bytes());
-                progress.extend_from_slice(&i32::try_from(job.total).unwrap_or(0).to_be_bytes());
-                put_utf(&mut progress, &format!("Sending regions {}/{}", job.done, job.total));
-                java.send_custom_payload(SYNC_PROGRESS, &progress);
-            }
-        } else if terminal {
-            send_response(java, self.config.world_id, &[], true, if job.sent { "ok" } else { "uptodate" });
-        }
-        if !terminal {
-            inner.jobs.insert(name.to_string(), job);
         }
     }
 
@@ -1419,7 +1498,7 @@ fn parse_request(data: &[u8]) -> Option<Request> {
     })
 }
 
-fn send_parts(
+async fn send_parts(
     java: &pumpkin_plugin_api::player::JavaPlayer,
     world_id: i32,
     parts: &[Part],
@@ -1446,17 +1525,18 @@ fn send_parts(
     }
     data.push(u8::from(complete));
     put_utf(&mut data, status);
-    java.send_custom_payload(SYNC_RESPONSE, &data);
+    java.send_custom_payload(SYNC_RESPONSE.to_string(), data)
+        .await;
 }
 
-fn send_response(
+async fn send_response(
     java: &pumpkin_plugin_api::player::JavaPlayer,
     world_id: i32,
     parts: &[Part],
     complete: bool,
     status: &str,
 ) {
-    send_parts(java, world_id, parts, complete, status);
+    send_parts(java, world_id, parts, complete, status).await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1466,47 +1546,52 @@ fn send_response(
 struct PayloadHandler(Arc<Xaero>);
 
 impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
-    fn handle(
-        &self,
-        server: Server,
-        event: EventData<PlayerCustomPayloadEvent>,
-    ) -> EventData<PlayerCustomPayloadEvent> {
+    async fn handle(&self, server: Server, event_ref: EventRef<'_, PlayerCustomPayloadEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         if event.channel == SYNC_REQUEST {
-            self.0.request(&server, &event.player, &event.data);
+            self.0.request(&server, &event.player, &event.data).await;
         }
-        event
     }
 }
 
 struct JoinHandler(Arc<Xaero>);
 
 impl EventHandler<PlayerJoinEvent> for JoinHandler {
-    fn handle(&self, _server: Server, event: EventData<PlayerJoinEvent>) -> EventData<PlayerJoinEvent> {
-        self.0.on_join(&event.player);
-        event
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerJoinEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
+        self.0.on_join(&event.player).await;
     }
 }
 
 struct LeaveHandler(Arc<Xaero>);
 
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    fn handle(&self, _server: Server, event: EventData<PlayerLeaveEvent>) -> EventData<PlayerLeaveEvent> {
+    async fn handle(&self, _server: Server, event_ref: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(event) = event_ref.get() else {
+            return;
+        };
         self.0.leave(&event.player.get_name());
-        event
     }
 }
 
 struct TickHandler(Arc<Xaero>);
 
 impl EventHandler<ServerTickEndEvent> for TickHandler {
-    fn handle(&self, server: Server, event: EventData<ServerTickEndEvent>) -> EventData<ServerTickEndEvent> {
-        self.0.tick(&server);
-        event
+    async fn handle(&self, server: Server, _event: EventRef<'_, ServerTickEndEvent>) {
+        self.0.tick(&server).await;
     }
 }
 
 /// Starts the map sync when the config asks for it.
-pub fn register(context: &Context, config: XaeroConfig, data_dir: &Path) -> pumpkin_plugin_api::Result<()> {
+pub fn register(
+    context: &Context,
+    config: XaeroConfig,
+    data_dir: &Path,
+) -> pumpkin_plugin_api::Result<()> {
     if !config.enabled {
         return Ok(());
     }
@@ -1534,10 +1619,22 @@ pub fn register(context: &Context, config: XaeroConfig, data_dir: &Path) -> pump
         }),
     });
     let _ = INSTANCE.set(Arc::clone(&xaero));
-    context.register_event_handler(PayloadHandler(Arc::clone(&xaero)), EventPriority::Normal, false)?;
-    context.register_event_handler(JoinHandler(Arc::clone(&xaero)), EventPriority::Normal, false)?;
-    context.register_event_handler(LeaveHandler(Arc::clone(&xaero)), EventPriority::Normal, false)?;
-    context.register_event_handler(TickHandler(xaero), EventPriority::Normal, false)?;
+    context.register_event_handler(
+        PayloadHandler(Arc::clone(&xaero)),
+        EventPriority::Normal,
+        false,
+    );
+    context.register_event_handler(
+        JoinHandler(Arc::clone(&xaero)),
+        EventPriority::Normal,
+        false,
+    );
+    context.register_event_handler(
+        LeaveHandler(Arc::clone(&xaero)),
+        EventPriority::Normal,
+        false,
+    );
+    context.register_event_handler(TickHandler(xaero), EventPriority::Normal, false);
     info!("Xaero map sync (MapSyncer protocol) enabled");
     Ok(())
 }
@@ -1547,7 +1644,10 @@ impl Backfill {
         let mut dirs = VecDeque::new();
         if wanted && let Ok(versions) = fs::read_dir(cache_dir) {
             for version in versions.flatten() {
-                for (dim, folder) in [(Dim::Overworld, "minecraft_overworld"), (Dim::End, "minecraft_the_end")] {
+                for (dim, folder) in [
+                    (Dim::Overworld, "minecraft_overworld"),
+                    (Dim::End, "minecraft_the_end"),
+                ] {
                     let path = version.path().join(folder);
                     if path.is_dir() {
                         dirs.push_back((dim, path));
@@ -1575,7 +1675,13 @@ mod tests {
     use super::*;
 
     fn pixel(state: u16, biome: u16, height: i16, water: u8) -> Pix {
-        Pix { state, biome, height, top: height + i16::from(water), water }
+        Pix {
+            state,
+            biome,
+            height,
+            top: height + i16::from(water),
+            water,
+        }
     }
 
     #[test]
@@ -1602,7 +1708,8 @@ mod tests {
             biome_palette: HashMap::new(),
         };
         writer.pixel(pixel(grass, plains + 1, 64, 0));
-        let params = i32::from_be_bytes([writer.out[0], writer.out[1], writer.out[2], writer.out[3]]);
+        let params =
+            i32::from_be_bytes([writer.out[0], writer.out[1], writer.out[2], writer.out[3]]);
         // Not "not grass", light 15, height 64, a biome that is new in the palette.
         assert_eq!(params & 1, 0);
         assert_eq!((params >> 8) & 0xF, 15);
@@ -1629,7 +1736,8 @@ mod tests {
             biome_palette: HashMap::new(),
         };
         writer.pixel(pixel(sand, 0, 40, 5));
-        let params = i32::from_be_bytes([writer.out[0], writer.out[1], writer.out[2], writer.out[3]]);
+        let params =
+            i32::from_be_bytes([writer.out[0], writer.out[1], writer.out[2], writer.out[3]]);
         assert_ne!(params & 2, 0);
         assert_ne!(params & 0x100_0000, 0);
         assert_ne!(params & 0x20_0000, 0);
@@ -1665,10 +1773,14 @@ mod tests {
         let data = vec![7_u8; 5000];
         let zip = zip_region(&data);
         assert_eq!(&zip[..4], &[0x50, 0x4B, 0x03, 0x04]);
-        assert_eq!(&zip[zip.len() - 22..zip.len() - 18], &[0x50, 0x4B, 0x05, 0x06]);
+        assert_eq!(
+            &zip[zip.len() - 22..zip.len() - 18],
+            &[0x50, 0x4B, 0x05, 0x06]
+        );
         let start = 30 + b"region.xaero".len();
         let compressed_len = u32::from_le_bytes([zip[18], zip[19], zip[20], zip[21]]) as usize;
-        let inflated = miniz_oxide::inflate::decompress_to_vec(&zip[start..start + compressed_len]).expect("inflate");
+        let inflated = miniz_oxide::inflate::decompress_to_vec(&zip[start..start + compressed_len])
+            .expect("inflate");
         assert_eq!(inflated, data);
     }
 }

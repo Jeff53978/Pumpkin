@@ -74,5 +74,5 @@ allowed_permissions = ["fs.read.data", "fs.write.data"]
 ## Bouwen
 
 ```bash
-cargo build --release --target wasm32-wasip2
+cargo build --release --target wasm32-wasip3
 ```

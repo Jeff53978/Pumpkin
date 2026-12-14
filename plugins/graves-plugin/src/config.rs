@@ -228,7 +228,8 @@ impl Default for TeleportTexts {
     fn default() -> Self {
         Self {
             timer: "<lang:'text.graves.teleport.teleport_timer':'${time}'>".into(),
-            timer_allow_moving: "<lang:'text.graves.teleport.teleport_timer_moving':'${time}'>".into(),
+            timer_allow_moving: "<lang:'text.graves.teleport.teleport_timer_moving':'${time}'>"
+                .into(),
             location: "<lang:'text.graves.teleport.teleport_location':'${position}'>".into(),
             canceled: "<red><lang:'text.graves.teleport.teleport_cancelled'>".into(),
         }
@@ -415,7 +416,10 @@ impl Default for Ui {
                 ),
             ),
             previous_button: variant(
-                textured("minecraft:arrow", &["<lang:'text.graves.gui.previous_page'>"]),
+                textured(
+                    "minecraft:arrow",
+                    &["<lang:'text.graves.gui.previous_page'>"],
+                ),
                 textured(
                     "minecraft:gray_dye",
                     &["<dark_gray><lang:'text.graves.gui.previous_page'>"],

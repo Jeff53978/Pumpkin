@@ -1,6 +1,6 @@
 # Pumpkin Voxy VSS plugin
 
-The plugin targets the Fabric Voxy Server Side client for Minecraft 1.21.11. It builds against Pumpkin's local plugin API/WIT and must be compiled for `wasm32-wasip2`.
+The plugin targets the Fabric Voxy Server Side client for Minecraft 1.21.11. It builds against Pumpkin's local plugin API/WIT and must be compiled for `wasm32-wasip3`.
 
 On first load it creates `plugins/data/pumpkin-voxy-vss/vss-server-config.json`. Restart Pumpkin after editing it.
 
