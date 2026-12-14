@@ -3,13 +3,20 @@ use std::sync::atomic::Ordering::Relaxed;
 use pumpkin_data::{
     Block,
     block_properties::{Facing, StickyPistonLikeProperties},
+    effect::StatusEffect,
     entity::EntityType,
+    potion::Effect,
 };
 use pumpkin_gametest::{GameTestContext, GameTestError, GameTestResult};
 use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
 
 use crate::{
-    entity::{Entity, mob::spawn::EntitySpawnReason, r#type::check_spawn_rules},
+    entity::{
+        Entity,
+        mob::{Mob, spawn::EntitySpawnReason},
+        passive::armadillo::{ArmadilloEntity, ArmadilloState},
+        r#type::check_spawn_rules,
+    },
     server::server_test_manager::server_world,
 };
 
@@ -580,6 +587,71 @@ pub(super) async fn test_mobs_cannot_see_through_glass(
             "The target was visible through glass",
         )?;
     }
+    test.succeed();
+    Ok(())
+}
+
+/// A campfire deals a rolled up armadillo no damage (`(1 - 1) / 2`), but every such hit still counts
+/// for Infested: the armadillo keeps its health and spawns silverfish.
+pub(super) async fn test_rolled_up_armadillo_on_campfire_spawns_silverfish(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(5, 5, 5).await?;
+    test.build_floor(5, 5, &Block::STONE).await?;
+    test.set_block_default(&BlockPos::new(2, 1, 2), &Block::CAMPFIRE)
+        .await?;
+    let world = server_world(&test)?;
+    let armadillo = ArmadilloEntity::new(Entity::new(
+        world.clone(),
+        test.absolute_vec(Vector3::new(2.5, 1.5, 2.5)),
+        &EntityType::ARMADILLO,
+    ));
+    armadillo.get_mob_entity().set_no_ai(true);
+    armadillo.switch_to_state(ArmadilloState::Scared);
+    test.assert_true(
+        world.spawn_entity(armadillo.clone()),
+        "Could not spawn armadillo",
+    )?;
+    let living = &armadillo.get_mob_entity().living_entity;
+    living.add_effect(Effect {
+        effect_type: &StatusEffect::INFESTED,
+        duration: 2000,
+        amplifier: 0,
+        ambient: false,
+        show_particles: true,
+        show_icon: true,
+        blend: false,
+    });
+    let health = living.health.load();
+
+    test.succeed_when(move |test| {
+        let armadillo = armadillo.clone();
+        async move {
+            test.assert_true(
+                armadillo.get_mob_entity().living_entity.health.load() == health,
+                "The campfire hurt a rolled up armadillo",
+            )?;
+            test.assert_entity_present("minecraft:silverfish").await
+        }
+    })
+}
+
+/// Vanilla `NaturalSpawner.isValidSpawnPostitionForType` asks `noCollision`, which counts the thin
+/// shape of a carpet, while grass without a collision shape leaves the spot free.
+pub(super) async fn test_carpet_stops_mob_spawns(test: GameTestContext) -> GameTestResult<()> {
+    test.set_dimensions(3, 4, 3).await?;
+    test.build_floor(3, 3, &Block::STONE).await?;
+    let world = server_world(&test)?;
+    let spot = BlockPos::new(1, 1, 1);
+    let feet = test.absolute_vec(Vector3::new(1.5, 1.0, 1.5));
+    let is_free =
+        || world.is_space_empty(EntityType::CREEPER.get_spawn_bounding_box(feet.x, feet.y, feet.z));
+
+    test.assert_true(is_free(), "A bare floor blocked the spawn")?;
+    test.set_block_default(&spot, &Block::SHORT_GRASS).await?;
+    test.assert_true(is_free(), "Short grass blocked the spawn")?;
+    test.set_block_default(&spot, &Block::GRAY_CARPET).await?;
+    test.assert_false(is_free(), "A creeper fits inside a carpet")?;
     test.succeed();
     Ok(())
 }

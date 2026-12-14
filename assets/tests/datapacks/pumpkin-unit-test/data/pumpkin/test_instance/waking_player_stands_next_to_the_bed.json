@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:waking_player_stands_next_to_the_bed",
+  "max_ticks": 120,
+  "setup_ticks": 0
+}

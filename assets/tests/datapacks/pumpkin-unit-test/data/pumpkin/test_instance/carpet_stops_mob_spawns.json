@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:carpet_stops_mob_spawns",
+  "max_ticks": 220,
+  "setup_ticks": 0
+}

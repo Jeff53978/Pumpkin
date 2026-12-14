@@ -372,6 +372,13 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:unopened_loot_chest_drops_loot", open_issue_regressions::test_unopened_loot_chest_drops_loot);
         register_test_function("pumpkin:sculk_sensor_detects_lever", open_issue_regressions::test_sculk_sensor_detects_lever);
         register_test_function("pumpkin:lava_destroys_boat", open_issue_regressions::test_lava_destroys_boat);
+        register_test_function("pumpkin:daylight_detector_update_skips_other_blocks", open_issue_regressions::test_daylight_detector_update_skips_other_blocks);
+        register_test_function("pumpkin:function_macro_with_storage", open_issue_regressions::test_function_macro_with_storage);
+        register_test_function("pumpkin:positioned_over_heightmaps", open_issue_regressions::test_positioned_over_heightmaps);
+        register_test_function("pumpkin:smoker_keeps_its_contents", open_issue_regressions::test_smoker_keeps_its_contents);
+        register_test_function("pumpkin:knockback_after_a_jump_keeps_the_upward_speed", open_issue_regressions::test_knockback_after_a_jump_keeps_the_upward_speed);
+        register_test_function("pumpkin:abandoned_boat_falls", open_issue_regressions::test_abandoned_boat_falls);
+        register_test_function("pumpkin:waking_player_stands_next_to_the_bed", open_issue_regressions::test_waking_player_stands_next_to_the_bed);
         register_test_function("pumpkin:slime_does_not_drag_honey", vanilla_parity_regressions::test_slime_does_not_drag_honey);
         register_test_function("pumpkin:piston_destroys_dandelion", vanilla_parity_regressions::test_piston_destroys_dandelion);
         register_test_function("pumpkin:leaves_drop_saplings_without_tool", vanilla_parity_regressions::test_leaves_drop_saplings_without_tool);
@@ -387,6 +394,8 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:single_block_roof_stops_sun_burn", vanilla_parity_regressions::test_single_block_roof_stops_sun_burn);
         register_test_function("pumpkin:fire_cannot_hang_on_a_sign", vanilla_parity_regressions::test_fire_cannot_hang_on_a_sign);
         register_test_function("pumpkin:mobs_cannot_see_through_glass", vanilla_parity_regressions::test_mobs_cannot_see_through_glass);
+        register_test_function("pumpkin:carpet_stops_mob_spawns", vanilla_parity_regressions::test_carpet_stops_mob_spawns);
+        register_test_function("pumpkin:rolled_up_armadillo_on_campfire_spawns_silverfish", vanilla_parity_regressions::test_rolled_up_armadillo_on_campfire_spawns_silverfish);
         register_test_function("pumpkin:closed_shulker_blocks_arrows", shulker::test_closed_shulker_blocks_arrows);
         register_test_function("pumpkin:shulker_bullet_duplicates_shulker", shulker::test_shulker_bullet_duplicates_shulker);
         register_test_function("pumpkin:team_shulker_attacks_monsters", shulker::test_team_shulker_attacks_monsters);

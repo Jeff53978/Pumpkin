@@ -1,0 +1,8 @@
+{
+  "type": "minecraft:function",
+  "environment": "minecraft:default",
+  "structure": "minecraft:empty",
+  "function": "pumpkin:rolled_up_armadillo_on_campfire_spawns_silverfish",
+  "max_ticks": 1200,
+  "setup_ticks": 0
+}
