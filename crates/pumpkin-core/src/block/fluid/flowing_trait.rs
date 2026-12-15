@@ -377,7 +377,10 @@ pub trait FlowingFluid: Send + Sync {
     ) {
         let state = world.get_block_state(pos);
 
-        let mut event = crate::plugin::api::events::block::block_from_to::BlockFromToEvent::new(
+        // Before the replaced block breaks, so a cancel leaves it in place.
+        // TODO: pass the source position as `from`, not the target.
+        let replaced = Block::from_state_id(state.id);
+        let event = crate::plugin::api::events::block::block_from_to::BlockFromToEvent::new(
             world.clone(),
             *pos,
             *pos,
@@ -387,10 +390,7 @@ pub trait FlowingFluid: Send + Sync {
                 &Block::LAVA
             },
         );
-        if let Some(server) = world.server.upgrade() {
-            event = server.plugin_manager.fire_blocking(&server, event);
-        }
-        if event.cancelled {
+        if world.fire_block_event(pos, replaced, event).is_none() {
             return;
         }
 

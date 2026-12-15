@@ -21,6 +21,7 @@ mod furnace_smelting;
 mod ghast;
 mod goat;
 mod golems;
+mod guardian;
 mod lamps_bulbs_and_noteblocks_extended;
 mod leashed_bucket;
 mod loot_tables;
@@ -53,6 +54,7 @@ mod vindicator;
 mod walls_stairs_and_shapes;
 mod wolf;
 mod world_interaction;
+mod zoglin;
 
 use std::sync::{Arc, Once};
 
@@ -104,6 +106,8 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:goat_milking_adult_and_baby", goat::test_goat_milking_adult_and_baby);
         register_test_function("pumpkin:goat_rams_target_with_damage_and_knockback", goat::test_goat_rams_target_with_damage_and_knockback);
         register_test_function("pumpkin:goat_snaps_horn_on_block", goat::test_goat_snaps_horn_on_block);
+        register_test_function("pumpkin:guardian_beam_hurts_squid", guardian::test_guardian_beam_hurts_squid);
+        register_test_function("pumpkin:guardian_thorns_hurt_a_melee_attacker", guardian::test_guardian_thorns_hurt_a_melee_attacker);
         register_test_function("pumpkin:polar_bear_cub_defense_and_target_lifecycle", polar_bear::test_polar_bear_cub_defense_and_target_lifecycle);
         register_test_function("pumpkin:magma_cube_leaps_in_lava", slime::test_magma_cube_leaps_in_lava);
         register_test_function("pumpkin:slime_hurts_iron_golem_on_contact", slime::test_slime_hurts_iron_golem_on_contact);
@@ -187,6 +191,7 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:wither_pattern_spawns", golems::test_wither_pattern_spawns);
         register_test_function("pumpkin:item_entities_merge", entities_and_ai::test_item_entities_merge);
         register_test_function("pumpkin:zombie_pathfinds_to_villager", entities_and_ai::test_zombie_pathfinds_to_villager);
+        register_test_function("pumpkin:creaking_accepts_protected_hits", entities_and_ai::test_creaking_accepts_protected_hits);
         register_test_function("pumpkin:villager_stays_when_player_is_far", entities_and_ai::test_villager_stays_when_player_is_far);
         register_test_function("pumpkin:wandering_trader_stays_when_player_is_far", entities_and_ai::test_wandering_trader_stays_when_player_is_far);
 
@@ -418,5 +423,7 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:shulker_bullet_duplicates_shulker", shulker::test_shulker_bullet_duplicates_shulker);
         register_test_function("pumpkin:team_shulker_attacks_monsters", shulker::test_team_shulker_attacks_monsters);
         register_test_function("pumpkin:piglin_parity", piglin::test_piglin_parity);
+        register_test_function("pumpkin:piglin_brute_attacks_wither_skeleton", piglin::test_piglin_brute_attacks_wither_skeleton);
+        register_test_function("pumpkin:zoglin_parity", zoglin::test_zoglin_parity);
     });
 }

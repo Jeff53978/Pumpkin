@@ -1530,12 +1530,21 @@ interface bedrock-packets {
   enum level-event {
     /// Emits block break particles at the target position.
     particles-destroy-block,
+    /// Bedrock particle events combine the legacy particle mask and particle type.
+    particles-creaking-crumble,
     /// Initiates a block cracking animation.
     block-start-break,
     /// Cancels or completes a block cracking animation.
     block-stop-break,
     /// Advances the crack stage of a block cracking animation.
     block-update-break,
+  }
+  /// Bedrock's `LevelEventGeneric` payload for particles between a Creaking and its heart.
+  record c-creaking-heart-trail {
+    creaking: tuple<f64, f64, f64>,
+    heart: tuple<s32, s32, s32>,
+    creaking-amount: s32,
+    heart-amount: s32,
   }
   /// Plays a sound effect at a designated world position or associated with an actor.
   record c-level-sound-event {
@@ -1981,6 +1990,14 @@ interface bedrock-packets {
   record property-sync-data {
     int-entries-list: list<tuple<s32, s32>>,
     float-entries-list: list<tuple<s32, f32>>,
+  }
+  /// Bedrock's client-visible Creaking poses, in the order sent in the schema.
+  enum creaking-state {
+    neutral,
+    hostile-observed,
+    hostile-unobserved,
+    twitching,
+    crumbling,
   }
   /// Sent by the server to create, modify, or remove an attachment link between two entities (e.g. riding).
   record c-set-actor-link {
@@ -2740,6 +2757,8 @@ interface bedrock-packets {
     c-jigsaw-structure-data,
     /// Broadcasts visual or auditory level-wide events, such as particles or block breaking.
     c-level-event(c-level-event),
+    /// Bedrock's `LevelEventGeneric` payload for particles between a Creaking and its heart.
+    c-creaking-heart-trail(c-creaking-heart-trail),
     /// Plays a sound effect at a designated world position or associated with an actor.
     c-level-sound-event(c-level-sound-event),
     /// Sent by the server to inform the client of matchmaking status.
@@ -2786,6 +2805,8 @@ interface bedrock-packets {
     c-resource-packs-info(c-resource-packs-info),
     /// Sent by the server to update metadata and Molang properties of an entity (e.g. name tags, fire, scale).
     c-set-actor-data(c-set-actor-data),
+    /// Declares the Creaking's Molang properties during Bedrock login (protocol 2259).
+    c-creaking-property-schema,
     /// Sent by the server to create, modify, or remove an attachment link between two entities (e.g. riding).
     c-set-actor-link(c-set-actor-link),
     /// Sent by the server to set the movement velocity of an entity (e.g. knockback or explosion velocity).

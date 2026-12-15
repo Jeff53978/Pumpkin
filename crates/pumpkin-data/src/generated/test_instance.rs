@@ -168,6 +168,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:crafter_dispenses_crafting_remainders" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/crafter_dispenses_crafting_remainders.json"
         )),
+        "pumpkin:creaking_accepts_protected_hits" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/creaking_accepts_protected_hits.json"
+        )),
         "pumpkin:creeper_approaches_unreachable_snow_golem" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/creeper_approaches_unreachable_snow_golem.json"
         )),
@@ -317,6 +320,12 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         )),
         "pumpkin:goat_snaps_horn_on_block" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/goat_snaps_horn_on_block.json"
+        )),
+        "pumpkin:guardian_beam_hurts_squid" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/guardian_beam_hurts_squid.json"
+        )),
+        "pumpkin:guardian_thorns_hurt_a_melee_attacker" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/guardian_thorns_hurt_a_melee_attacker.json"
         )),
         "pumpkin:hanging_lantern_breaks_when_ceiling_removed" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/hanging_lantern_breaks_when_ceiling_removed.json"
@@ -470,6 +479,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         )),
         "pumpkin:observer_sees_piston_pushed_block" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/observer_sees_piston_pushed_block.json"
+        )),
+        "pumpkin:piglin_brute_attacks_wither_skeleton" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/piglin_brute_attacks_wither_skeleton.json"
         )),
         "pumpkin:piglin_parity" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/piglin_parity.json"
@@ -915,6 +927,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:xp_add_negative_levels_clamps_to_zero" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/xp_add_negative_levels_clamps_to_zero.json"
         )),
+        "pumpkin:zoglin_parity" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/zoglin_parity.json"
+        )),
         "pumpkin:zombie_pathfinds_to_villager" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/zombie_pathfinds_to_villager.json"
         )),
@@ -979,6 +994,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:crafter_crafts_iron_ingot_from_nuggets",
         "pumpkin:crafter_crafts_sticks_from_two_planks",
         "pumpkin:crafter_dispenses_crafting_remainders",
+        "pumpkin:creaking_accepts_protected_hits",
         "pumpkin:creeper_approaches_unreachable_snow_golem",
         "pumpkin:creeper_should_run_from_cat",
         "pumpkin:creeper_targets_snow_golem_that_hit_it",
@@ -1029,6 +1045,8 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:goat_milking_adult_and_baby",
         "pumpkin:goat_rams_target_with_damage_and_knockback",
         "pumpkin:goat_snaps_horn_on_block",
+        "pumpkin:guardian_beam_hurts_squid",
+        "pumpkin:guardian_thorns_hurt_a_melee_attacker",
         "pumpkin:hanging_lantern_breaks_when_ceiling_removed",
         "pumpkin:heavy_weighted_pressure_plate_signal_1",
         "pumpkin:honey_block_supports_attached_blocks",
@@ -1080,6 +1098,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:observer_chain_propagates_pulse",
         "pumpkin:observer_detects_redstone_lamp_state_change",
         "pumpkin:observer_sees_piston_pushed_block",
+        "pumpkin:piglin_brute_attacks_wither_skeleton",
         "pumpkin:piglin_parity",
         "pumpkin:piston_and_sticky_piston",
         "pumpkin:piston_blocked_by_bedrock",
@@ -1228,6 +1247,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:wooden_pressure_plate_activates_on_item_and_clears",
         "pumpkin:world_block_use_and_break",
         "pumpkin:xp_add_negative_levels_clamps_to_zero",
+        "pumpkin:zoglin_parity",
         "pumpkin:zombie_pathfinds_to_villager",
     ]
 }

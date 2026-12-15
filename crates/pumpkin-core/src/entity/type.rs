@@ -33,7 +33,6 @@ use crate::entity::mob::breeze::BreezeEntity;
 use crate::entity::mob::cave_spider::CaveSpiderEntity;
 use crate::entity::mob::creaking::CreakingEntity;
 use crate::entity::mob::creeper::CreeperEntity;
-use crate::entity::mob::elder_guardian::ElderGuardianEntity;
 use crate::entity::mob::enderman::EndermanEntity;
 use crate::entity::mob::endermite::EndermiteEntity;
 use crate::entity::mob::evoker::EvokerEntity;
@@ -192,8 +191,9 @@ pub fn from_type(
         id if id == EntityType::VINDICATOR.id => VindicatorEntity::new(entity),
         id if id == EntityType::EVOKER.id => EvokerEntity::new(entity),
         id if id == EntityType::RAVAGER.id => RavagerEntity::new(entity),
-        id if id == EntityType::GUARDIAN.id => GuardianEntity::new(entity),
-        id if id == EntityType::ELDER_GUARDIAN.id => ElderGuardianEntity::new(entity),
+        id if id == EntityType::GUARDIAN.id || id == EntityType::ELDER_GUARDIAN.id => {
+            GuardianEntity::new(entity)
+        }
         id if id == EntityType::WARDEN.id => WardenEntity::new(entity),
         id if id == EntityType::HOGLIN.id => HoglinEntity::new(entity),
         id if id == EntityType::ZOGLIN.id => ZoglinEntity::new(entity),
@@ -452,22 +452,6 @@ pub fn self_and_passengers(entity: &Arc<dyn EntityBase>) -> Vec<Arc<dyn EntityBa
         stack.extend(self_and_passengers(passenger));
     }
     stack
-}
-
-/// Vanilla `LevelReader.canSeeSkyFromBelowWater`: below sea level only water may be in the way.
-fn can_see_sky_from_below_water(world: &dyn SpawnRuleLevel, pos: &BlockPos) -> bool {
-    let sea_level = world.world().sea_level;
-    if pos.0.y >= sea_level {
-        return world.can_see_sky(pos);
-    }
-    let at_sea_level = BlockPos::new(pos.0.x, sea_level, pos.0.z);
-    if !world.can_see_sky(&at_sea_level) {
-        return false;
-    }
-    (pos.0.y + 1..sea_level).all(|y| {
-        let state = world.get_block_state(&BlockPos::new(pos.0.x, y, pos.0.z));
-        state.opacity == 0 || state.is_liquid()
-    })
 }
 
 #[expect(clippy::too_many_lines)]
@@ -812,12 +796,12 @@ pub fn check_spawn_rules(
                 .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER)
             && world.get_block(&pos.up()) == &pumpkin_data::Block::WATER;
     }
+    let water = |pos: &BlockPos| {
+        world
+            .get_fluid(pos)
+            .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER)
+    };
     if id == EntityType::DROWNED.id {
-        let water = |pos: &BlockPos| {
-            world
-                .get_fluid(pos)
-                .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER)
-        };
         if !water(&pos.down()) && !reason.is_spawner() {
             return false;
         }
@@ -840,20 +824,10 @@ pub fn check_spawn_rules(
             && can_monster_spawn;
     }
     if id == EntityType::GUARDIAN.id || id == EntityType::ELDER_GUARDIAN.id {
-        if world.world().level_info.load().difficulty == pumpkin_util::Difficulty::Peaceful {
-            return false;
-        }
-        if !world
-            .get_fluid(&pos.down())
-            .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER)
-            || !(reason.is_spawner()
-                || world
-                    .get_fluid(pos)
-                    .has_tag(&pumpkin_data::tag::Fluid::MINECRAFT_WATER))
-        {
-            return false;
-        }
-        return rand::random_range(0..20) == 0 || !can_see_sky_from_below_water(world, pos);
+        return (rand::random_range(0..20) == 0 || !world.can_see_sky_from_below_water(pos))
+            && world.world().level_info.load().difficulty != pumpkin_util::Difficulty::Peaceful
+            && (reason.is_spawner() || water(pos))
+            && water(&pos.down());
     }
 
     // Mobs registered with `Mob::checkMobSpawnRules` in vanilla `SpawnPlacements`.

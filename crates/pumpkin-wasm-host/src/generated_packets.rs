@@ -3291,6 +3291,25 @@ pub fn serialize_bedrock_packet(packet: &BClientboundPacket) -> Option<Bytes> {
             pumpkin_core::net::bedrock::BedrockClient::write_raw_packet(&p, &mut buf).unwrap();
             Some(buf.into())
         }
+        BClientboundPacket::CCreakingHeartTrail(data) => {
+            let p = pumpkin_protocol::bedrock::client::CCreakingHeartTrail {
+                creaking: pumpkin_util::math::vector3::Vector3::new(
+                    data.creaking.0 as _,
+                    data.creaking.1 as _,
+                    data.creaking.2 as _,
+                ),
+                heart: pumpkin_util::math::position::BlockPos::new(
+                    data.heart.0,
+                    data.heart.1,
+                    data.heart.2,
+                ),
+                creaking_amount: data.creaking_amount.try_into().unwrap(),
+                heart_amount: data.heart_amount.try_into().unwrap(),
+            };
+            let mut buf = Vec::new();
+            pumpkin_core::net::bedrock::BedrockClient::write_raw_packet(&p, &mut buf).unwrap();
+            Some(buf.into())
+        }
         BClientboundPacket::CMobEffect(data) => {
             let p = pumpkin_protocol::bedrock::client::CMobEffect {
                 target_runtime_id: pumpkin_protocol::codec::var_ulong::VarULong(
@@ -3788,6 +3807,23 @@ impl ToWitClientboundBedrock for pumpkin_protocol::bedrock::client::CLevelEvent 
     }
 }
 
+impl ToWitClientboundBedrock for pumpkin_protocol::bedrock::client::CCreakingHeartTrail {
+    fn to_wit(&self) -> BClientboundPacket {
+        BClientboundPacket::CCreakingHeartTrail(
+            crate::pumpkin::plugin::bedrock_packets::CCreakingHeartTrail {
+                creaking: (
+                    self.creaking.x as _,
+                    self.creaking.y as _,
+                    self.creaking.z as _,
+                ),
+                heart: (self.heart.0.x, self.heart.0.y, self.heart.0.z),
+                creaking_amount: self.creaking_amount.try_into().unwrap(),
+                heart_amount: self.heart_amount.try_into().unwrap(),
+            },
+        )
+    }
+}
+
 impl ToWitClientboundBedrock for pumpkin_protocol::bedrock::client::CMobEffect {
     fn to_wit(&self) -> BClientboundPacket {
         BClientboundPacket::CMobEffect(crate::pumpkin::plugin::bedrock_packets::CMobEffect {
@@ -4092,6 +4128,9 @@ pub fn clientbound_bedrock_any_to_wit(any: &dyn Any) -> Option<BClientboundPacke
         return Some(p.to_wit());
     }
     if let Some(p) = any.downcast_ref::<pumpkin_protocol::bedrock::client::CLevelEvent>() {
+        return Some(p.to_wit());
+    }
+    if let Some(p) = any.downcast_ref::<pumpkin_protocol::bedrock::client::CCreakingHeartTrail>() {
         return Some(p.to_wit());
     }
     if let Some(p) = any.downcast_ref::<pumpkin_protocol::bedrock::client::CMobEffect>() {
