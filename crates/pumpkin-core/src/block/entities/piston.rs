@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::block_properties::{PistonHeadLikeProperties, PistonType};
@@ -42,10 +42,9 @@ pub struct PistonBlockEntity {
     pub facing: BlockDirection,
     pub current_progress: AtomicCell<f32>,
     pub last_progress: AtomicCell<f32>,
+    pub last_ticked: AtomicI64,
     pub extending: bool,
     pub source: bool,
-    /// Vanilla `lastTicked`: the game time of the last tick.
-    pub last_ticked: AtomicCell<i64>,
 }
 
 impl PistonBlockEntity {
@@ -65,9 +64,9 @@ impl PistonBlockEntity {
             facing,
             current_progress: 0.0.into(),
             last_progress: 0.0.into(),
+            last_ticked: AtomicI64::new(0),
             extending,
             source,
-            last_ticked: 0.into(),
         }
     }
 
@@ -397,6 +396,8 @@ impl PistonBlockEntity {
 
     pub fn finish(&self, world: &Arc<World>) {
         if self.last_progress.load() < 1.0 {
+            self.current_progress.store(1.0);
+            self.last_progress.store(1.0);
             let pos = self.position;
             world.remove_block_entity(&pos);
             if world.get_block(&pos) == &Block::MOVING_PISTON {
@@ -438,7 +439,8 @@ impl BlockEntity for PistonBlockEntity {
     }
 
     fn tick(&self, world: &Arc<World>) {
-        self.last_ticked.store(world.get_world_age());
+        self.last_ticked
+            .store(world.get_world_age(), Ordering::Relaxed);
         let current_progress = self.current_progress.load();
         self.last_progress.store(current_progress);
         if current_progress >= 1.0 {
@@ -505,9 +507,9 @@ impl BlockEntity for PistonBlockEntity {
             facing: data.direction,
             current_progress: data.progress.into(),
             last_progress: data.progress.into(),
+            last_ticked: AtomicI64::new(0),
             extending: data.extending,
             source: data.source,
-            last_ticked: 0.into(),
         }
     }
 
@@ -519,6 +521,12 @@ impl BlockEntity for PistonBlockEntity {
         let mut nbt = NbtCompound::new();
         self.data().write(&mut nbt);
         Some(nbt)
+    }
+
+    /// The client animates moving blocks from the piston block event, and an update packet
+    /// would restart that animation.
+    fn update_packet_nbt(&self) -> Option<NbtCompound> {
+        None
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

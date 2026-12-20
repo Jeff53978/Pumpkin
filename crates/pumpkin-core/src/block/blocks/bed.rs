@@ -27,8 +27,6 @@ use crate::entity::{Entity, EntityBase, player::Player};
 use crate::world::World;
 use pumpkin_data::HorizontalFacingExt;
 
-const STAND_UP_HEIGHT: f64 = 0.1;
-
 type BedProperties = pumpkin_data::block_properties::WhiteBedLikeProperties;
 
 const NO_SLEEP_IDS: &[u16] = &[
@@ -396,14 +394,16 @@ impl BedBlock {
 }
 
 impl BedBlock {
-    /// Where an entity stands after sleeping here and the yaw that looks back at the bed, from
-    /// vanilla `LivingEntity.stopSleeping`.
-    pub fn stand_up_position(
+    pub(crate) fn stand_up(
         entity: &Entity,
         world: &World,
         bed_pos: &BlockPos,
-        facing: BlockDirection,
-    ) -> (Vector3<f64>, f32) {
+        state_id: BlockStateId,
+    ) {
+        const STAND_UP_HEIGHT: f64 = 0.1;
+        let facing = BedProperties::from_state_id(state_id)
+            .facing
+            .to_block_direction();
         let stand_up = Self::find_stand_up_position(
             entity.entity_type,
             world,
@@ -414,7 +414,8 @@ impl BedBlock {
         .unwrap_or_else(|| bed_pos.up().to_f64().add_raw(0.0, STAND_UP_HEIGHT, 0.0));
         let look_direction = bed_pos.to_f64().sub(&stand_up).normalize();
         let yaw = wrap_degrees(look_direction.z.atan2(look_direction.x).to_degrees() as f32 - 90.0);
-        (stand_up, yaw)
+        entity.set_pos(stand_up);
+        entity.set_rotation(yaw, 0.0);
     }
 
     pub fn find_stand_up_position(
@@ -439,6 +440,14 @@ impl BedBlock {
                 || find_stand_up_position_at_offset(entity_type, world, pos, &offsets, false),
             )
         }
+    }
+
+    /// Vanilla `AbstractBedBlock.getSleepHeight`: the top of the bed's shape, if it has one.
+    pub(crate) fn get_sleep_height(state: &BlockState) -> Option<f64> {
+        state
+            .get_block_collision_shapes()
+            .map(|shape| shape.max.y)
+            .reduce(f64::max)
     }
 
     pub fn set_occupied(

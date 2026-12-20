@@ -299,13 +299,15 @@ impl Chunk {
             preserved_tags: Mutex::new(clone(&saved.preserved_tags)),
             structure_spawn_bounds: saved
                 .structure_spawn_bounds
-                .get()
-                .cloned()
-                .map_or(chunk.structure_spawn_bounds, std::sync::OnceLock::from),
+                .load_full()
+                .map_or(chunk.structure_spawn_bounds, |bounds| {
+                    arc_swap::ArcSwapOption::new(Some(bounds))
+                }),
             ..chunk
         }
     }
 
+    #[expect(clippy::too_many_lines)]
     pub fn upgrade_to_level_chunk(
         &mut self,
         dimension: &Dimension,
@@ -333,14 +335,15 @@ impl Chunk {
                 custom_data: Mutex::new(NbtCompound::new()),
                 sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
                 preserved_tags: Mutex::new(NbtCompound::new()),
-                structure_spawn_bounds: std::sync::OnceLock::new(),
+                structure_spawn_bounds: arc_swap::ArcSwapOption::empty(),
             })),
         ) {
             Self::Proto(proto) => proto,
             Self::Level(_) => panic!("Cannot upgrade a Level chunk"),
         };
 
-        let proto_chunk = *proto_chunk_box;
+        let mut proto_chunk = *proto_chunk_box;
+        proto_chunk.store_generation_metadata();
 
         let sections = Self::build_level_sections(&proto_chunk, dimension);
         let heightmaps = Self::build_level_heightmaps(&proto_chunk, dimension.min_y);
@@ -391,9 +394,12 @@ impl Chunk {
                             .map(|(k, col)| (*k, col.as_ref())),
                     ),
             );
-            std::sync::OnceLock::from(bounds)
+            arc_swap::ArcSwapOption::from(Some(Arc::new(crate::chunk::StructureSpawnBounds {
+                source: None,
+                bounds,
+            })))
         } else {
-            std::sync::OnceLock::new()
+            arc_swap::ArcSwapOption::empty()
         };
 
         let chunk = ChunkData {

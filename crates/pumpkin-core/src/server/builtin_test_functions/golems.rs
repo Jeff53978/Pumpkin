@@ -1,9 +1,14 @@
 use pumpkin_data::{
     Block,
     block_properties::{BedPart, BedProperties, HorizontalFacing, OakLeavesLikeProperties},
+    item::Item,
+    item_stack::ItemStack,
 };
 use pumpkin_gametest::{GameTestContext, GameTestResult};
-use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
+use pumpkin_util::{
+    GameMode, Hand,
+    math::{position::BlockPos, vector3::Vector3},
+};
 
 use crate::server::server_test_manager::server_world;
 
@@ -111,10 +116,20 @@ pub(super) async fn test_wither_pattern_spawns(test: GameTestContext) -> GameTes
     for pos in [base_pos, mid_pos, left_arm, right_arm] {
         test.set_block_default(&pos, &Block::SOUL_SAND).await?;
     }
-    for pos in [left_skull, right_skull, center_skull] {
+    for pos in [left_skull, right_skull] {
         test.set_block_default(&pos, &Block::WITHER_SKELETON_SKULL)
             .await?;
     }
+
+    let player = test
+        .spawn_simulated_player(
+            "WitherBuilder",
+            Vector3::new(2.5, 1.0, 0.5),
+            GameMode::Creative,
+        )
+        .await?;
+    player.set_held_item(Hand::Right, ItemStack::new(1, &Item::WITHER_SKELETON_SKULL))?;
+    player.use_block(&test.absolute_pos(&center_skull), Hand::Right)?;
 
     for pos in [
         base_pos,

@@ -508,7 +508,7 @@ pub(super) async fn test_waking_player_stands_next_to_the_bed(
         .await?;
     let player = find_player(&test, player.name())?;
     player.sleep(head);
-    player.wake_up();
+    player.stop_sleep_in_bed(false, true);
 
     let position = player.get_entity().pos.load();
     let floor = f64::from(test.absolute_pos(&foot).0.y);

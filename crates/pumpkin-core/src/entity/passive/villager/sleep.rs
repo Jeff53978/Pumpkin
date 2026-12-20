@@ -1,9 +1,7 @@
-use pumpkin_data::HorizontalFacingExt;
-use pumpkin_data::block_properties::WhiteBedLikeProperties;
+use pumpkin_data::Block;
 use pumpkin_data::entity::EntityPose;
 use pumpkin_data::tag::{Block as BlockTag, Taggable};
 use pumpkin_data::tracked_data;
-use pumpkin_data::{Block, BlockState};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 
@@ -30,7 +28,7 @@ impl VillagerEntity {
         if !block.has_tag(&BlockTag::MINECRAFT_BEDS) {
             return false;
         }
-        let Some(height) = get_sleep_height(state) else {
+        let Some(height) = BedBlock::get_sleep_height(state) else {
             return false;
         };
 
@@ -62,13 +60,7 @@ impl VillagerEntity {
             if block.has_tag(&BlockTag::MINECRAFT_BEDS) {
                 BedBlock::set_occupied(false, &world, block, &bed_pos, state_id);
 
-                let facing = WhiteBedLikeProperties::from_state_id(state_id)
-                    .facing
-                    .to_block_direction();
-                let (stand_up, yaw) =
-                    BedBlock::stand_up_position(self.get_entity(), &world, &bed_pos, facing);
-                self.get_entity().set_pos(stand_up);
-                self.get_entity().set_rotation(yaw, 0.0);
+                BedBlock::stand_up(self.get_entity(), &world, &bed_pos, state_id);
             }
         }
 
@@ -107,13 +99,6 @@ impl VillagerEntity {
         };
         let world = self.get_entity().world.load();
         let (block, state) = world.get_block_and_state(&bed_pos);
-        block.has_tag(&BlockTag::MINECRAFT_BEDS) && get_sleep_height(state).is_some()
+        block.has_tag(&BlockTag::MINECRAFT_BEDS) && BedBlock::get_sleep_height(state).is_some()
     }
-}
-
-fn get_sleep_height(state: &BlockState) -> Option<f64> {
-    state
-        .get_block_collision_shapes()
-        .map(|shape| shape.max.y)
-        .reduce(f64::max)
 }

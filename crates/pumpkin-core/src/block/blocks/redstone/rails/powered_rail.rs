@@ -24,7 +24,9 @@ use super::common::{
 };
 use super::{HorizontalFacingRailExt, RailProperties};
 
-#[pumpkin_block("minecraft:powered_rail")]
+/// Vanilla `PoweredRailBlock`, which backs both the powered rail and the activator rail. Power only
+/// travels along rails of the same block.
+#[pumpkin_block("minecraft:powered_rail", "minecraft:activator_rail")]
 pub struct PoweredRailBlock;
 
 impl BlockBehaviour for PoweredRailBlock {
@@ -104,6 +106,7 @@ impl PoweredRailBlock {
     fn is_powered_by_other_rails(
         &self,
         world: &World,
+        rail_block: &Block,
         pos: &BlockPos,
         state: &RailProperties,
         direction: bool,
@@ -179,6 +182,7 @@ impl PoweredRailBlock {
 
         if self.is_powered_at_position(
             world,
+            rail_block,
             &BlockPos::new(x, y, z),
             direction,
             distance,
@@ -190,6 +194,7 @@ impl PoweredRailBlock {
         check_down
             && self.is_powered_at_position(
                 world,
+                rail_block,
                 &BlockPos::new(x, y - 1, z),
                 direction,
                 distance,
@@ -200,13 +205,14 @@ impl PoweredRailBlock {
     fn is_powered_at_position(
         &self,
         world: &World,
+        rail_block: &Block,
         pos: &BlockPos,
         direction: bool,
         distance: u8,
         expected_shape: pumpkin_data::block_properties::RailShape,
     ) -> bool {
         let block = world.get_block(pos);
-        if *block != Block::POWERED_RAIL {
+        if block != rail_block {
             return false;
         }
 
@@ -246,7 +252,7 @@ impl PoweredRailBlock {
             return true;
         }
 
-        self.is_powered_by_other_rails(world, pos, &rail_props, direction, distance + 1)
+        self.is_powered_by_other_rails(world, rail_block, pos, &rail_props, direction, distance + 1)
     }
 
     fn update_powered_state(&self, world: &Arc<World>, block: &Block, pos: &BlockPos) {
@@ -255,8 +261,8 @@ impl PoweredRailBlock {
         let current_powered = rail_props.is_powered();
 
         let should_be_powered = block_receives_redstone_power(world, pos)
-            || self.is_powered_by_other_rails(world, pos, &rail_props, true, 0)
-            || self.is_powered_by_other_rails(world, pos, &rail_props, false, 0);
+            || self.is_powered_by_other_rails(world, block, pos, &rail_props, true, 0)
+            || self.is_powered_by_other_rails(world, block, pos, &rail_props, false, 0);
 
         if current_powered != should_be_powered {
             rail_props.set_powered(should_be_powered);

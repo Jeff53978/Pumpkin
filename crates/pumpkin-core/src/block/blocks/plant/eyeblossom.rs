@@ -4,6 +4,7 @@ use pumpkin_data::{
     Block, BlockId, BlockStateId,
     effect::StatusEffect,
     entity::EntityType,
+    particle::Particle,
     sound::{Sound, SoundCategory},
     tag::{self, Taggable},
 };
@@ -24,13 +25,28 @@ use crate::{
 
 const EYEBLOSSOM_XZ_RANGE: i32 = 3;
 const EYEBLOSSOM_Y_RANGE: i32 = 2;
-/// `particleColor` of `EyeblossomBlock.Type.OPEN` and `CLOSED`.
-const OPEN_PARTICLE_COLOR: i32 = 16_545_810;
-const CLOSED_PARTICLE_COLOR: i32 = 6_250_335;
 
 pub struct EyeblossomBlock;
 
 impl EyeblossomBlock {
+    pub(crate) fn spawn_transform_particle(world: &World, pos: &BlockPos, open: bool) {
+        let mut rng = rand::rng();
+        let center = pos.to_centered_f64();
+        let scale = 0.5 + rng.random::<f64>();
+        let offset = Vector3::new(
+            rng.random::<f64>() - 0.5,
+            rng.random::<f64>() + 1.0,
+            rng.random::<f64>() - 0.5,
+        );
+        let color = if open {
+            Particle::OPEN_EYEBLOSSOM_TRAIL_COLOR
+        } else {
+            Particle::CLOSED_EYEBLOSSOM_TRAIL_COLOR
+        };
+        let target = center + offset * scale;
+        world.spawn_trail_particle(center, target, color, (20.0 * scale) as i32, false);
+    }
+
     #[must_use]
     pub const fn bee_interaction_effect() -> pumpkin_data::potion::Effect {
         pumpkin_data::potion::Effect {
@@ -117,28 +133,6 @@ impl BlockBehaviour for EyeblossomBlock {
 
 impl PlantBlockBase for EyeblossomBlock {}
 
-/// Mirrors `EyeblossomBlock.Type.spawnTransformParticle`, colored by the new state.
-fn spawn_transform_particle(world: &World, pos: &BlockPos, open: bool, rng: &mut impl RngExt) {
-    let start = pos.to_centered_f64();
-    let lifetime = 0.5 + rng.random::<f64>();
-    let velocity = Vector3::new(
-        rng.random::<f64>() - 0.5,
-        rng.random::<f64>() + 1.0,
-        rng.random::<f64>() - 0.5,
-    );
-    let color = if open {
-        OPEN_PARTICLE_COLOR
-    } else {
-        CLOSED_PARTICLE_COLOR
-    };
-    world.spawn_trail_particle(
-        start,
-        start + velocity * lifetime,
-        color,
-        (20.0 * lifetime) as i32,
-    );
-}
-
 pub fn try_changing_state(world: &Arc<World>, current_block: &Block, pos: &BlockPos) -> bool {
     let is_open = current_block == &Block::OPEN_EYEBLOSSOM;
     let should_be_open = world.eyeblossom_open(pos).unwrap_or(is_open);
@@ -155,9 +149,9 @@ pub fn try_changing_state(world: &Arc<World>, current_block: &Block, pos: &Block
 
     world.set_block_state(pos, new_block.default_state.id, BlockFlags::NOTIFY_ALL);
 
-    let mut rng = rand::rng();
-    spawn_transform_particle(world, pos, !is_open, &mut rng);
+    EyeblossomBlock::spawn_transform_particle(world, pos, should_be_open);
 
+    let mut rng = rand::rng();
     for dx in -EYEBLOSSOM_XZ_RANGE..=EYEBLOSSOM_XZ_RANGE {
         for dy in -EYEBLOSSOM_Y_RANGE..=EYEBLOSSOM_Y_RANGE {
             for dz in -EYEBLOSSOM_XZ_RANGE..=EYEBLOSSOM_XZ_RANGE {
@@ -188,4 +182,71 @@ pub fn try_changing_state(world: &Arc<World>, current_block: &Block, pos: &Block
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::{EntityBase, ai::test_support};
+    use pumpkin_data::{
+        dimension::Dimension,
+        packet::{CURRENT_MC_VERSION, clientbound::play::LEVEL_PARTICLES},
+    };
+    use pumpkin_protocol::{
+        java::{client::play::CKeepAlive, packet_decoder::TCPNetworkDecoder},
+        ser::NetworkReadExt,
+    };
+    use pumpkin_world::chunk::ChunkData;
+
+    #[tokio::test]
+    async fn eyeblossom_particle_includes_trail_options() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let folder = tempfile::tempdir()?;
+        let server = test_support::server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let pos = BlockPos::new(8, 64, 8);
+        world
+            .level
+            .loaded_chunks
+            .insert(pos.chunk_position(), ChunkData::empty_sync(0, 0));
+        let (player, peer) = test_support::java_sound_recipient(&server, &world, "Recipient")?;
+        player.get_entity().set_pos(pos.to_centered_f64());
+        let (block, color) = if world.eyeblossom_open(&pos).ok_or("missing flower state")? {
+            (
+                &Block::CLOSED_EYEBLOSSOM,
+                Particle::OPEN_EYEBLOSSOM_TRAIL_COLOR,
+            )
+        } else {
+            (
+                &Block::OPEN_EYEBLOSSOM,
+                Particle::CLOSED_EYEBLOSSOM_TRAIL_COLOR,
+            )
+        };
+        assert!(try_changing_state(&world, block, &pos));
+        assert!(
+            player
+                .client
+                .java()
+                .ok_or("missing client")?
+                .try_send_packet(&CKeepAlive::new(1))
+        );
+        let mut decoder = TCPNetworkDecoder::new(tokio::io::BufReader::new(peer));
+        let packets =
+            test_support::read_java_packets_through_marker(&mut decoder, CURRENT_MC_VERSION, 1)
+                .await?;
+        let packet = packets
+            .iter()
+            .find(|p| p.id == LEVEL_PARTICLES.0)
+            .ok_or("missing particle")?;
+        let mut data = packet.payload.as_ref();
+        assert_eq!(data.get_var_int()?.0, i32::from(Particle::Trail.to_id()));
+        let target = Vector3::new(data.get_f64_be()?, data.get_f64_be()?, data.get_f64_be()?);
+        assert!(target.y > pos.to_centered_f64().y);
+        assert_eq!(data.get_i32_be()?, color);
+        assert!((10..30).contains(&data.get_var_int()?.0));
+        assert!(!data.get_bool()?);
+        assert!(!data.get_bool()?);
+        world.level.shutdown().await;
+        Ok(())
+    }
 }

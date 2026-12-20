@@ -489,9 +489,7 @@ impl CreakingHeartBlockEntity {
         world.emit_game_event_with_context(
             "entity_place",
             entity.pos.load(),
-            &GameEventContext {
-                source_entity: Some(creaking.as_ref()),
-            },
+            &GameEventContext::new(Some(creaking.as_ref()), None),
         );
         if !self.validate_spawn(world, creaking) {
             return;
@@ -745,7 +743,7 @@ impl CreakingHeartBlockEntity {
             } else {
                 (creaking, heart)
             };
-            world.spawn_trail_particle(source, target, color, rng.random_range(10..50));
+            world.spawn_trail_particle(source, target, color, rng.random_range(10..50), true);
         }
     }
 
@@ -986,6 +984,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn heart_neighbor_tick_dirties_the_home_chunk_on_queue_and_consumption()
     -> Result<(), Box<dyn std::error::Error>> {
         use pumpkin_data::block_properties::{Axis, PaleOakWoodLikeProperties};

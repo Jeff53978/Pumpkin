@@ -58,6 +58,8 @@ pub struct DedicatedServerOptions {
     /// Marks every existing overworld chunk as old terrain that new chunks blend into, then exits.
     #[arg(long = "blend-existing-chunks")]
     pub blend_existing_chunks: bool,
+    #[arg(long = "force-upgrade", alias = "forceUpgrade")]
+    pub force_upgrade: bool,
 }
 
 fn parse_dedicated_args(
@@ -77,7 +79,13 @@ fn parse_dedicated_args(
                     known.extend(args.next_if(|value| !value.starts_with('-')));
                 }
             }
-            "--init-settings" | "--initSettings" | "--blend-existing-chunks" => known.push(arg),
+            "--init-settings"
+            | "--initSettings"
+            | "--blend-existing-chunks"
+            | "--force-upgrade"
+            | "--forceUpgrade" => {
+                known.push(arg);
+            }
             _ => warn_unknown(&arg),
         }
     }
