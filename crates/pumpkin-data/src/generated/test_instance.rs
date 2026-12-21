@@ -39,6 +39,12 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:barrel_and_trapped_chest_store_items" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/barrel_and_trapped_chest_store_items.json"
         )),
+        "pumpkin:beacon_beam_blocked_by_stone" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/beacon_beam_blocked_by_stone.json"
+        )),
+        "pumpkin:beacon_counts_its_pyramid_and_holds_payment" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/beacon_counts_its_pyramid_and_holds_payment.json"
+        )),
         "pumpkin:birch_and_jungle_doors_redstone" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/birch_and_jungle_doors_redstone.json"
         )),
@@ -486,6 +492,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         "pumpkin:observer_sees_piston_pushed_block" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/observer_sees_piston_pushed_block.json"
         )),
+        "pumpkin:observer_sees_water_flow" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/observer_sees_water_flow.json"
+        )),
         "pumpkin:piglin_brute_attacks_wither_skeleton" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/piglin_brute_attacks_wither_skeleton.json"
         )),
@@ -536,6 +545,9 @@ pub fn get_test_instance_json(path: &str) -> Option<&'static str> {
         )),
         "pumpkin:piston_pushes_west_and_east" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/piston_pushes_west_and_east.json"
+        )),
+        "pumpkin:piston_refuses_thirteen_slime_blocks" => Some(include_str!(
+            "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/piston_refuses_thirteen_slime_blocks.json"
         )),
         "pumpkin:piston_retracts_in_the_tick_its_repeater_turns_off" => Some(include_str!(
             "../../../../assets/tests/datapacks/pumpkin-unit-test/data/pumpkin/test_instance/piston_retracts_in_the_tick_its_repeater_turns_off.json"
@@ -1083,6 +1095,8 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:bamboo_crimson_warped_doors_redstone",
         "pumpkin:ban_ip_rejects_simulated_players",
         "pumpkin:barrel_and_trapped_chest_store_items",
+        "pumpkin:beacon_beam_blocked_by_stone",
+        "pumpkin:beacon_counts_its_pyramid_and_holds_payment",
         "pumpkin:birch_and_jungle_doors_redstone",
         "pumpkin:blast_furnace_smelts_raw_iron",
         "pumpkin:block_tuning_and_invert",
@@ -1232,6 +1246,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:observer_chain_propagates_pulse",
         "pumpkin:observer_detects_redstone_lamp_state_change",
         "pumpkin:observer_sees_piston_pushed_block",
+        "pumpkin:observer_sees_water_flow",
         "pumpkin:piglin_brute_attacks_wither_skeleton",
         "pumpkin:piglin_parity",
         "pumpkin:piston_and_sticky_piston",
@@ -1249,6 +1264,7 @@ pub const fn all_test_instance_names() -> &'static [&'static str] {
         "pumpkin:piston_pushes_twelve_blocks",
         "pumpkin:piston_pushes_upward_and_retracts",
         "pumpkin:piston_pushes_west_and_east",
+        "pumpkin:piston_refuses_thirteen_slime_blocks",
         "pumpkin:piston_retracts_in_the_tick_its_repeater_turns_off",
         "pumpkin:polar_bear_cub_defense_and_target_lifecycle",
         "pumpkin:polished_blackstone_button_20_tick_pulse",

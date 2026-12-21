@@ -410,3 +410,73 @@ pub(super) async fn test_observer_sees_piston_pushed_block(
         .then_succeed();
     Ok(())
 }
+
+/// Vanilla `FlowingFluid.spreadTo` sets the block with flags 3, so the shape update reaches an
+/// observer facing the spot the water flows into.
+pub(super) async fn test_observer_sees_water_flow(test: GameTestContext) -> GameTestResult<()> {
+    test.set_dimensions(8, 3, 3).await?;
+    test.build_floor(8, 3, &Block::STONE).await?;
+    for glass in [(0, 1), (1, 0), (1, 2), (2, 0), (2, 2)] {
+        test.set_block_default(&BlockPos::new(glass.0, 1, glass.1), &Block::GLASS)
+            .await?;
+    }
+    let mut observer_props = ObserverLikeProperties::default(&Block::OBSERVER);
+    observer_props.facing = Facing::West;
+    test.set_block(
+        &BlockPos::new(3, 1, 1),
+        observer_props.to_state_id(&Block::OBSERVER),
+    )
+    .await?;
+    test.set_block(
+        &BlockPos::new(4, 1, 1),
+        piston_state(&Block::PISTON, Facing::East),
+    )
+    .await?;
+    test.set_block_default(&BlockPos::new(5, 1, 1), &Block::DIAMOND_BLOCK)
+        .await?;
+    test.set_block_default(&BlockPos::new(1, 1, 1), &Block::WATER)
+        .await?;
+
+    test.start_sequence()
+        .then_idle(30)
+        .then_execute(move |test| async move {
+            test.assert_block_present(&BlockPos::new(6, 1, 1), &Block::DIAMOND_BLOCK)
+                .await
+        })
+        .then_succeed();
+    Ok(())
+}
+
+/// Vanilla `PistonStructureResolver`: thirteen connected slime blocks are one more than a piston
+/// can push, so it stays retracted and nothing moves.
+pub(super) async fn test_piston_refuses_thirteen_slime_blocks(
+    test: GameTestContext,
+) -> GameTestResult<()> {
+    test.set_dimensions(5, 16, 3).await?;
+    test.build_floor(5, 3, &Block::STONE).await?;
+    test.set_block(
+        &BlockPos::new(1, 1, 1),
+        piston_state(&Block::STICKY_PISTON, Facing::East),
+    )
+    .await?;
+    for y in 1..=13 {
+        test.set_block_default(&BlockPos::new(2, y, 1), &Block::SLIME_BLOCK)
+            .await?;
+    }
+    test.set_block_default(&BlockPos::new(0, 1, 1), &Block::REDSTONE_BLOCK)
+        .await?;
+
+    test.start_sequence()
+        .then_idle(10)
+        .then_execute(move |test| async move {
+            for y in 1..=13 {
+                test.assert_block_present(&BlockPos::new(2, y, 1), &Block::SLIME_BLOCK)
+                    .await?;
+                test.assert_block_present(&BlockPos::new(3, y, 1), &Block::AIR)
+                    .await?;
+            }
+            Ok(())
+        })
+        .then_succeed();
+    Ok(())
+}

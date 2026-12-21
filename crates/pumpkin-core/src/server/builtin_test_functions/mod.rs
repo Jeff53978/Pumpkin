@@ -1,4 +1,5 @@
 mod allay_interaction;
+mod beacon;
 mod block_tuning_and_invert;
 mod brewing_stand;
 mod bubble_columns;
@@ -187,6 +188,8 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:tnt_redstone_ignites", containers_and_commands::test_tnt_redstone_ignites);
         register_test_function("pumpkin:furnace_ignites_and_smelts", furnace_smelting::test_furnace_ignites_and_smelts);
         register_test_function("pumpkin:furnace_returns_empty_bucket_from_lava_bucket_fuel", furnace_smelting::test_furnace_returns_empty_bucket_from_lava_bucket_fuel);
+        register_test_function("pumpkin:beacon_counts_its_pyramid_and_holds_payment", beacon::test_beacon_counts_its_pyramid_and_holds_payment);
+        register_test_function("pumpkin:beacon_beam_blocked_by_stone", beacon::test_beacon_beam_blocked_by_stone);
         register_test_function("pumpkin:brewing_returns_glass_bottle_from_dragon_breath", brewing_stand::test_brewing_returns_glass_bottle_from_dragon_breath);
         register_test_function("pumpkin:powered_rail_propagation", rails::test_powered_rail_propagation);
         register_test_function("pumpkin:piston_lifts_minecart_on_rail", rails::test_piston_lifts_minecart_on_rail);
@@ -299,6 +302,8 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:sticky_piston_redstone_block_powers_lamp", pistons_extended::test_piston_pushes_redstone_block_powers_lamp);
         register_test_function("pumpkin:sticky_piston_pulls_redstone_block_cuts_power", pistons_extended::test_sticky_piston_pulls_redstone_block_cuts_power);
         register_test_function("pumpkin:observer_sees_piston_pushed_block", pistons_extended::test_observer_sees_piston_pushed_block);
+        register_test_function("pumpkin:observer_sees_water_flow", pistons_extended::test_observer_sees_water_flow);
+        register_test_function("pumpkin:piston_refuses_thirteen_slime_blocks", pistons_extended::test_piston_refuses_thirteen_slime_blocks);
 
         // dispensers_and_droppers_extended
         register_test_function("pumpkin:dispenser_lava_bucket_places_and_picks_up", dispensers_and_droppers_extended::test_dispenser_lava_bucket_place_and_pickup);
