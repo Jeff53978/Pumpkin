@@ -53,6 +53,16 @@ impl DatapackManager {
         };
         let empty = NbtCompound::new();
         let attributes = root.get_compound("attributes").unwrap_or(&empty);
+        let dimension = match with_height(dimension.clone(), &root) {
+            Ok(resized) => resized,
+            Err(key) => {
+                error!(
+                    "Invalid {key} in dimension_type {}",
+                    dimension.minecraft_name
+                );
+                dimension
+            }
+        };
         // TODO: vanilla refuses to start when a datapack fails to load instead of keeping the built-in type.
         match with_attributes(dimension.clone(), attributes) {
             Ok(resolved) => resolved,
@@ -65,6 +75,32 @@ impl DatapackManager {
             }
         }
     }
+}
+
+/// Vanilla `DimensionType` height fields: `min_y` and `height` in multiples of 16, the build
+/// range at most 4064 blocks between -2032 and 2031, and `logical_height` within it.
+fn with_height(mut dimension: Dimension, root: &NbtCompound) -> Result<Dimension, &'static str> {
+    const MIN_Y: i32 = -2032;
+    const MAX_HEIGHT: i32 = 4064;
+    let min_y = root.get_int("min_y").unwrap_or(dimension.min_y);
+    let height = root.get_int("height").unwrap_or(dimension.height);
+    let logical_height = root
+        .get_int("logical_height")
+        .unwrap_or(dimension.logical_height);
+    if min_y % 16 != 0 || min_y < MIN_Y {
+        return Err("min_y");
+    }
+    if height < 16 || height % 16 != 0 || height > MAX_HEIGHT || min_y + height > MIN_Y + MAX_HEIGHT
+    {
+        return Err("height");
+    }
+    if logical_height < 0 || logical_height > height {
+        return Err("logical_height");
+    }
+    dimension.min_y = min_y;
+    dimension.height = height;
+    dimension.logical_height = logical_height;
+    Ok(dimension)
 }
 
 fn with_attributes(
