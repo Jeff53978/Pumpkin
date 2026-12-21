@@ -64,7 +64,60 @@ fn refresh_heightmaps(chunk: &crate::chunk::ChunkData) {
     crate::lighting::SkyLightHeightMigration::discard_persisted(chunk);
 }
 
+/// A chunk saved under a lower build limit ends below the top of the dimension. Vanilla reads it
+/// with the dimension's section count and leaves the sections it lacks empty, so they are added
+/// here as air under open sky. Without them nothing above the old limit can be placed or saved.
+fn pad_to_dimension(
+    chunk: Arc<crate::chunk::ChunkData>,
+    level: &Level,
+) -> Arc<crate::chunk::ChunkData> {
+    let world_gen = level.world_gen.load();
+    let dimension = world_gen.dimension();
+    let wanted = usize::try_from(dimension.height / 16).unwrap_or(0);
+    if chunk.section.min_y != dimension.min_y || chunk.section.count >= wanted {
+        return chunk;
+    }
+    let mut data = match Arc::try_unwrap(chunk) {
+        Ok(data) => data,
+        Err(shared) => return shared,
+    };
+    let section = std::mem::replace(
+        &mut data.section,
+        crate::chunk::ChunkSections::new(0, dimension.min_y),
+    );
+    let mut blocks = section
+        .block_sections
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .into_vec();
+    let mut biomes = section
+        .biome_sections
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .into_vec();
+    blocks.resize(wanted, crate::chunk::palette::BlockPalette::default());
+    let top_biomes = biomes.last().cloned().unwrap_or_default();
+    biomes.resize(wanted, top_biomes);
+    data.section = crate::chunk::ChunkSections::from_palettes(
+        blocks.into_boxed_slice(),
+        biomes.into_boxed_slice(),
+        dimension.min_y,
+    );
+    let light = data
+        .light_engine
+        .get_mut()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sky = std::mem::take(&mut light.sky_light).into_vec();
+    sky.resize(wanted, LightContainer::new_empty(15));
+    light.sky_light = sky.into_boxed_slice();
+    let mut block = std::mem::take(&mut light.block_light).into_vec();
+    block.resize(wanted, LightContainer::new_empty(0));
+    light.block_light = block.into_boxed_slice();
+    Arc::new(data)
+}
+
 fn process_loaded_chunk(chunk: Arc<crate::chunk::ChunkData>, level: &Level) -> Chunk {
+    let chunk = pad_to_dimension(chunk, level);
     let pos = ChunkPos::new(chunk.x, chunk.z);
     let needs_relight = needs_relighting(&chunk, level.lighting_config);
     if chunk.status == ChunkStatus::Full && !needs_relight {

@@ -772,27 +772,19 @@ impl ChunkData {
             min_y,
         };
 
-        let heightmaps = root_tag.get_compound("Heightmaps").map_or(
-            ChunkHeightmaps {
-                world_surface: None,
-                motion_blocking: None,
-                motion_blocking_no_leaves: None,
-            },
-            // A heightmap of the wrong length is dropped rather than stored:
-            // every reader indexes it by column and would run off the end.
-            |h_compound| ChunkHeightmaps {
-                world_surface: h_compound
-                    .get_long_array("WORLD_SURFACE")
-                    .filter(|a| a.len() == ChunkHeightmaps::LONGS)
-                    .map(|a| a.to_vec().into_boxed_slice()),
-                motion_blocking: h_compound
-                    .get_long_array("MOTION_BLOCKING")
-                    .filter(|a| a.len() == ChunkHeightmaps::LONGS)
-                    .map(|a| a.to_vec().into_boxed_slice()),
-                motion_blocking_no_leaves: h_compound
-                    .get_long_array("MOTION_BLOCKING_NO_LEAVES")
-                    .filter(|a| a.len() == ChunkHeightmaps::LONGS)
-                    .map(|a| a.to_vec().into_boxed_slice()),
+        let heightmaps = root_tag.get_compound("Heightmaps").map_or_else(
+            ChunkHeightmaps::default,
+            |h_compound| {
+                let array = |name| {
+                    h_compound
+                        .get_long_array(name)
+                        .map(|a| a.to_vec().into_boxed_slice())
+                };
+                ChunkHeightmaps::from_arrays(
+                    array("WORLD_SURFACE"),
+                    array("MOTION_BLOCKING"),
+                    array("MOTION_BLOCKING_NO_LEAVES"),
+                )
             },
         );
         let mut block_ticks = Vec::new();
@@ -1173,15 +1165,15 @@ impl ChunkData {
         let ws = heightmap_lock
             .world_surface
             .as_deref()
-            .filter(|a| a.len() == ChunkHeightmaps::LONGS);
+            .filter(|a| a.len() == heightmap_lock.longs());
         let mb = heightmap_lock
             .motion_blocking
             .as_deref()
-            .filter(|a| a.len() == ChunkHeightmaps::LONGS);
+            .filter(|a| a.len() == heightmap_lock.longs());
         let mbnl = heightmap_lock
             .motion_blocking_no_leaves
             .as_deref()
-            .filter(|a| a.len() == ChunkHeightmaps::LONGS);
+            .filter(|a| a.len() == heightmap_lock.longs());
         let has_custom = !custom_data.is_empty();
         let has_preserved = !preserved_tags.is_empty();
 
@@ -1506,14 +1498,12 @@ impl ChunkData {
                         "Invalid heightmap long count {long_count}"
                     )));
                 }
-                if long_count == ChunkHeightmaps::LONGS
-                    && matches!(
-                        kind,
-                        PUMP_HEIGHTMAP_WORLD_SURFACE
-                            | PUMP_HEIGHTMAP_MOTION_BLOCKING
-                            | PUMP_HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES
-                    )
-                {
+                if matches!(
+                    kind,
+                    PUMP_HEIGHTMAP_WORLD_SURFACE
+                        | PUMP_HEIGHTMAP_MOTION_BLOCKING
+                        | PUMP_HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES
+                ) {
                     let mut hm = Vec::with_capacity(long_count);
                     for _ in 0..long_count {
                         hm.push(buf.get_i64());
@@ -1531,11 +1521,7 @@ impl ChunkData {
                     buf.advance(long_count * 8);
                 }
             }
-            ChunkHeightmaps {
-                world_surface,
-                motion_blocking,
-                motion_blocking_no_leaves,
-            }
+            ChunkHeightmaps::from_arrays(world_surface, motion_blocking, motion_blocking_no_leaves)
         } else {
             let read_heightmap =
                 |buf: &mut &[u8], present: bool| -> Result<Option<Box<[i64]>>, ChunkParsingError> {
@@ -1558,6 +1544,7 @@ impl ChunkData {
                 world_surface: read_heightmap(&mut buf, (flags & (1 << 1)) != 0)?,
                 motion_blocking: read_heightmap(&mut buf, (flags & (1 << 2)) != 0)?,
                 motion_blocking_no_leaves: read_heightmap(&mut buf, (flags & (1 << 3)) != 0)?,
+                bits: ChunkHeightmaps::DEFAULT_BITS,
             }
         };
 

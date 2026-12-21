@@ -381,37 +381,104 @@ pub struct ChunkHeightmaps {
     pub world_surface: Option<Box<[i64]>>,
     pub motion_blocking: Option<Box<[i64]>>,
     pub motion_blocking_no_leaves: Option<Box<[i64]>>,
+    /// Bits per column, `Mth.ceillog2(height + 1)` in vanilla `Heightmap`.
+    pub bits: u32,
 }
 
 impl ChunkHeightmaps {
-    /// Longs a heightmap occupies: 256 columns of 9 bits, 7 columns per long.
+    /// Longs a heightmap occupies in a 384 block tall dimension: 256 columns of 9 bits, 7 per long.
     pub const LONGS: usize = 37;
+    /// Bits per column in a 384 block tall dimension.
+    pub const DEFAULT_BITS: u32 = 9;
+
+    /// Empty heightmaps sized for a dimension `height` blocks tall.
+    #[must_use]
+    pub const fn for_height(height: i32) -> Self {
+        Self {
+            world_surface: None,
+            motion_blocking: None,
+            motion_blocking_no_leaves: None,
+            bits: Self::bits_for_height(height),
+        }
+    }
+
+    /// Vanilla `Mth.ceillog2(height + 1)`: enough bits for every value from 0 to `height`.
+    #[must_use]
+    pub const fn bits_for_height(height: i32) -> u32 {
+        let height = if height < 1 { 1 } else { height };
+        u32::BITS - (height as u32).leading_zeros()
+    }
+
+    /// Longs one heightmap of `bits` per column occupies. Values never span two longs.
+    #[must_use]
+    pub const fn longs_for_bits(bits: u32) -> usize {
+        let per_long = (u64::BITS / bits) as usize;
+        256usize.div_ceil(per_long)
+    }
+
+    /// Longs each heightmap of this set occupies.
+    #[must_use]
+    pub const fn longs(&self) -> usize {
+        Self::longs_for_bits(self.bits)
+    }
+
+    /// Builds heightmaps from stored long arrays, taking the column width from their length.
+    /// An array whose length fits no supported width, or differs from the others, is dropped:
+    /// every reader indexes it by column and would run off the end.
+    #[must_use]
+    pub fn from_arrays(
+        world_surface: Option<Box<[i64]>>,
+        motion_blocking: Option<Box<[i64]>>,
+        motion_blocking_no_leaves: Option<Box<[i64]>>,
+    ) -> Self {
+        let bits_of = |len: usize| {
+            (Self::DEFAULT_BITS..=Self::bits_for_height(MAX_CHUNK_SECTIONS as i32 * 16))
+                .find(|&bits| Self::longs_for_bits(bits) == len)
+        };
+        let bits = [&world_surface, &motion_blocking, &motion_blocking_no_leaves]
+            .into_iter()
+            .flatten()
+            .find_map(|array| bits_of(array.len()))
+            .unwrap_or(Self::DEFAULT_BITS);
+        let keep = |array: Option<Box<[i64]>>| {
+            array.filter(|array| array.len() == Self::longs_for_bits(bits))
+        };
+        Self {
+            world_surface: keep(world_surface),
+            motion_blocking: keep(motion_blocking),
+            motion_blocking_no_leaves: keep(motion_blocking_no_leaves),
+            bits,
+        }
+    }
 
     pub fn set(&mut self, heightmap: ChunkHeightmapType, x: i32, z: i32, height: i32, min_y: i32) {
+        let bits = self.bits;
+        let longs = self.longs();
         let data = match heightmap {
             ChunkHeightmapType::WorldSurface => &mut self.world_surface,
             ChunkHeightmapType::MotionBlocking => &mut self.motion_blocking,
             ChunkHeightmapType::MotionBlockingNoLeaves => &mut self.motion_blocking_no_leaves,
         };
 
-        let data = data.get_or_insert_with(|| vec![0; Self::LONGS].into_boxed_slice());
+        let data = data.get_or_insert_with(|| vec![0; longs].into_boxed_slice());
 
         let local_x = (x & 15) as usize;
         let local_z = (z & 15) as usize;
         let column_idx = local_z * 16 + local_x;
 
         // In Minecraft 1.16+, height is stored as (y - min_y + 1). 0 means below min_y.
-        // It uses 9 bits per value, packed such that they do not cross u64 boundaries.
-        // 64 / 9 = 7 values per u64.
+        // Values are packed so that they do not cross u64 boundaries.
         let val = (height - min_y + 1).max(0) as u64;
 
-        let array_idx = column_idx / 7;
-        let shift = (column_idx % 7) * 9;
+        let per_long = (u64::BITS / bits) as usize;
+        let array_idx = column_idx / per_long;
+        let shift = (column_idx % per_long) * bits as usize;
+        let value_mask = (1u64 << bits) - 1;
 
-        let mask = 0x1FFu64 << shift;
+        let mask = value_mask << shift;
 
         let mut current = data[array_idx] as u64;
-        current = (current & !mask) | ((val & 0x1FF) << shift);
+        current = (current & !mask) | ((val & value_mask) << shift);
         data[array_idx] = current as i64;
     }
 
@@ -431,24 +498,27 @@ impl ChunkHeightmaps {
         let local_z = (z & 15) as usize;
         let column_idx = local_z * 16 + local_x;
 
-        let array_idx = column_idx / 7;
-        let shift = (column_idx % 7) * 9;
+        let per_long = (u64::BITS / self.bits) as usize;
+        let array_idx = column_idx / per_long;
+        let shift = (column_idx % per_long) * self.bits as usize;
 
         let current = data[array_idx] as u64;
-        let val = (current >> shift) & 0x1FF;
+        let val = (current >> shift) & ((1u64 << self.bits) - 1);
 
         (val as i32) + min_y - 1
     }
 
-    /// Whether both hold the same height in every column of every map. A missing map
-    /// reads as all columns empty, so it equals an all-empty one.
+    /// Whether both hold the same height in every column of every map, at the same column
+    /// width. A missing map reads as all columns empty, so it equals an all-empty one.
     #[must_use]
     pub fn same_columns(&self, other: &Self, min_y: i32) -> bool {
-        ChunkHeightmapType::ALL.iter().all(|&hm_type| {
-            (0..16).all(|x| {
-                (0..16).all(|z| self.get(hm_type, x, z, min_y) == other.get(hm_type, x, z, min_y))
+        self.bits == other.bits
+            && ChunkHeightmapType::ALL.iter().all(|&hm_type| {
+                (0..16).all(|x| {
+                    (0..16)
+                        .all(|z| self.get(hm_type, x, z, min_y) == other.get(hm_type, x, z, min_y))
+                })
             })
-        })
     }
 
     /// Applies a block change to every heightmap in a single downward walk.
@@ -516,11 +586,7 @@ impl ChunkHeightmaps {
 /// The Heightmap for a completely empty chunk
 impl Default for ChunkHeightmaps {
     fn default() -> Self {
-        Self {
-            motion_blocking: None,
-            motion_blocking_no_leaves: None,
-            world_surface: None,
-        }
+        Self::for_height(384)
     }
 }
 
@@ -1157,7 +1223,7 @@ impl ChunkData {
 
     /// Rebuilds every heightmap from the blocks.
     pub fn calculate_heightmap(&self) -> ChunkHeightmaps {
-        let mut heightmaps = ChunkHeightmaps::default();
+        let mut heightmaps = ChunkHeightmaps::for_height(self.section.count as i32 * 16);
         self.scan_heightmap_columns(
             &mut heightmaps,
             (0..16).flat_map(|x| (0..16).map(move |z| (x, z))),

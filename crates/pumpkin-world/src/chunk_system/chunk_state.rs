@@ -254,7 +254,7 @@ impl Chunk {
     }
 
     fn build_level_heightmaps(proto_chunk: &ProtoChunk, min_y: i32) -> ChunkHeightmaps {
-        let mut heightmaps = ChunkHeightmaps::default();
+        let mut heightmaps = ChunkHeightmaps::for_height(i32::from(proto_chunk.height()));
         for x in 0..16 {
             for z in 0..16 {
                 let source_index = x * 16 + z;
