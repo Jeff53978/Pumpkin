@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "pumpkin-plugin-api"
-version = "0.3.0+26.4-26.70"
+version = "0.3.0+26.4.1-26.70"
 dependencies = [
  "postcard",
  "serde_json",
@@ -771,7 +771,7 @@ dependencies = [
  "crc32fast",
  "libc",
  "miniz_oxide",
- "pumpkin-plugin-api 0.3.0+26.4-26.70",
+ "pumpkin-plugin-api 0.3.0+26.4.1-26.70",
  "pumpkin-plugin-utils",
  "serde",
  "serde_json",

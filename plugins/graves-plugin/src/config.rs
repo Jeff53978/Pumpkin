@@ -464,7 +464,7 @@ impl Default for Ui {
                 Icon::new(
                     "minecraft:ender_pearl",
                     &[
-                        "<#a52dfa><lang:'text.graves.gui.teleport'>",
+                        "<#ff69b4><lang:'text.graves.gui.teleport'>",
                         "<white><lang:'text.graves.gui.cost'> <#cfcfcf>${cost}",
                     ],
                 ),

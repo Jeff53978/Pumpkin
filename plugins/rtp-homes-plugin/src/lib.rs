@@ -1,5 +1,5 @@
 //! Homes and random teleport as the survival server's fiw-warp mod does them, teleport requests
-//! as its flamex-tpa mod does them, and the combat timer both share.
+//! as the old tpa mod did them, and the combat timer both share.
 //!
 //! The random teleport searches over several ticks while its countdown runs: it asks the server
 //! to load candidate chunks and only reads blocks once a chunk is loaded, so the tick never waits
@@ -41,16 +41,13 @@ use tracing::{info, warn};
 
 const PLUGIN_NAME: &str = "pumpkin-rtp-homes";
 const TICKS_PER_SECOND: u64 = 20;
-/// `#8c2dc7`, the network's accent colour.
-const ACCENT_COLOR: u32 = 9_186_759;
+/// `#ff69b4`, the theme colour.
+const ACCENT_COLOR: u32 = 0xFF_69_B4;
 /// fiw-warp `TeleportManager.MOVE_THRESHOLD_SQ`.
 const MOVE_THRESHOLD_SQ: f64 = 1.0E-4;
 const COLUMNS_PER_CHUNK: u32 = 12;
 const HOME_NAME_MAX: usize = 32;
 const MENU_SIZE: u32 = 27;
-/// Roles whose glyph flamex-tpa puts in front of a request.
-const OWNER_ROLE: &str = "pumpkin-roles:role.owner";
-const ADMIN_ROLE: &str = "pumpkin-roles:role.admin";
 
 // ---------------------------------------------------------------------------------------------
 // Config
@@ -222,7 +219,7 @@ impl Config {
         self.rtp.chunk_timeout_ticks = self.rtp.chunk_timeout_ticks.clamp(20, 2400);
         // The menu has room for two homes, like fiw-warp's.
         self.max_homes = self.max_homes.clamp(1, 2);
-        // The limits flamex-tpa applies to its own config.
+        // The limits of the old tpa mod.
         self.tpa.request_expiry_seconds = self.tpa.request_expiry_seconds.clamp(1, 3600);
         self.tpa.cooldown_seconds = self.tpa.cooldown_seconds.min(86_400);
         self.tpa.countdown_seconds = self.tpa.countdown_seconds.clamp(1, 30);
@@ -369,7 +366,7 @@ struct TpaRequest {
     expires: u64,
 }
 
-/// A flamex-tpa countdown, keyed by the requester.
+/// A tpa countdown, keyed by the requester.
 struct TpaCountdown {
     uuid: Uuid,
     target: Uuid,
@@ -1143,7 +1140,7 @@ async fn open_home_menu(shared: &Shared, player: &Player, delete: bool) -> bool 
         let bed = if delete {
             "minecraft:red_bed"
         } else {
-            "minecraft:purple_bed"
+            "minecraft:pink_bed"
         };
         let item = ItemStack::new(bed, 1);
         item.set_custom_name(Some(TextComponent::text(name).italic(false)))
@@ -1273,7 +1270,7 @@ fn portal_burst(world: &World, position: Position) {
     );
 }
 
-/// `Teleporter.warmupEffect`; flamex-tpa uses the same burst.
+/// `Teleporter.warmupEffect`; the old tpa mod used the same burst.
 fn warmup_effect(player: &Player) {
     teleport_particles(
         &player.get_world(),
@@ -1283,7 +1280,7 @@ fn warmup_effect(player: &Player) {
     );
 }
 
-/// flamex-tpa `spawnTeleportParticles`.
+/// the old tpa mod `spawnTeleportParticles`.
 fn teleport_particles(world: &World, position: Position, particle: Particle, count: i32) {
     world.spawn_particle(
         particle,
@@ -1295,7 +1292,7 @@ fn teleport_particles(world: &World, position: Position, particle: Particle, cou
 }
 
 // ---------------------------------------------------------------------------------------------
-// flamex-tpa: teleport requests
+// Teleport requests
 // ---------------------------------------------------------------------------------------------
 
 async fn send_request(shared: &Shared, config: &Config, sender: &Player, target: &Player) -> bool {
@@ -1379,16 +1376,8 @@ async fn send_request(shared: &Shared, config: &Config, sender: &Player, target:
         NamedColor::Green,
     );
 
-    // `playerLine`: role glyph, name, separator, message.
-    let glyph = if sender.has_permission(OWNER_ROLE.to_string()).await {
-        "\u{e004} "
-    } else if sender.has_permission(ADMIN_ROLE.to_string()).await {
-        "\u{e005} "
-    } else {
-        ""
-    };
-    let line = TextComponent::text(glyph)
-        .add_child(colored(&sender_name, NamedColor::White))
+    // `playerLine`: name, separator, message.
+    let line = colored(&sender_name, NamedColor::White)
         .add_child(colored(" » ", NamedColor::DarkGray))
         .add_child(colored("wants to teleport to you.", NamedColor::White));
     target.send_system_message(line, false);
@@ -1549,7 +1538,7 @@ fn cancel_request(shared: &Shared, server: &Server, sender: &Player) -> bool {
     true
 }
 
-/// flamex-tpa `expire`; the request is already removed.
+/// the old tpa mod `expire`; the request is already removed.
 fn expire(server: &Server, request: &TpaRequest) {
     if let Some(requester) = find_player(server, request.requester) {
         tell(
@@ -1567,13 +1556,13 @@ fn expire(server: &Server, request: &TpaRequest) {
     }
 }
 
-/// flamex-tpa `showCountdown`.
+/// the old tpa mod `showCountdown`.
 fn show_tpa_countdown(player: &Player, target_name: &str, seconds: u64) {
     player.show_actionbar(countdown_text(target_name, seconds));
     player.play_sound(Sound::UiButtonClick, SoundCategory::Master, 0.7, 1.0);
 }
 
-/// flamex-tpa `completeTeleport`.
+/// the old tpa mod `completeTeleport`.
 async fn complete_tpa(requester: &Player, target: &Player) {
     teleport_particles(
         &requester.get_world(),
@@ -1689,7 +1678,7 @@ impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
         let Ok(event) = event_ref.get() else {
             return;
         };
-        // flamex-tpa `resetCombatTimer`.
+        // the old tpa mod `resetCombatTimer`.
         clear_actionbar(&event.player);
         let (_, id) = uuid_key(&event.player);
         self.0.state().combat.remove(&id);
@@ -1713,7 +1702,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
         state.combat.remove(&id);
         state.open_menus.remove(&id);
 
-        // flamex-tpa `onDisconnect`.
+        // the old tpa mod `onDisconnect`.
         let mut messages = Vec::new();
         if let Some(sent) = state.remove_request(&id) {
             messages.push((
@@ -1958,7 +1947,7 @@ async fn complete_teleport(
     );
 }
 
-/// flamex-tpa's tick: request expiry, cooldowns and countdowns.
+/// The tpa tick: request expiry, cooldowns and countdowns.
 fn tick_tpa(state: &mut State, server: &Server, deferred: &mut Vec<Deferred>) {
     let tick = state.tick;
     let expired: Vec<String> = state
@@ -1984,7 +1973,7 @@ fn tick_tpa(state: &mut State, server: &Server, deferred: &mut Vec<Deferred>) {
             continue;
         };
         let Some(target) = find_player(server, countdown.target) else {
-            // flamex-tpa `cancelTeleport`.
+            // the old tpa mod `cancelTeleport`.
             if let Some(removed) = state.teleports.remove(&id) {
                 tell(
                     &requester,

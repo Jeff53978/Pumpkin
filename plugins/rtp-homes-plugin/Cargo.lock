@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "pumpkin-plugin-api"
-version = "0.3.0+26.4-26.70"
+version = "0.3.0+26.4.1-26.70"
 dependencies = [
  "postcard",
  "serde_json",
