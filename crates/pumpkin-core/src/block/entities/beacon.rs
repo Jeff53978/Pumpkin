@@ -119,6 +119,19 @@ impl BeaconBlockEntity {
         true
     }
 
+    /// Vanilla `BeaconBlockEntity.tick`: the beam stops at the first block that blocks all light,
+    /// except bedrock, and a beacon without a beam gives no effects.
+    fn beam_reaches_sky(&self, world: &World) -> bool {
+        let top = world.dimension.min_y + world.dimension.height;
+        let x = self.position.0.x;
+        let z = self.position.0.z;
+        (self.position.0.y + 1..top).all(|y| {
+            let pos = BlockPos::new(x, y, z);
+            let state = world.get_block_state(&pos);
+            state.opacity < 15 || world.get_block(&pos) == &pumpkin_data::Block::BEDROCK
+        })
+    }
+
     pub fn update_base(&self, world: &Arc<World>) -> i32 {
         let x = self.position.0.x;
         let y = self.position.0.y;
@@ -342,8 +355,9 @@ impl BlockEntity for BeaconBlockEntity {
     }
 
     fn tick(&self, world: &Arc<World>) {
-        // Check properties every 80 ticks matching Java
-        if world.get_time_of_day() % 80 == 0 {
+        // Vanilla `BeaconBlockEntity.tick` checks on the game time, which keeps running when
+        // the daylight cycle is off.
+        if world.get_world_age() % 80 == 0 && self.beam_reaches_sky(world) {
             let levels = self.update_base(world);
             self.levels.store(levels, Ordering::Relaxed);
 
@@ -405,6 +419,10 @@ impl BlockEntity for BeaconBlockEntity {
             self.secondary_effect.load(Ordering::Relaxed),
             name,
         ))
+    }
+
+    fn get_inventory(self: Arc<Self>) -> Option<Arc<dyn Inventory>> {
+        Some(self)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
