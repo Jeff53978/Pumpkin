@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -52,6 +52,8 @@ const HISTORY_LINES: usize = 40;
 const MAX_ROLLBACK: usize = 500_000;
 const SNAPSHOT_KEEP: usize = 20;
 const FLUSH_TICKS: u32 = 100;
+/// How often the last seen time and place of online players reach the disk.
+const SEEN_SECS: u64 = 60;
 const WEEK: u64 = 604_800;
 const FLAGS: pumpkin_plugin_api::wit::pumpkin::plugin::world::BlockFlags =
     pumpkin_plugin_api::wit::pumpkin::plugin::world::BlockFlags::NOTIFY_LISTENERS;
@@ -121,7 +123,13 @@ struct State {
     /// Last inspected block per player, so a break after a click does not show it twice.
     last_inspect: HashMap<String, [i32; 3]>,
     ticks: u32,
-    dirty_meta: bool,
+    dirty_rolled: bool,
+    dirty_players: bool,
+    /// Online players were seen again since `players_saved`.
+    players_seen: bool,
+    players_saved: u64,
+    /// Snapshots that are not in their files yet, by player.
+    snapshots: Vec<(String, Snapshot)>,
 }
 
 struct Shared {
@@ -129,6 +137,8 @@ struct Shared {
     data_dir: PathBuf,
     last_id: AtomicU64,
 }
+
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -158,20 +168,21 @@ impl Shared {
         self.state().buffer.push(entry);
     }
 
-    async fn flush(&self) {
-        let (entries, meta) = {
+    fn flush(&self) {
+        let (entries, rolled, players) = {
             let mut state = self.state();
             let entries = std::mem::take(&mut state.buffer);
-            let meta = if state.dirty_meta {
-                state.dirty_meta = false;
-                Some((
-                    serde_json::to_string(&state.rolled.iter().collect::<Vec<_>>()),
-                    serde_json::to_string(&state.players),
-                ))
-            } else {
-                None
-            };
-            (entries, meta)
+            let rolled = std::mem::take(&mut state.dirty_rolled)
+                .then(|| serde_json::to_string(&state.rolled.iter().collect::<Vec<_>>()));
+            let now = now_secs();
+            let seen = state.players_seen && now.saturating_sub(state.players_saved) >= SEEN_SECS;
+            let players = (state.dirty_players || seen).then(|| {
+                state.dirty_players = false;
+                state.players_seen = false;
+                state.players_saved = now;
+                serde_json::to_string(&state.players)
+            });
+            (entries, rolled, players)
         };
         if !entries.is_empty() {
             use std::io::Write;
@@ -195,8 +206,10 @@ impl Shared {
                 }
             }
         }
-        if let Some((Ok(rolled), Ok(players))) = meta {
+        if let Some(Ok(rolled)) = rolled {
             let _ = fs::write(self.data_dir.join("rolled.json"), rolled);
+        }
+        if let Some(Ok(players)) = players {
             let _ = fs::write(self.data_dir.join("players.json"), players);
         }
     }
@@ -502,6 +515,30 @@ async fn save_snapshot(
         inv: store_items(inv).await,
         ender: store_items(ender).await,
     };
+    // The file holds every kept snapshot and is rewritten whole, which a join or a death should
+    // not wait for.
+    let first = {
+        let mut state = shared.state();
+        state.snapshots.push((uuid.to_string(), snap));
+        state.snapshots.len() == 1
+    };
+    if first {
+        schedule_delayed_task(1, |_| async {
+            if let Some(shared) = SHARED.get() {
+                write_snapshots(shared);
+            }
+        });
+    }
+}
+
+fn write_snapshots(shared: &Shared) {
+    let snapshots = std::mem::take(&mut shared.state().snapshots);
+    for (uuid, snap) in snapshots {
+        write_snapshot(shared, &uuid, snap);
+    }
+}
+
+fn write_snapshot(shared: &Shared, uuid: &str, snap: Snapshot) {
     let path = shared
         .data_dir
         .join("snapshots")
@@ -522,6 +559,7 @@ async fn save_snapshot(
 }
 
 fn load_snapshots(shared: &Shared, uuid: &str) -> Vec<Snapshot> {
+    write_snapshots(shared);
     fs::read_to_string(
         shared
             .data_dir
@@ -1169,11 +1207,11 @@ fn apply_batch(
                     state.rolled.remove(&entry.i);
                 }
             }
-            state.dirty_meta = true;
+            state.dirty_rolled = true;
         }
         let finished = done + batch.len();
         if rest.is_empty() {
-            shared.flush().await;
+            shared.flush();
             let text = format!(
                 "{} finished: {finished} of {total} blocks changed.",
                 if rollback { "Rollback" } else { "Restore" }
@@ -2083,7 +2121,8 @@ impl EventHandler<InventoryCloseEvent> for CloseHandler {
 // Player records
 // ---------------------------------------------------------------------------------------------
 
-fn touch_player(shared: &Shared, player: &Player, joined: bool) {
+/// `urgent` records are written with the next flush, the rest at most every [`SEEN_SECS`].
+fn touch_player(shared: &Shared, player: &Player, joined: bool, urgent: bool) {
     let (x, y, z) = player.get_position();
     let uuid = player.get_id().to_string();
     let mut state = shared.state();
@@ -2091,15 +2130,22 @@ fn touch_player(shared: &Shared, player: &Player, joined: bool) {
     if record.first_seen == 0 {
         record.first_seen = now_secs();
     }
-    record.name = player.get_name();
+    let (name, world, ip) = (
+        player.get_name(),
+        player.get_world().get_name(),
+        player.get_ip(),
+    );
+    let changed = urgent || record.name != name || record.world != world || record.ip != ip;
+    record.name = name;
     record.last_seen = now_secs();
-    record.world = player.get_world().get_name();
+    record.world = world;
     record.pos = [x as i32, y as i32, z as i32];
-    record.ip = player.get_ip();
+    record.ip = ip;
     if joined {
         record.joins += 1;
     }
-    state.dirty_meta = true;
+    state.dirty_players |= changed;
+    state.players_seen = true;
 }
 
 struct JoinHandler(Arc<Shared>);
@@ -2109,7 +2155,7 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         let Ok(event) = event_ref.get() else {
             return;
         };
-        touch_player(&self.0, &event.player, true);
+        touch_player(&self.0, &event.player, true, true);
         snapshot(&self.0, &event.player, "join").await;
     }
 }
@@ -2121,7 +2167,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
         let Ok(event) = event_ref.get() else {
             return;
         };
-        touch_player(&self.0, &event.player, false);
+        touch_player(&self.0, &event.player, false, true);
         snapshot(&self.0, &event.player, "quit").await;
         self.0
             .state()
@@ -2144,7 +2190,7 @@ impl EventHandler<PlayerDeathEvent> for DeathHandler {
 struct TickHandler(Arc<Shared>);
 
 impl EventHandler<ServerTickEndEvent> for TickHandler {
-    async fn handle(&self, server: Server, _event: EventRef<'_, ServerTickEndEvent>) {
+    async fn handle(&self, _server: Server, _event: EventRef<'_, ServerTickEndEvent>) {
         let due = {
             let mut state = self.0.state();
             state.ticks += 1;
@@ -2156,10 +2202,14 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
             }
         };
         if due {
-            for player in server.get_all_players() {
-                touch_player(&self.0, &player, false);
-            }
-            self.0.flush().await;
+            // The tick waits for this handler, but not for a task.
+            let shared = Arc::clone(&self.0);
+            schedule_delayed_task(1, move |server| async move {
+                for player in server.get_all_players() {
+                    touch_player(&shared, &player, false, false);
+                }
+                shared.flush();
+            });
         }
     }
 }
@@ -2222,6 +2272,7 @@ impl Plugin for AdminPlugin {
             data_dir,
             last_id: AtomicU64::new(0),
         });
+        let _ = SHARED.set(Arc::clone(&shared));
         register_permission(
             &context,
             "use",
@@ -2331,6 +2382,14 @@ impl Plugin for AdminPlugin {
     }
 
     async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+        if let Some(shared) = SHARED.get() {
+            write_snapshots(shared);
+            {
+                let mut state = shared.state();
+                state.dirty_players |= state.players_seen;
+            }
+            shared.flush();
+        }
         Ok(())
     }
 }
