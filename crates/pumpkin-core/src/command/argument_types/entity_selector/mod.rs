@@ -11,6 +11,7 @@ use crate::entity::player::Player;
 use crate::world::World;
 use pumpkin_data::Advancement;
 use pumpkin_data::entity::EntityType;
+use pumpkin_data::tag::RegistryKey;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::GameMode;
@@ -398,7 +399,7 @@ pub enum EntitySelectorPredicate {
     Distance(DoubleBounds, Vector3<f64>),
     /// A predicate to check the entity type. This check can also be inverted.
     EntityType(&'static EntityType, bool),
-    /// A predicate to check that the entity type is in a built-in entity type tag.
+    /// A predicate to check whether the entity type is in a tag. This check can also be inverted.
     EntityTypeTag(String, bool),
     /// A predicate to check the entity's name (custom or profile name).
     Name(String, bool),
@@ -528,10 +529,14 @@ impl EntitySelectorPredicate {
                 (actual_type.id == expected_type.id) ^ invert
             }
             Self::EntityTypeTag(tag, invert) => {
-                let actual_type = entity.get_entity().entity_type;
-                let in_tag =
-                    pumpkin_data::tag::get_tag_ids(pumpkin_data::tag::RegistryKey::EntityType, tag)
-                        .is_some_and(|ids| ids.contains(&actual_type.id));
+                let entity = entity.get_entity();
+                let in_tag = entity.world.load().server.upgrade().is_some_and(|server| {
+                    server.datapack_manager.is_in_tag(
+                        RegistryKey::EntityType.identifier_string(),
+                        tag,
+                        entity.entity_type.resource_name,
+                    )
+                });
                 in_tag ^ invert
             }
             Self::Name(expected_name, invert) => {

@@ -17,7 +17,7 @@ pub mod test_loader;
 pub mod trade_loader;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -32,6 +32,7 @@ use tracing::{info, warn};
 
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::registry::RegistryEntryData;
+use pumpkin_data::tag::RegistryKey;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_nbt::{NbtCompound, nbt_compress::read_gzip_compound_tag};
 use pumpkin_protocol::codec::recipe::DynamicRecipe;
@@ -114,6 +115,54 @@ fn share_function_bodies(
         .into_iter()
         .map(|(name, lines)| (name, lines.into()))
         .collect()
+}
+
+/// Compares registry ids, treating a missing namespace as `minecraft`.
+fn same_id(left: &str, right: &str) -> bool {
+    fn path_if_vanilla(id: &str) -> &str {
+        id.strip_prefix("minecraft:").unwrap_or(id)
+    }
+    path_if_vanilla(left) == path_if_vanilla(right)
+}
+
+fn full_id(id: &str) -> String {
+    if id.contains(':') {
+        id.to_owned()
+    } else {
+        format!("minecraft:{id}")
+    }
+}
+
+/// `tag` is a full identifier; `visited` holds every tag already searched for `value`, so
+/// each tag is expanded once per query and self-referencing tags end the search.
+fn tag_contains(
+    registry: Option<RegistryKey>,
+    datapack_tags: Option<&HashMap<String, tag_loader::DynamicTagEntry>>,
+    tag: &str,
+    value: &str,
+    visited: &mut HashSet<String>,
+) -> bool {
+    // A tag searched earlier either held no match or is still being searched further up.
+    if !visited.insert(tag.to_owned()) {
+        return false;
+    }
+    let entry = datapack_tags.and_then(|tags| tags.get(tag));
+    if entry.is_none_or(|entry| !entry.replace)
+        && registry
+            .and_then(|registry| pumpkin_data::tag::get_tag_values(registry, tag))
+            .is_some_and(|names| names.iter().any(|name| same_id(name, value)))
+    {
+        return true;
+    }
+    let Some(entry) = entry else {
+        return false;
+    };
+    entry.values.iter().any(|entry_value| {
+        entry_value.strip_prefix('#').map_or_else(
+            || same_id(entry_value, value),
+            |nested| tag_contains(registry, datapack_tags, &full_id(nested), value, visited),
+        )
+    })
 }
 
 /// Maximum nested functions per command chain. Far below vanilla's `maxCommandChainLength`
@@ -956,6 +1005,11 @@ impl DatapackManager {
         registries
     }
 
+    /// Whether `entry_id` is in the tag `tag_id` of `category` (the folder under `tags/`),
+    /// resolved like vanilla: datapack tag files add to the built-in values unless one of them
+    /// sets `replace`, and `#` entries pull in other tags. An unknown tag contains nothing.
+    ///
+    /// Ids may leave out the `minecraft` namespace, like built-in entry names do.
     #[must_use]
     pub fn is_in_tag(&self, category: &str, tag_id: &str, entry_id: &str) -> bool {
         let guard = self
@@ -963,26 +1017,13 @@ impl DatapackManager {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let category = category.strip_prefix("minecraft:").unwrap_or(category);
-        if let Some(cat_tags) = guard.get(category) {
-            let tag_id = tag_id.strip_prefix('#').unwrap_or(tag_id);
-            let full_tag = if tag_id.contains(':') {
-                tag_id.to_string()
-            } else {
-                format!("minecraft:{tag_id}")
-            };
-            if let Some(tag_entry) = cat_tags.get(&full_tag).or_else(|| cat_tags.get(tag_id)) {
-                let full_entry = if entry_id.contains(':') {
-                    entry_id.to_string()
-                } else {
-                    format!("minecraft:{entry_id}")
-                };
-                return tag_entry
-                    .values
-                    .iter()
-                    .any(|v| v == &full_entry || v == entry_id);
-            }
-        }
-        false
+        tag_contains(
+            RegistryKey::from_string(category),
+            guard.get(category),
+            &full_id(tag_id.strip_prefix('#').unwrap_or(tag_id)),
+            entry_id,
+            &mut HashSet::new(),
+        )
     }
 
     #[must_use]
