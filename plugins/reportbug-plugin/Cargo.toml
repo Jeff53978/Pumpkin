@@ -1,0 +1,19 @@
+[package]
+name = "pumpkin-reportbug"
+version = "0.1.0"
+edition = "2024"
+authors = ["Jeff"]
+description = "Collects what players report with /reportbug in one text file"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pumpkin-plugin-api = { path = "../../crates/pumpkin-plugin-api" }
+tracing = "0.1"
+
+[profile.release]
+lto = true
+opt-level = "s"
+
+[workspace]

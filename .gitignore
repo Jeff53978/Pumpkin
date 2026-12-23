@@ -108,6 +108,7 @@ plugins/*
 !plugins/graves-plugin/
 !plugins/leaf-decay-plugin/
 !plugins/easy-shulker-plugin/
+!plugins/reportbug-plugin/
 plugins/*/target/
 plugins/*/target-*/
 plugins/*/*.wasm
