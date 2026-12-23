@@ -219,6 +219,7 @@ pub fn build() -> TokenStream {
                     leave_vine::LeavesVineTreeDecorator,
                     pale_moss::PaleMossTreeDecorator,
                     place_on_ground::PlaceOnGroundTreeDecorator,
+                    shelf_mushroom::ShelfMushroomTreeDecorator,
                     trunk_vine::TrunkVineTreeDecorator,
                 },
                 tree::root::{
@@ -408,11 +409,11 @@ pub fn value_to_configured_feature(v: &Value) -> TokenStream {
             let log_length = value_to_int_provider(&config["log_length"]);
             let stump_decorators: Vec<TokenStream> = config["stump_decorators"]
                 .as_array()
-                .map(|arr| arr.iter().filter_map(value_to_tree_decorator).collect())
+                .map(|arr| arr.iter().map(value_to_tree_decorator).collect())
                 .unwrap_or_default();
             let log_decorators: Vec<TokenStream> = config["log_decorators"]
                 .as_array()
-                .map(|arr| arr.iter().filter_map(value_to_tree_decorator).collect())
+                .map(|arr| arr.iter().map(value_to_tree_decorator).collect())
                 .unwrap_or_default();
             quote! {
                 ConfiguredFeature::FallenTree(FallenTreeFeature {
@@ -580,8 +581,8 @@ pub fn value_to_configured_feature(v: &Value) -> TokenStream {
                 .as_array()
                 .map(|arr| arr.iter().map(value_to_block_state_codec).collect())
                 .unwrap_or_default();
-            let cannot_replace = value_to_block_wrapper(&blocks["cannot_replace"]);
-            let invalid_blocks = value_to_block_wrapper(&blocks["invalid_blocks"]);
+            let cannot_replace = value_to_block_list(&blocks["cannot_replace"]);
+            let invalid_blocks = value_to_block_list(&blocks["invalid_blocks"]);
 
             let layers = &config["layers"];
             let filling = layers["filling"].as_f64().unwrap_or(1.7);
@@ -603,9 +604,18 @@ pub fn value_to_configured_feature(v: &Value) -> TokenStream {
             let placements_require_layer0_alternate = config["placements_require_layer0_alternate"]
                 .as_bool()
                 .unwrap_or(true);
-            let outer_wall_distance = value_to_int_provider(&config["outer_wall_distance"]);
-            let distribution_points = value_to_int_provider(&config["distribution_points"]);
-            let point_offset = value_to_int_provider(&config["point_offset"]);
+            // The JSON leaves out providers that equal the defaults of the vanilla codec.
+            let uniform_or_default = |key: &str, min: i32, max: i32| match &config[key] {
+                Value::Null => value_to_int_provider(&serde_json::json!({
+                    "type": "minecraft:uniform",
+                    "min_inclusive": min,
+                    "max_inclusive": max,
+                })),
+                provider => value_to_int_provider(provider),
+            };
+            let outer_wall_distance = uniform_or_default("outer_wall_distance", 4, 5);
+            let distribution_points = uniform_or_default("distribution_points", 3, 4);
+            let point_offset = uniform_or_default("point_offset", 1, 2);
             let min_gen_offset = config["min_gen_offset"].as_i64().unwrap_or(-16) as i32;
             let max_gen_offset = config["max_gen_offset"].as_i64().unwrap_or(16) as i32;
             let noise_multiplier = config["noise_multiplier"].as_f64().unwrap_or(0.05);
@@ -1666,7 +1676,7 @@ fn value_to_tree_feature(config: &Value) -> TokenStream {
     let below_trunk_provider = value_to_block_state_provider(&config["below_trunk_provider"]);
     let decorators: Vec<TokenStream> = config["decorators"]
         .as_array()
-        .map(|arr| arr.iter().filter_map(value_to_tree_decorator).collect())
+        .map(|arr| arr.iter().map(value_to_tree_decorator).collect())
         .unwrap_or_default();
     let root_placer = match config.get("root_placer") {
         Some(v) if !v.is_null() => {
@@ -2014,9 +2024,9 @@ fn value_to_feature_size(v: &Value) -> TokenStream {
 ///
 /// # Returns
 /// A `TokenStream` for the appropriate `TreeDecorator` variant; emits a `compile_error!` for unrecognised types.
-fn value_to_tree_decorator(v: &Value) -> Option<TokenStream> {
+fn value_to_tree_decorator(v: &Value) -> TokenStream {
     let type_str = v["type"].as_str().unwrap_or("");
-    Some(match type_str {
+    match type_str {
         "minecraft:trunk_vine" => quote! { TreeDecorator::TrunkVine(TrunkVineTreeDecorator) },
         "minecraft:leave_vine" => {
             let prob = v["probability"].as_f64().unwrap_or(0.0) as f32;
@@ -2108,12 +2118,15 @@ fn value_to_tree_decorator(v: &Value) -> Option<TokenStream> {
                 })
             }
         }
-        "minecraft:shelf_mushroom" => return None,
+        "minecraft:shelf_mushroom" => {
+            let prob = v["probability"].as_f64().unwrap_or(0.0) as f32;
+            quote! { TreeDecorator::ShelfMushroom(ShelfMushroomTreeDecorator { probability: #prob }) }
+        }
         other => {
             let msg = format!("unknown tree decorator: {other}");
             quote! { compile_error!(#msg) }
         }
-    })
+    }
 }
 
 /// Converts an inline placed-feature JSON object into a `PlacedFeature` token stream.
