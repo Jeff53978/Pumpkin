@@ -1,6 +1,11 @@
 use super::Digest;
+use crate::data_component_impl::block_entity::get_item_template_hash;
 use crate::data_component_impl::combat::SwingAnimationImpl;
-use crate::data_component_impl::{DataComponentImpl, get_f32_hash, get_i32_hash, get_str_hash};
+use crate::data_component_impl::{
+    DataComponentImpl, get_bool_hash, get_byte_hash, get_f32_hash, get_i32_hash, get_list_hash,
+    get_map_hash, get_str_hash,
+};
+use crate::item_stack::ItemStack;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use std::borrow::Cow;
@@ -483,17 +488,24 @@ impl DataComponentImpl for MapIdImpl {
     default_impl!(MapId);
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub struct MapDecorationsImpl;
+/// Decoration id to `{type, x, z, rotation}`, as vanilla's `MapDecorations.CODEC` stores it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapDecorationsImpl {
+    pub decorations: Option<NbtCompound>,
+}
+#[allow(non_upper_case_globals)]
+pub const MapDecorationsImpl: MapDecorationsImpl = MapDecorationsImpl { decorations: None };
 impl MapDecorationsImpl {
-    pub const fn read_data(_data: &NbtTag) -> Option<Self> {
-        Some(Self)
+    pub fn read_data(data: &NbtTag) -> Option<Self> {
+        let decorations = data.extract_compound()?;
+        Some(Self {
+            decorations: (!decorations.child_tags.is_empty()).then(|| decorations.clone()),
+        })
     }
 }
 impl DataComponentImpl for MapDecorationsImpl {
-    // TAG_End would close the surrounding components compound and corrupt the chunk.
     fn write_data(&self) -> NbtTag {
-        NbtTag::Compound(NbtCompound::new())
+        NbtTag::Compound(self.decorations.clone().unwrap_or_default())
     }
     default_impl!(MapDecorations);
 }
@@ -573,7 +585,12 @@ impl DataComponentImpl for ChargedProjectilesImpl {
         NbtTag::List(list)
     }
     fn get_hash(&self) -> i32 {
-        0
+        get_list_hash(
+            self.projectiles
+                .iter()
+                .filter_map(ItemStack::read_item_stack)
+                .map(|stack| get_item_template_hash(&stack)),
+        ) as i32
     }
     default_impl!(ChargedProjectiles);
 }
@@ -816,6 +833,9 @@ impl DataComponentImpl for BundleContentsImpl {
                 .collect(),
         )
     }
+    fn get_hash(&self) -> i32 {
+        get_list_hash(self.items.iter().map(get_item_template_hash)) as i32
+    }
     default_impl!(BundleContents);
 }
 
@@ -967,20 +987,22 @@ impl DataComponentImpl for FireworkExplosionImpl {
         NbtTag::Compound(compound)
     }
     fn get_hash(&self) -> i32 {
-        let mut digest = Digest::new();
-        digest.update(&[2u8]);
-        digest.update(&[self.shape.to_id() as u8]);
-        for color in &self.colors {
-            digest.update(&get_i32_hash(*color).to_le_bytes());
+        let mut entries = vec![(get_str_hash("shape"), get_str_hash(self.shape.to_name()))];
+        for (name, colors) in [("colors", &self.colors), ("fade_colors", &self.fade_colors)] {
+            if !colors.is_empty() {
+                let colors = get_list_hash(colors.iter().map(|color| get_i32_hash(*color)));
+                entries.push((get_str_hash(name), colors));
+            }
         }
-        digest.update(&[3u8]);
-        for color in &self.fade_colors {
-            digest.update(&get_i32_hash(*color).to_le_bytes());
+        for (name, flag) in [
+            ("has_trail", self.has_trail),
+            ("has_twinkle", self.has_twinkle),
+        ] {
+            if flag {
+                entries.push((get_str_hash(name), get_bool_hash(1)));
+            }
         }
-        digest.update(&[4u8]);
-        digest.update(&[self.has_trail as u8]);
-        digest.update(&[self.has_twinkle as u8]);
-        digest.finalize() as i32
+        get_map_hash(entries) as i32
     }
     default_impl!(FireworkExplosion);
 }
@@ -1027,14 +1049,18 @@ impl DataComponentImpl for FireworksImpl {
         NbtTag::Compound(compound)
     }
     fn get_hash(&self) -> i32 {
-        let mut digest = Digest::new();
-        digest.update(&[2u8]);
-        digest.update(&get_i32_hash(self.flight_duration).to_le_bytes());
-        for explosion in &self.explosions {
-            digest.update(&get_i32_hash(explosion.get_hash()).to_le_bytes());
+        let mut entries = Vec::new();
+        if self.flight_duration != 0 {
+            entries.push((
+                get_str_hash("flight_duration"),
+                get_byte_hash(self.flight_duration as i8),
+            ));
         }
-        digest.update(&[3u8]);
-        digest.finalize() as i32
+        if !self.explosions.is_empty() {
+            let explosions = self.explosions.iter().map(|e| e.get_hash() as u32);
+            entries.push((get_str_hash("explosions"), get_list_hash(explosions)));
+        }
+        get_map_hash(entries) as i32
     }
     default_impl!(Fireworks);
 }
@@ -1140,49 +1166,6 @@ impl DataComponentImpl for ProfileImpl {
             compound.put_string("model", model.clone());
         }
         NbtTag::Compound(compound)
-    }
-    fn get_hash(&self) -> i32 {
-        let mut digest = Digest::new();
-        if let Some(name) = &self.name {
-            digest.update(&[1u8]);
-            digest.update(&get_str_hash(name).to_le_bytes());
-        }
-        if let Some(id) = &self.id {
-            digest.update(&[2u8]);
-            for val in id {
-                digest.update(&get_i32_hash(*val).to_le_bytes());
-            }
-        }
-        if !self.properties.is_empty() {
-            digest.update(&[3u8]);
-            for prop in &self.properties {
-                digest.update(&get_str_hash(&prop.name).to_le_bytes());
-                digest.update(&get_str_hash(&prop.value).to_le_bytes());
-                if let Some(sig) = &prop.signature {
-                    digest.update(&[1u8]);
-                    digest.update(&get_str_hash(sig).to_le_bytes());
-                } else {
-                    digest.update(&[0u8]);
-                }
-            }
-        }
-        if let Some(texture) = &self.texture {
-            digest.update(&[4u8]);
-            digest.update(&get_str_hash(texture).to_le_bytes());
-        }
-        if let Some(cape) = &self.cape {
-            digest.update(&[5u8]);
-            digest.update(&get_str_hash(cape).to_le_bytes());
-        }
-        if let Some(elytra) = &self.elytra {
-            digest.update(&[6u8]);
-            digest.update(&get_str_hash(elytra).to_le_bytes());
-        }
-        if let Some(model) = &self.model {
-            digest.update(&[7u8]);
-            digest.update(&get_str_hash(model).to_le_bytes());
-        }
-        digest.finalize() as i32
     }
     default_impl!(Profile);
 }

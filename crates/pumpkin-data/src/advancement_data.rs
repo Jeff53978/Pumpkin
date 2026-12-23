@@ -396,6 +396,8 @@ pub struct EntityCondition {
     pub looking_at: Option<&'static str>,
     pub feet_item: Option<&'static str>,
     pub safe_armor_disallowed: Option<bool>,
+    /// A `<species>/variant` component and the value it must have.
+    pub variant: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

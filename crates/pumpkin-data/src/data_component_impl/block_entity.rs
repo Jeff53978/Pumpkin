@@ -1,4 +1,4 @@
-use super::Digest;
+use super::{get_i32_hash, get_list_hash, get_map_hash, get_str_hash};
 use crate::data_component_impl::DataComponentImpl;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
@@ -105,13 +105,52 @@ impl DataComponentImpl for BucketEntityDataImpl {
     default_impl!(BucketEntityData);
 }
 
+/// Hash of a stack in vanilla's `ItemStackTemplate.CODEC` form.
+pub(super) fn get_item_template_hash(stack: &crate::item_stack::ItemStack) -> u32 {
+    let mut entries = vec![(
+        get_str_hash("id"),
+        get_str_hash(&format!("minecraft:{}", stack.item.registry_key)),
+    )];
+    if stack.item_count != 1 {
+        entries.push((
+            get_str_hash("count"),
+            get_i32_hash(i32::from(stack.item_count)),
+        ));
+    }
+    let components: Vec<_> = stack
+        .patch
+        .iter()
+        .filter(|(id, _)| id.is_persistent())
+        .map(|(id, data)| {
+            data.as_ref().map_or_else(
+                || {
+                    (
+                        get_str_hash(&format!("!{}", id.to_name())),
+                        get_map_hash(Vec::new()),
+                    )
+                },
+                |data| (get_str_hash(id.to_name()), data.get_hash() as u32),
+            )
+        })
+        .collect();
+    if !components.is_empty() {
+        entries.push((get_str_hash("components"), get_map_hash(components)));
+    }
+    get_map_hash(entries)
+}
+
 #[derive(Clone)]
 pub struct ContainerImpl {
     pub items: Vec<(u8, crate::item_stack::ItemStack)>,
 }
 impl PartialEq for ContainerImpl {
-    fn eq(&self, _other: &Self) -> bool {
-        false
+    fn eq(&self, other: &Self) -> bool {
+        self.items.len() == other.items.len()
+            && self.items.iter().zip(&other.items).all(
+                |((slot, stack), (other_slot, other_stack))| {
+                    slot == other_slot && stack.are_equal(other_stack)
+                },
+            )
     }
 }
 impl Eq for ContainerImpl {}
@@ -151,6 +190,14 @@ impl DataComponentImpl for ContainerImpl {
             list.push(NbtTag::Compound(entry));
         }
         NbtTag::List(list)
+    }
+    fn get_hash(&self) -> i32 {
+        get_list_hash(self.items.iter().map(|(slot, stack)| {
+            get_map_hash(vec![
+                (get_str_hash("slot"), get_i32_hash(i32::from(*slot))),
+                (get_str_hash("item"), get_item_template_hash(stack)),
+            ])
+        })) as i32
     }
     default_impl!(Container);
 }
@@ -202,16 +249,6 @@ impl DataComponentImpl for BlockStateImpl {
             compound.put_string(k.as_ref(), v.to_string());
         }
         NbtTag::Compound(compound)
-    }
-    fn get_hash(&self) -> i32 {
-        let mut digest = Digest::new();
-        let mut props = self.properties.to_vec();
-        props.sort_by(|a, b| a.0.cmp(&b.0));
-        for (k, v) in props {
-            digest.update(k.as_ref().as_bytes());
-            digest.update(v.as_ref().as_bytes());
-        }
-        digest.finalize() as i32
     }
     default_impl!(BlockState);
 }

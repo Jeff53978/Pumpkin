@@ -147,6 +147,10 @@ impl ItemStack {
 
     #[must_use]
     pub fn get_data_component<T: DataComponentImpl + 'static>(&self) -> Option<&T> {
+        // Vanilla `ItemStack.getPrototype`/`getComponents`: empty stacks expose no components.
+        if self.is_empty() {
+            return None;
+        }
         let to_get_id = &T::get_enum();
         for (id, component) in &self.patch {
             if id == to_get_id {
@@ -168,6 +172,9 @@ impl ItemStack {
         &self,
         to_get_id: DataComponent,
     ) -> Option<&dyn DataComponentImpl> {
+        if self.is_empty() {
+            return None;
+        }
         for (id, component) in &self.patch {
             if *id == to_get_id {
                 return component.as_deref();
@@ -227,6 +234,9 @@ impl ItemStack {
 
     #[must_use]
     pub fn has_data_component(&self, to_get_id: DataComponent) -> bool {
+        if self.is_empty() {
+            return false;
+        }
         for (id, component) in &self.patch {
             if *id == to_get_id {
                 return component.is_some();

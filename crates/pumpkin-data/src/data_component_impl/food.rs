@@ -649,8 +649,11 @@ impl PotionContentsImpl {
 impl DataComponentImpl for PotionContentsImpl {
     fn write_data(&self) -> NbtTag {
         let mut compound = NbtCompound::new();
-        if let Some(potion_id) = self.potion_id {
-            compound.put_int("potion", potion_id);
+        if let Some(potion) = self
+            .potion_id
+            .and_then(|id| crate::potion::Potion::from_id(u8::try_from(id).ok()?))
+        {
+            compound.put_string("potion", format!("minecraft:{}", potion.name));
         }
         if let Some(color) = self.custom_color {
             compound.put_int("custom_color", color);
@@ -673,28 +676,6 @@ impl DataComponentImpl for PotionContentsImpl {
             compound.put_string("custom_name", name.clone());
         }
         NbtTag::Compound(compound)
-    }
-    fn get_hash(&self) -> i32 {
-        let mut digest = Digest::new();
-        if let Some(id) = self.potion_id {
-            digest.update(&[1u8]);
-            digest.update(&get_i32_hash(id).to_le_bytes());
-        }
-        if let Some(color) = self.custom_color {
-            digest.update(&[2u8]);
-            digest.update(&get_i32_hash(color).to_le_bytes());
-        }
-        if let Some(name) = &self.custom_name {
-            digest.update(&[3u8]);
-            digest.update(&get_str_hash(name).to_le_bytes());
-        }
-        if !self.custom_effects.is_empty() {
-            digest.update(&[4u8]);
-            for effect in &self.custom_effects {
-                digest.update(&effect.get_hash().to_le_bytes());
-            }
-        }
-        digest.finalize() as i32
     }
     default_impl!(PotionContents);
 }
@@ -798,14 +779,6 @@ impl DataComponentImpl for SuspiciousStewEffectsImpl {
                 })
                 .collect(),
         )
-    }
-    fn get_hash(&self) -> i32 {
-        let mut digest = Digest::new();
-        for effect in self.effects.iter() {
-            digest.update(&get_str_hash(&effect.effect).to_le_bytes());
-            digest.update(&get_i32_hash(effect.duration).to_le_bytes());
-        }
-        digest.finalize() as i32
     }
     default_impl!(SuspiciousStewEffects);
 }

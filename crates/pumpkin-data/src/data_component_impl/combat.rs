@@ -300,16 +300,6 @@ impl DataComponentImpl for EnchantmentsImpl {
         }
         NbtTag::Compound(data)
     }
-    fn get_hash(&self) -> i32 {
-        let mut digest = Digest::new();
-        digest.update(&[2u8]);
-        for (enc, level) in self.enchantment.iter() {
-            digest.update(&get_str_hash(enc.name).to_le_bytes());
-            digest.update(&get_i32_hash(*level).to_le_bytes());
-        }
-        digest.update(&[3u8]);
-        digest.finalize() as i32
-    }
     default_impl!(Enchantments);
 }
 
@@ -1606,16 +1596,6 @@ impl DataComponentImpl for StoredEnchantmentsImpl {
             data.put_int(enc.name, *level);
         }
         NbtTag::Compound(data)
-    }
-    fn get_hash(&self) -> i32 {
-        let mut digest = Digest::new();
-        digest.update(&[2u8]);
-        for (enc, level) in self.enchantment.iter() {
-            digest.update(&get_str_hash(enc.name).to_le_bytes());
-            digest.update(&get_i32_hash(*level).to_le_bytes());
-        }
-        digest.update(&[3u8]);
-        digest.finalize() as i32
     }
     default_impl!(StoredEnchantments);
 }

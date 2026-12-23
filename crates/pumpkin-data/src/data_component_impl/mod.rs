@@ -35,8 +35,10 @@ pub trait DataComponentImpl: Send + Sync {
     fn write_data(&self) -> NbtTag {
         NbtTag::End
     }
+    /// Vanilla hashes the same encoded form it saves, so this only has to be overridden where
+    /// `write_data` differs from vanilla.
     fn get_hash(&self) -> i32 {
-        0
+        get_nbt_hash(&self.write_data(), get_bool_hash) as i32
     }
     /// make sure other is the same type component, or it will panic
     fn equal(&self, other: &dyn DataComponentImpl) -> bool;
@@ -133,26 +135,96 @@ macro_rules! default_impl {
 pub fn get_str_hash(val: &str) -> u32 {
     let mut digest = Digest::new();
     digest.update(&[12u8]);
-    digest.update(&(val.len() as u32).to_le_bytes());
-    let byte = val.as_bytes();
-    for i in byte {
-        digest.update(&[*i, 0u8]);
+    digest.update(&(val.encode_utf16().count() as u32).to_le_bytes());
+    for unit in val.encode_utf16() {
+        digest.update(&unit.to_le_bytes());
     }
     digest.finalize() as u32
 }
 
 pub fn get_i32_hash(val: i32) -> u32 {
+    get_tagged_hash(8, &val.to_le_bytes())
+}
+
+fn get_tagged_hash(tag: u8, value: &[u8]) -> u32 {
     let mut digest = Digest::new();
-    digest.update(&[8u8]);
-    digest.update(&val.to_le_bytes());
+    digest.update(&[tag]);
+    digest.update(value);
     digest.finalize() as u32
 }
 
-pub fn get_f32_hash(val: f32) -> u32 {
+pub fn get_byte_hash(val: i8) -> u32 {
+    get_tagged_hash(6, &val.to_le_bytes())
+}
+
+pub fn get_bool_hash(val: i8) -> u32 {
+    get_tagged_hash(13, &[u8::from(val != 0)])
+}
+
+/// Hash of a list from the hashes of its elements, vanilla `HashOps.createList`.
+pub fn get_list_hash(elements: impl IntoIterator<Item = u32>) -> u32 {
     let mut digest = Digest::new();
-    digest.update(&[7u8]);
-    digest.update(&val.to_bits().to_le_bytes());
+    digest.update(&[4u8]);
+    for element in elements {
+        digest.update(&element.to_le_bytes());
+    }
+    digest.update(&[5u8]);
     digest.finalize() as u32
+}
+
+/// Hash of a map from the hashes of its keys and values, vanilla `HashOps.createMap`.
+pub fn get_map_hash(mut entries: Vec<(u32, u32)>) -> u32 {
+    entries.sort_unstable();
+    let mut digest = Digest::new();
+    digest.update(&[2u8]);
+    for (key, value) in entries {
+        digest.update(&key.to_le_bytes());
+        digest.update(&value.to_le_bytes());
+    }
+    digest.update(&[3u8]);
+    digest.finalize() as u32
+}
+
+/// Hash of encoded data. NBT stores booleans as bytes while vanilla hashes them differently, so
+/// the caller picks `get_bool_hash` or `get_byte_hash` for the bytes in it.
+pub fn get_nbt_hash(tag: &NbtTag, byte_hash: fn(i8) -> u32) -> u32 {
+    match tag {
+        NbtTag::End => get_tagged_hash(1, &[]),
+        NbtTag::Byte(val) => byte_hash(*val),
+        NbtTag::Short(val) => get_tagged_hash(7, &val.to_le_bytes()),
+        NbtTag::Int(val) => get_i32_hash(*val),
+        NbtTag::Long(val) => get_tagged_hash(9, &val.to_le_bytes()),
+        NbtTag::Float(val) => get_f32_hash(*val),
+        NbtTag::Double(val) => get_tagged_hash(11, &val.to_le_bytes()),
+        NbtTag::String(val) => get_str_hash(val),
+        NbtTag::List(list) => get_list_hash(list.iter().map(|tag| get_nbt_hash(tag, byte_hash))),
+        NbtTag::Compound(compound) => get_map_hash(
+            compound
+                .child_tags
+                .iter()
+                .map(|(key, tag)| (get_str_hash(key), get_nbt_hash(tag, byte_hash)))
+                .collect(),
+        ),
+        NbtTag::ByteArray(array) => {
+            let mut bytes: Vec<u8> = array.iter().map(|val| *val as u8).collect();
+            bytes.push(15);
+            get_tagged_hash(14, &bytes)
+        }
+        NbtTag::IntArray(array) => {
+            let mut bytes: Vec<u8> = array.iter().flat_map(|val| val.to_le_bytes()).collect();
+            bytes.push(17);
+            get_tagged_hash(16, &bytes)
+        }
+        NbtTag::LongArray(array) => {
+            let mut bytes: Vec<u8> = array.iter().flat_map(|val| val.to_le_bytes()).collect();
+            bytes.push(19);
+            get_tagged_hash(18, &bytes)
+        }
+    }
+}
+
+pub fn get_f32_hash(val: f32) -> u32 {
+    get_tagged_hash(10, &val.to_le_bytes())
 }
 
 pub fn get_idor_hash(val: &IdOr<basic::SoundEvent>) -> u32 {

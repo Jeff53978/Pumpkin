@@ -1,5 +1,5 @@
 use crate::data_component_impl::{
-    DataComponentImpl, IdOr, get_i32_hash, get_idor_hash, get_str_hash,
+    DataComponentImpl, IdOr, get_byte_hash, get_i32_hash, get_idor_hash, get_nbt_hash, get_str_hash,
 };
 use crate::sound::Sound;
 use pumpkin_nbt::compound::NbtCompound;
@@ -30,7 +30,7 @@ impl DataComponentImpl for CustomDataImpl {
         NbtTag::Compound(self.data.clone())
     }
     fn get_hash(&self) -> i32 {
-        0
+        get_nbt_hash(&self.write_data(), get_byte_hash) as i32
     }
     default_impl!(CustomData);
 }
@@ -100,9 +100,6 @@ impl DataComponentImpl for UnbreakableImpl {
     fn write_data(&self) -> NbtTag {
         NbtTag::Compound(NbtCompound::new())
     }
-    fn get_hash(&self) -> i32 {
-        0
-    }
     default_impl!(Unbreakable);
 }
 
@@ -126,9 +123,6 @@ impl DataComponentImpl for CustomNameImpl {
         self.name
             .clone()
             .to_nbt_tag_for_version(&pumpkin_util::version::JavaMinecraftVersion::V_26_4)
-    }
-    fn get_hash(&self) -> i32 {
-        get_str_hash(self.name.clone().get_text().as_str()) as i32
     }
     default_impl!(CustomName);
 }
@@ -157,9 +151,6 @@ impl DataComponentImpl for ItemNameImpl {
         let mut component = NbtCompound::new();
         component.put_string("translate", self.name.to_string());
         NbtTag::Compound(component)
-    }
-    fn get_hash(&self) -> i32 {
-        get_str_hash(&self.name) as i32
     }
     default_impl!(ItemName);
 }
@@ -297,10 +288,6 @@ impl RarityImpl {
 impl DataComponentImpl for RarityImpl {
     fn write_data(&self) -> NbtTag {
         NbtTag::String(self.rarity.to_name().into())
-    }
-
-    fn get_hash(&self) -> i32 {
-        crate::data_component_impl::get_i32_hash(self.rarity.to_id()) as i32
     }
 
     default_impl!(Rarity);
