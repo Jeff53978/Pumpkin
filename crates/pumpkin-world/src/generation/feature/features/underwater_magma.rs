@@ -5,6 +5,9 @@ use pumpkin_util::{
     random::{RandomGenerator, RandomImpl},
 };
 
+/// The delay with which water above magma starts a bubble column.
+const BUBBLE_COLUMN_CHECK_DELAY: u8 = 20;
+
 pub struct UnderwaterMagmaFeature {
     /// vertical search limit from origin for a water column floor
     pub floor_search_range: i32,
@@ -105,6 +108,12 @@ impl UnderwaterMagmaFeature {
 
                     let magma_state = BlockState::from_id(Block::MAGMA_BLOCK.default_state.id);
                     chunk.set_block_state(&target_pos.0, magma_state);
+                    // Vanilla post-processes magma, which starts its bubble column.
+                    chunk.schedule_block_tick(
+                        &target_pos.up().0,
+                        &Block::WATER,
+                        BUBBLE_COLUMN_CHECK_DELAY,
+                    );
                     placed += 1;
                 }
             }

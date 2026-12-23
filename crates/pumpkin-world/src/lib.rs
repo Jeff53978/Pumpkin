@@ -67,6 +67,10 @@ use crate::generation::{
 };
 
 pub fn bench_create_and_populate_noise(random_config: &GlobalRandomConfig) {
+    create_and_populate_noise(random_config.seed, 0, 0);
+}
+
+fn create_and_populate_noise(seed: u64, chunk_x: i32, chunk_z: i32) -> ProtoChunk {
     use crate::generation::generator::{GeneratorInit, VanillaGenerator, WorldGenerator};
     use crate::generation::noise::router::surface_height_sampler::{
         SurfaceHeightEstimateSampler, SurfaceHeightSamplerBuilderOptions,
@@ -75,13 +79,13 @@ pub fn bench_create_and_populate_noise(random_config: &GlobalRandomConfig) {
     use pumpkin_util::world_seed::Seed;
 
     let world_gen = WorldGenerator::Noise(std::sync::Arc::new(VanillaGenerator::new(
-        Seed(random_config.seed),
+        Seed(seed),
         Dimension::OVERWORLD,
     )));
     let WorldGenerator::Noise(generator) = &world_gen else {
         unreachable!()
     };
-    let mut chunk = ProtoChunk::new(0, 0, &world_gen);
+    let mut chunk = ProtoChunk::new(chunk_x, chunk_z, &world_gen);
 
     // Create noise sampler and other required components
     let settings = generator.settings;
@@ -94,8 +98,8 @@ pub fn bench_create_and_populate_noise(random_config: &GlobalRandomConfig) {
         FluidLevel::new(-54, &pumpkin_data::Block::LAVA),
     );
 
-    let start_x = chunk_pos::start_block_x(0);
-    let start_z = chunk_pos::start_block_z(0);
+    let start_x = chunk_pos::start_block_x(chunk_x);
+    let start_z = chunk_pos::start_block_z(chunk_z);
 
     let mut noise_sampler = ChunkNoiseGenerator::new(
         &generator.base_router.noise,
@@ -135,6 +139,7 @@ pub fn bench_create_and_populate_noise(random_config: &GlobalRandomConfig) {
         &generator.random_config.ore_random_deriver,
         &mut surface_height_estimate_sampler,
     );
+    chunk
 }
 
 pub fn bench_create_and_populate_biome(random_config: &GlobalRandomConfig) {

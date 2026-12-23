@@ -1,12 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use pumpkin_data::{Block, BlockDirection, BlockId, BlockState, BlockStateId};
+use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId};
 use pumpkin_util::{
     math::{int_provider::IntProvider, position::BlockPos},
-    random::RandomGenerator,
+    random::{RandomGenerator, legacy_rand::LegacyRand},
 };
 
-use crate::generation::feature::features::spring_feature::BlockWrapper;
 use crate::{
     block::BlockStateCodec, generation::proto_chunk::GenerationCache, world::WorldPortalExt,
 };
@@ -42,8 +41,8 @@ pub struct GeodeFeature {
     pub middle_layer_provider: crate::generation::block_state_provider::BlockStateProvider,
     pub outer_layer_provider: crate::generation::block_state_provider::BlockStateProvider,
     pub inner_placements: Vec<BlockStateCodec>,
-    pub cannot_replace: BlockWrapper,
-    pub invalid_blocks: BlockWrapper,
+    pub cannot_replace: &'static [u16],
+    pub invalid_blocks: &'static [u16],
     /* Layer settings */
     pub filling: f64,
     pub inner_layer: f64,
@@ -100,40 +99,12 @@ impl GeodeFeature {
     ) -> bool {
         let origin = pos;
         let num_points = self.distribution_points.get(random);
-        let noise = NormalNoise::create(random, -4, &[1.0]);
-
-        // Precompute sets of raw block ids for fast lookups
-        let mut invalid_raw_ids: HashSet<BlockId> = HashSet::new();
-        match &self.invalid_blocks {
-            BlockWrapper::Single(s) => {
-                if let Some(b) = Block::from_name(s.as_str()) {
-                    invalid_raw_ids.insert(b.id);
-                }
-            }
-            BlockWrapper::Multi(v) => {
-                for s in v {
-                    if let Some(b) = Block::from_name(s.as_str()) {
-                        invalid_raw_ids.insert(b.id);
-                    }
-                }
-            }
-        }
-
-        let mut cannot_replace_raw_ids: HashSet<BlockId> = HashSet::new();
-        match &self.cannot_replace {
-            BlockWrapper::Single(s) => {
-                if let Some(b) = Block::from_name(s.as_str()) {
-                    cannot_replace_raw_ids.insert(b.id);
-                }
-            }
-            BlockWrapper::Multi(v) => {
-                for s in v {
-                    if let Some(b) = Block::from_name(s.as_str()) {
-                        cannot_replace_raw_ids.insert(b.id);
-                    }
-                }
-            }
-        }
+        let world_seed = chunk.get_center_chunk().world_seed;
+        let noise = NormalNoise::create(
+            &mut RandomGenerator::Legacy(LegacyRand::from_seed(world_seed)),
+            -4,
+            &[1.0],
+        );
 
         let mut points: Vec<(BlockPos, i32)> = Vec::with_capacity(num_points as usize);
         let mut crack_points: Vec<BlockPos> = Vec::new();
@@ -163,9 +134,7 @@ impl GeodeFeature {
             let raw = GenerationCache::get_block_state(chunk, &p.0);
             let state = raw.to_state();
 
-            // Check against precomputed invalid raw ids
-            let raw_id = raw.to_block_id();
-            if state.is_air() || invalid_raw_ids.contains(&raw_id) {
+            if state.is_air() || self.invalid_blocks.contains(&raw.to_block_id().as_u16()) {
                 num_invalid_points += 1;
                 if num_invalid_points > self.invalid_blocks_threshold {
                     return false;
@@ -206,8 +175,9 @@ impl GeodeFeature {
 
         // Determine which blocks can be replaced
         let can_replace_pred = |state: &BlockState| {
-            let block_id = state.id.to_block_id();
-            state.is_air() || !cannot_replace_raw_ids.contains(&block_id)
+            !self
+                .cannot_replace
+                .contains(&state.id.to_block_id().as_u16())
         };
 
         let min = origin.add(
@@ -259,6 +229,13 @@ impl GeodeFeature {
                         BlockStateId::AIR.to_state(),
                         &can_replace_pred,
                     );
+                    for dir in BlockDirection::all() {
+                        let adjacent = point_inside.offset(dir.to_offset());
+                        let (fluid, fluid_state) = chunk.get_fluid_and_fluid_state(&adjacent.0);
+                        if !fluid_state.is_empty {
+                            chunk.schedule_fluid_tick(&adjacent.0, fluid, 0);
+                        }
+                    }
                 } else if dist_sum_shell >= inner_air {
                     let state =
                         self.filling_provider
@@ -315,9 +292,9 @@ impl GeodeFeature {
                     let place_raw = GenerationCache::get_block_state(chunk, &place_pos.0);
                     let place_state = place_raw.to_state();
 
-                    // Only place if the target block is replaceable (air/water)
+                    // Vanilla `BuddingAmethystBlock.canClusterGrowAtState`
                     let is_air = place_state.is_air();
-                    let is_water = place_raw.to_block_id() == BlockId::WATER;
+                    let is_water = place_raw == Block::WATER.default_state.id;
 
                     if is_air || is_water {
                         let mut final_codec = base_codec.clone();
