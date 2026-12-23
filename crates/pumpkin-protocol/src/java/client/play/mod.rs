@@ -269,6 +269,9 @@ pub use ping::*;
 mod place_ghost_recipe;
 pub use place_ghost_recipe::*;
 
+mod move_entity_steps;
+pub use move_entity_steps::*;
+
 mod player_look_at;
 pub use player_look_at::*;
 

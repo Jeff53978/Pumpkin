@@ -238,6 +238,26 @@ fn serialize_consume_effect(
     Ok(())
 }
 
+/// Components registered with only a persistent codec are sent as that codec's NBT
+/// (vanilla `ByteBufCodecs.fromCodecWithRegistries`).
+fn serialize_persistent_nbt(
+    value: &impl DataComponentImpl,
+    seq: &mut impl NetworkWriteExt,
+) -> Result<(), WritingError> {
+    seq.write_nbt(value.write_data())
+}
+
+fn deserialize_persistent_nbt<Impl>(
+    seq: &mut impl NetworkReadExt,
+    read_data: fn(&NbtTag) -> Option<Impl>,
+    name: &str,
+) -> Result<Impl, ReadingError> {
+    let tag = seq
+        .get_nbt_with_version(&JavaMinecraftVersion::V_26_4)?
+        .ok_or_else(|| ReadingError::Message(format!("Missing {name}")))?;
+    read_data(&tag).ok_or_else(|| ReadingError::Message(format!("Invalid {name}")))
+}
+
 pub(crate) trait DataComponentCodec<Impl: DataComponentImpl> {
     fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError>;
     fn deserialize(seq: &mut impl NetworkReadExt) -> Result<Impl, ReadingError>;
@@ -2199,12 +2219,12 @@ impl DataComponentCodec<Self> for EnchantableImpl {
 }
 
 impl DataComponentCodec<Self> for GliderImpl {
-    fn serialize(&self, _seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        Ok(())
+    fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
+        serialize_persistent_nbt(self, seq)
     }
 
-    fn deserialize(_seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        Ok(Self)
+    fn deserialize(seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
+        deserialize_persistent_nbt(seq, Self::read_data, "map_decorations")
     }
 }
 
@@ -2555,12 +2575,16 @@ impl DataComponentCodec<Self> for DyeImpl {
 }
 
 impl DataComponentCodec<Self> for MapDecorationsImpl {
-    fn serialize(&self, _seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        Ok(())
+    // Without a stream codec of its own, vanilla sends the persistent form.
+    fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
+        seq.write_nbt(self.write_data())
     }
 
-    fn deserialize(_seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        Ok(Self)
+    fn deserialize(seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
+        let tag = seq.get_nbt_with_version(&JavaMinecraftVersion::V_26_4)?;
+        tag.as_ref()
+            .and_then(Self::read_data)
+            .ok_or_else(|| ReadingError::Message("Invalid map decorations".to_string()))
     }
 }
 
@@ -2730,14 +2754,12 @@ impl DataComponentCodec<Self> for TrimImpl {
 }
 
 impl DataComponentCodec<Self> for DebugStickStateImpl {
-    fn serialize(&self, _seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        Ok(())
+    fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
+        serialize_persistent_nbt(self, seq)
     }
 
-    fn deserialize(_seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        Ok(Self {
-            properties: Vec::new(),
-        })
+    fn deserialize(seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
+        deserialize_persistent_nbt(seq, Self::read_data, "debug_stick_state")
     }
 }
 
@@ -2952,14 +2974,12 @@ impl DataComponentCodec<Self> for ProvidesBannerPatternsImpl {
 }
 
 impl DataComponentCodec<Self> for RecipesImpl {
-    fn serialize(&self, _seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        Ok(())
+    fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
+        serialize_persistent_nbt(self, seq)
     }
 
-    fn deserialize(_seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        Ok(Self {
-            recipes: Cow::Borrowed(&[]),
-        })
+    fn deserialize(seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
+        deserialize_persistent_nbt(seq, Self::read_data, "recipes")
     }
 }
 
@@ -3346,27 +3366,22 @@ impl DataComponentCodec<Self> for SulfurCubeContentImpl {
 }
 
 impl DataComponentCodec<Self> for LockImpl {
-    fn serialize(&self, _seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        Ok(())
+    fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
+        serialize_persistent_nbt(self, seq)
     }
 
-    fn deserialize(_seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        Ok(Self {
-            predicate: pumpkin_nbt::compound::NbtCompound::new(),
-        })
+    fn deserialize(seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
+        deserialize_persistent_nbt(seq, Self::read_data, "lock")
     }
 }
 
 impl DataComponentCodec<Self> for ContainerLootImpl {
-    fn serialize(&self, _seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
-        Ok(())
+    fn serialize(&self, seq: &mut impl NetworkWriteExt) -> Result<(), WritingError> {
+        serialize_persistent_nbt(self, seq)
     }
 
-    fn deserialize(_seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
-        Ok(Self {
-            loot_table: String::new(),
-            seed: 0,
-        })
+    fn deserialize(seq: &mut impl NetworkReadExt) -> Result<Self, ReadingError> {
+        deserialize_persistent_nbt(seq, Self::read_data, "container_loot")
     }
 }
 

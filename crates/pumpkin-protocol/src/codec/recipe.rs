@@ -1,4 +1,6 @@
-use pumpkin_data::recipes::RecipeCategoryTypes;
+use pumpkin_data::recipes::{
+    CookingRecipeType, CraftingRecipeTypes, RECIPES_COOKING, RECIPES_CRAFTING, RecipeCategoryTypes,
+};
 
 use pumpkin_data::item::Item;
 use pumpkin_data::tag::Taggable;
@@ -146,5 +148,41 @@ impl DynamicRecipe {
             Self::SmithingTrim(r) => Some(&r.recipe_id),
             Self::SpecialCrafting(r) => Some(&r.recipe_id),
         }
+    }
+}
+
+/// A recipe the recipe book shows.
+#[derive(Clone, Copy)]
+pub enum DisplayedRecipe<'a> {
+    Crafting(&'static CraftingRecipeTypes),
+    Cooking(&'static CookingRecipeType),
+    DynamicCrafting(&'a OwnedCraftingRecipe),
+    DynamicCooking(&'a OwnedCookingRecipeType),
+}
+
+impl<'a> DisplayedRecipe<'a> {
+    /// The recipe with this display id, in the order `CRecipeBookAdd` hands them out.
+    #[must_use]
+    pub fn from_display_id(display_id: i32, dynamic_recipes: &'a [DynamicRecipe]) -> Option<Self> {
+        let crafting = RECIPES_CRAFTING
+            .iter()
+            .filter(|recipe| {
+                !matches!(
+                    recipe,
+                    CraftingRecipeTypes::CraftingSpecial(_)
+                        | CraftingRecipeTypes::CraftingDecoratedPot { .. }
+                )
+            })
+            .map(Self::Crafting);
+        let cooking = RECIPES_COOKING.iter().map(Self::Cooking);
+        let dynamic = dynamic_recipes.iter().filter_map(|recipe| match recipe {
+            DynamicRecipe::Crafting(recipe) => Some(Self::DynamicCrafting(recipe)),
+            DynamicRecipe::Cooking(recipe) => Some(Self::DynamicCooking(recipe)),
+            _ => None,
+        });
+        crafting
+            .chain(cooking)
+            .chain(dynamic)
+            .nth(usize::try_from(display_id).ok()?)
     }
 }

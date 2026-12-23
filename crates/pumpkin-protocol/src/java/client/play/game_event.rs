@@ -29,6 +29,7 @@ impl CGameEvent {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum GameEvent {
     NoRespawnBlockAvailable,
     BeginRaining,

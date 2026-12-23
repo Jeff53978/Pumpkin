@@ -5,6 +5,15 @@ use pumpkin_util::{math::vector3::Vector3, version::JavaMinecraftVersion};
 use crate::ser::NetworkWriteExt;
 use crate::{ClientPacket, IdOr, SoundEvent, codec::var_int::VarInt};
 
+/// A particle for the debris of an explosion, picked with a chance relative to its weight.
+#[derive(Clone, Copy, PartialEq)]
+pub struct ExplosionParticleInfo {
+    pub particle: VarInt,
+    pub scaling: f32,
+    pub speed: f32,
+    pub weight: VarInt,
+}
+
 /// Notifies the client that an explosion has occurred.
 ///
 /// This is a high-level packet that handles the visual, auditory, and physical
@@ -27,8 +36,8 @@ pub struct CExplosion {
     pub particle: VarInt,
     /// The sound to play (e.g., `minecraft:entity.generic.explode`).
     pub sound: IdOr<SoundEvent>,
-    /// The size of the block particles pool, used for debris visuals in 1.21.9+.
-    pub block_particles_pool_size: VarInt,
+    /// The particles that fly off the destroyed blocks, since 1.21.9.
+    pub block_particles: &'static [ExplosionParticleInfo],
 }
 
 impl CExplosion {
@@ -48,8 +57,17 @@ impl CExplosion {
             knockback,
             particle,
             sound,
-            block_particles_pool_size: VarInt(0),
+            block_particles: &[],
         }
+    }
+
+    #[must_use]
+    pub const fn with_block_particles(
+        mut self,
+        block_particles: &'static [ExplosionParticleInfo],
+    ) -> Self {
+        self.block_particles = block_particles;
+        self
     }
 }
 
@@ -99,7 +117,13 @@ impl ClientPacket for CExplosion {
             })?;
 
             if *version >= JavaMinecraftVersion::V_1_21_9 {
-                write.write_var_int(&self.block_particles_pool_size)?;
+                write.write_var_int(&VarInt(self.block_particles.len() as i32))?;
+                for info in self.block_particles {
+                    write.write_var_int(&info.particle)?;
+                    write.write_f32_be(info.scaling)?;
+                    write.write_f32_be(info.speed)?;
+                    write.write_var_int(&info.weight)?;
+                }
             }
 
             // Whether the explosion sound is played, added in 26.3
