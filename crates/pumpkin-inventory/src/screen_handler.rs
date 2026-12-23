@@ -58,6 +58,16 @@ use pumpkin_util::text::TextComponent;
 /// Offhand slot of the player screen handler
 pub const OFF_HAND_SCREEN_SLOT: i32 = 45;
 
+/// A new stack for a place that must still hold the expected one.
+pub struct StackChange {
+    pub expected: ItemStack,
+    pub item: ItemStack,
+}
+
+fn is_same_stack(first: &ItemStack, second: &ItemStack) -> bool {
+    (first.is_empty() && second.is_empty()) || first.are_equal(second)
+}
+
 /// Equipment slot behind a player screen handler slot (armor 5-8, offhand 45)
 #[must_use]
 pub const fn player_screen_equipment_slot(screen_slot: usize) -> Option<EquipmentSlot> {
@@ -818,6 +828,109 @@ pub trait ScreenHandler: Send + Sync {
         false
     }
 
+    /// How many items of `stack` a click may still put in the slot.
+    fn slot_space(&self, slot_index: usize, stack: &ItemStack) -> u8 {
+        let behaviour = self.get_behaviour();
+        let Some(slot) = behaviour.slots.get(slot_index) else {
+            return 0;
+        };
+        if !behaviour.can_put_in_slot(slot_index) || !slot.can_insert(stack) {
+            return 0;
+        }
+        let max_count = slot.get_max_item_count_for_stack(stack);
+        let current = slot.get_cloned_stack();
+        if current.is_empty() {
+            max_count
+        } else if current.are_items_and_components_equal(stack) {
+            max_count.saturating_sub(current.item_count)
+        } else {
+            0
+        }
+    }
+
+    /// Changes a slot, the cursor and optionally a whole other inventory in one step, under the
+    /// rules a click has. Returns `false` without changing anything when a rule forbids it or
+    /// when one of the places no longer holds the expected stack.
+    fn change_slot_and_cursor(
+        &self,
+        player: &dyn InventoryPlayer,
+        slot_index: usize,
+        slot_change: &StackChange,
+        cursor_change: &StackChange,
+        other: Option<(&dyn Inventory, &[StackChange])>,
+    ) -> bool {
+        let behaviour = self.get_behaviour();
+        let Some(slot) = behaviour.slots.get(slot_index).cloned() else {
+            return false;
+        };
+        let mut cursor_stack = behaviour
+            .cursor_stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = slot.get_cloned_stack();
+        if !is_same_stack(&current, &slot_change.expected)
+            || !is_same_stack(&cursor_stack, &cursor_change.expected)
+            || other.is_some_and(|(inventory, changes)| {
+                changes.len() != inventory.size()
+                    || changes.iter().enumerate().any(|(index, change)| {
+                        !is_same_stack(&inventory.get_stack(index), &change.expected)
+                    })
+            })
+        {
+            return false;
+        }
+
+        let item = &slot_change.item;
+        if !is_same_stack(&current, item) {
+            let can_grab = behaviour.can_grab_from_slot(slot_index);
+            let matching_stack = current.are_items_and_components_equal(item);
+            if item.is_empty() || (matching_stack && item.item_count < current.item_count) {
+                if !can_grab {
+                    return false;
+                }
+                let count = if item.is_empty() {
+                    current.item_count
+                } else {
+                    current.item_count - item.item_count
+                };
+                let taken = slot.safe_take(count, count, player);
+                if taken.item_count != count {
+                    let rest = slot.insert_stack(taken);
+                    if !rest.is_empty() {
+                        player.drop_item(rest, false);
+                    }
+                    return false;
+                }
+            } else {
+                let replaces = !current.is_empty() && !matching_stack;
+                if !behaviour.can_put_in_slot(slot_index)
+                    || !slot.can_insert(item)
+                    || item.item_count > slot.get_max_item_count_for_stack(item)
+                    || (replaces && (!can_grab || !slot.allow_modification(player)))
+                {
+                    return false;
+                }
+                slot.set_stack(item.clone());
+            }
+            if self.window_type().is_none()
+                && let Some(equipment_slot) = player_screen_equipment_slot(slot_index)
+            {
+                player.enqueue_equipment_change(&equipment_slot, &slot.get_cloned_stack());
+            }
+        }
+
+        *cursor_stack = cursor_change.item.clone();
+        if let Some((inventory, changes)) = other {
+            for (index, change) in changes.iter().enumerate() {
+                // The slot can be part of this inventory, and then it already has its new stack
+                if !is_same_stack(&inventory.get_stack(index), &change.item) {
+                    inventory.set_stack(index, change.item.clone());
+                }
+            }
+        }
+        true
+    }
+
     /// Whether a double click may collect from this slot, which excludes the result slots of
     /// some menus.
     ///
@@ -1549,7 +1662,7 @@ impl ScreenHandlerBehaviour {
         index >= self.container_slots || self.allow_put_items
     }
 
-    const fn can_grab_from_slot(&self, index: usize) -> bool {
+    pub const fn can_grab_from_slot(&self, index: usize) -> bool {
         index >= self.container_slots || self.allow_grab_items
     }
 

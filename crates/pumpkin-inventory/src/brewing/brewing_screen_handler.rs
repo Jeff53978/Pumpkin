@@ -129,7 +129,7 @@ impl ScreenHandler for BrewingScreenHandler {
         self.default_on_closed(player);
     }
 
-    fn quick_move(&mut self, _player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
+    fn quick_move(&mut self, player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
         let mut clicked = ItemStack::EMPTY.clone();
         let slot = self.get_behaviour().slots.get(slot_index as usize).cloned();
 
@@ -142,10 +142,13 @@ impl ScreenHandler for BrewingScreenHandler {
             clicked = stack.clone();
 
             if slot_index >= 5 {
+                let slots = &self.get_behaviour().slots;
+                let ingredient = slots[Self::INGREDIENT_SLOT].can_insert(&clicked);
+                let potion = (Self::BOTTLE_SLOT_START..=Self::BOTTLE_SLOT_END)
+                    .any(|bottle| slots[bottle].can_insert(&clicked));
                 if is_fuel(&clicked) {
                     if self.insert_item(&mut stack, 4, 5, false)
-                        || (is_ingredient(clicked.item)
-                            && !self.insert_item(&mut stack, 3, 4, false))
+                        || (ingredient && !self.insert_item(&mut stack, 3, 4, false))
                     {
                         // Unlike the arms below this one returns after a successful
                         // move, so the source slot has to be written back here.
@@ -156,11 +159,11 @@ impl ScreenHandler for BrewingScreenHandler {
                         }
                         return ItemStack::EMPTY.clone();
                     }
-                } else if is_ingredient(clicked.item) {
+                } else if ingredient {
                     if !self.insert_item(&mut stack, 3, 4, false) {
                         return ItemStack::EMPTY.clone();
                     }
-                } else if is_potion_item(clicked.item) {
+                } else if potion {
                     if !self.insert_item(&mut stack, 0, 3, false) {
                         return ItemStack::EMPTY.clone();
                     }
@@ -192,6 +195,8 @@ impl ScreenHandler for BrewingScreenHandler {
             if stack.item_count == clicked.item_count {
                 return ItemStack::EMPTY.clone();
             }
+
+            slot.on_take_item(player, &clicked);
         }
 
         clicked
@@ -229,7 +234,8 @@ impl Slot for BrewingPotionSlot {
     }
 
     fn can_insert(&self, stack: &ItemStack) -> bool {
-        is_potion_item(stack.item)
+        // The inventory also knows the datapack recipes
+        is_potion_item(stack.item) || self.inventory.is_valid_slot_for(self.index, stack)
     }
 
     fn get_max_item_count(&self) -> u8 {
@@ -300,7 +306,8 @@ impl Slot for BrewingIngredientSlot {
     }
 
     fn can_insert(&self, stack: &ItemStack) -> bool {
-        is_ingredient(stack.item)
+        // The inventory also knows the datapack recipes
+        is_ingredient(stack.item) || self.inventory.is_valid_slot_for(self.index, stack)
     }
 
     fn get_stack(&self) -> ItemStack {

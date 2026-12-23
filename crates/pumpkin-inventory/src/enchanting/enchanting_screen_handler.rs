@@ -20,6 +20,31 @@ use crate::{
     window_property::{EnchantmentTable, WindowProperty},
 };
 
+/// Vanilla `EnchantmentMenu`'s item slot: holds a single item.
+struct EnchantedItemSlot(NormalSlot);
+
+impl Slot for EnchantedItemSlot {
+    fn get_inventory(&self) -> Arc<dyn Inventory> {
+        self.0.get_inventory()
+    }
+
+    fn get_index(&self) -> usize {
+        self.0.get_index()
+    }
+
+    fn set_id(&self, id: usize) {
+        self.0.set_id(id);
+    }
+
+    fn get_max_item_count(&self) -> u8 {
+        1
+    }
+
+    fn mark_dirty(&self) {
+        self.0.mark_dirty();
+    }
+}
+
 struct LapisSlot(NormalSlot);
 
 fn is_lapis(stack: &ItemStack) -> bool {
@@ -54,6 +79,9 @@ impl Slot for LapisSlot {
     }
 }
 
+/// Counts the shelves around the open table, like the level access of vanilla `EnchantmentMenu`.
+pub type BookshelfCounter = Box<dyn Fn() -> i32 + Send + Sync>;
+
 pub struct EnchantingTableScreenHandler {
     pub inventory: Arc<dyn Inventory>,
     behaviour: ScreenHandlerBehaviour,
@@ -61,7 +89,7 @@ pub struct EnchantingTableScreenHandler {
     pub enchantment_id: [i32; 3],
     pub enchantment_level: [i32; 3],
     pub enchantment_seed: i32,
-    pub bookshelf_count: i32,
+    count_bookshelves: BookshelfCounter,
 }
 
 impl EnchantingTableScreenHandler {
@@ -70,7 +98,7 @@ impl EnchantingTableScreenHandler {
         player_inventory: &Arc<PlayerInventory>,
         inventory: &Arc<dyn Inventory>,
         enchantment_seed: i32,
-        bookshelf_count: i32,
+        count_bookshelves: BookshelfCounter,
     ) -> Self {
         let mut handler = Self {
             inventory: inventory.clone(),
@@ -79,11 +107,14 @@ impl EnchantingTableScreenHandler {
             enchantment_id: [-1; 3],
             enchantment_level: [-1; 3],
             enchantment_seed,
-            bookshelf_count,
+            count_bookshelves,
         };
 
         // Enchanting slots: 0 is item, 1 is lapis
-        handler.add_slot(Arc::new(NormalSlot::new(inventory.clone(), 0)));
+        handler.add_slot(Arc::new(EnchantedItemSlot(NormalSlot::new(
+            inventory.clone(),
+            0,
+        ))));
         handler.add_slot(Arc::new(LapisSlot::new(inventory.clone())));
 
         let player_inventory: Arc<dyn Inventory> = player_inventory.clone();
@@ -92,6 +123,7 @@ impl EnchantingTableScreenHandler {
         handler
     }
 
+    /// Vanilla `EnchantmentMenu.slotsChanged`.
     pub fn update_enchantments(&mut self, player: &dyn InventoryPlayer) {
         let item = self.inventory.get_stack(0);
 
@@ -113,10 +145,11 @@ impl EnchantingTableScreenHandler {
                     self.enchantment_level[i] = -1;
                 }
             } else {
+                let bookshelf_count = (self.count_bookshelves)();
                 let mut random = LegacyRand::from_seed(self.enchantment_seed as u64);
 
                 for i in 0..3 {
-                    let level = self.calculate_level_requirement(&mut random, i);
+                    let level = Self::calculate_level_requirement(&mut random, i, bookshelf_count);
                     self.level_requirements[i] = if level < i as i32 + 1 { 0 } else { level };
                 }
 
@@ -149,7 +182,7 @@ impl EnchantingTableScreenHandler {
                     &mut self.level_requirements,
                     &mut self.enchantment_id,
                     &mut self.enchantment_level,
-                    self.bookshelf_count,
+                    bookshelf_count,
                 ) {
                     for i in 0..3 {
                         self.level_requirements[i] = 0;
@@ -162,14 +195,14 @@ impl EnchantingTableScreenHandler {
         self.send_property_updates();
     }
 
-    fn calculate_level_requirement(&self, random: &mut LegacyRand, slot: usize) -> i32 {
-        let b = self.bookshelf_count;
+    /// Vanilla `EnchantmentHelper.getEnchantmentCost`.
+    fn calculate_level_requirement(random: &mut LegacyRand, slot: usize, b: i32) -> i32 {
         let level = random.next_bounded_i32(8) + 1 + (b >> 1) + random.next_bounded_i32(b + 1);
 
         match slot {
             0 => (level / 3).max(1),
-            1 => (level * 2 / 3 + 7).max(1),
-            2 => level.max(b * 2).max(1),
+            1 => level * 2 / 3 + 1,
+            2 => level.max(b * 2),
             _ => 0,
         }
     }
@@ -379,8 +412,9 @@ impl ScreenHandler for EnchantingTableScreenHandler {
             return false;
         }
 
+        // Vanilla `Player.onEnchantmentPerformed` takes the levels in creative too
+        player.add_experience_levels(-(id + 1));
         if !player.is_creative() {
-            player.add_experience_levels(-(id + 1));
             lapis_stack.decrement(lapis_cost);
             self.inventory.set_stack(1, lapis_stack);
         }
@@ -414,12 +448,12 @@ impl ScreenHandler for EnchantingTableScreenHandler {
             1,
         );
 
-        player.on_enchanted_item(level_req);
+        player.on_enchanted_item(id + 1);
 
         true
     }
 
-    fn quick_move(&mut self, player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
+    fn quick_move(&mut self, _player: &dyn InventoryPlayer, slot_index: i32) -> ItemStack {
         let mut stack_left = ItemStack::EMPTY.clone();
         let slot = self.get_behaviour().slots[slot_index as usize].clone();
 
@@ -454,9 +488,6 @@ impl ScreenHandler for EnchantingTableScreenHandler {
             } else {
                 slot.set_stack(slot_stack);
             }
-
-            // CRITICAL FIX: Ensure the client is notified when shift-clicking items into the slots
-            self.update_enchantments(player);
         }
 
         stack_left
@@ -469,8 +500,13 @@ impl ScreenHandler for EnchantingTableScreenHandler {
         action_type: pumpkin_protocol::java::server::play::SlotActionType,
         player: &dyn InventoryPlayer,
     ) {
+        let previous: [ItemStack; 2] = std::array::from_fn(|slot| self.inventory.get_stack(slot));
         self.internal_on_slot_click(slot_index, button, action_type, player);
-        if slot_index == 0 || slot_index == 1 {
+        // Shift clicks, drags and double clicks change the enchant slots through another index
+        if slot_index == 0
+            || slot_index == 1
+            || (0..2).any(|slot| !self.inventory.get_stack(slot).are_equal(&previous[slot]))
+        {
             self.update_enchantments(player);
         }
     }
@@ -486,6 +522,22 @@ mod tests {
         assert!(is_lapis(&ItemStack::new(1, &Item::LAPIS_LAZULI)));
         assert!(!is_lapis(&ItemStack::new(1, &Item::DIRT)));
     }
+
+    #[test]
+    fn fifteen_shelves_give_the_vanilla_level_range() {
+        let level = EnchantingTableScreenHandler::calculate_level_requirement;
+        for seed in 0..500 {
+            let mut random = LegacyRand::from_seed(seed);
+            let levels: [i32; 3] = std::array::from_fn(|slot| level(&mut random, slot, 15));
+            assert!((2..=10).contains(&levels[0]), "top slot {}", levels[0]);
+            assert!((6..=21).contains(&levels[1]), "middle slot {}", levels[1]);
+            assert_eq!(levels[2], 30);
+        }
+        // The table from the bug report: thirteen shelves reach at most level 27
+        let mut random = LegacyRand::from_seed(1);
+        assert!((26..=27).contains(&level(&mut random, 2, 13)));
+    }
+
     /// Pumpkin-MC/Pumpkin#4703
     #[test]
     fn books_get_offers_from_the_table() {
