@@ -5,6 +5,7 @@ use crate::block::GetInsideCollisionShapeArgs;
 use crate::block::OnEntityCollisionArgs;
 use crate::block::PlacedArgs;
 use crate::block::entities::end_portal::EndPortalBlockEntity;
+use crate::world::portal::PortalType;
 use pumpkin_data::dimension::Dimension;
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::math::boundingbox::BoundingBox;
@@ -28,9 +29,12 @@ impl BlockBehaviour for EndPortalBlock {
         if Arc::ptr_eq(&target_world, args.world) {
             return;
         }
-        args.entity
-            .get_entity()
-            .try_use_portal(args.entity, target_world, *args.position);
+        args.entity.get_entity().try_use_portal(
+            args.entity,
+            target_world,
+            *args.position,
+            PortalType::End,
+        );
     }
 
     fn placed(&self, args: PlacedArgs<'_>) {

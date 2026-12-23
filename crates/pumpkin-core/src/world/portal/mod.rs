@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::block::entities::end_gateway::GatewayExit;
 use pumpkin_data::Block;
 use pumpkin_data::block_properties::{HorizontalAxis, NetherPortalLikeProperties};
 use pumpkin_data::dimension::Dimension;
@@ -40,6 +41,13 @@ impl From<&PortalSearchResult> for SourcePortalInfo {
 pub enum PortalType {
     Nether,
     End,
+    EndGateway,
+}
+
+/// Where a finished lookup leads. A gateway places its exit on the world tick.
+pub(crate) enum PortalDestination {
+    Ready(TeleportTransition),
+    Gateway(Arc<()>, Option<GatewayExit>),
 }
 
 impl PortalType {
@@ -88,7 +96,7 @@ impl PortalType {
         entity: &dyn crate::entity::EntityBase,
     ) -> u32 {
         match self {
-            Self::End => 0,
+            Self::End | Self::EndGateway => 0,
             Self::Nether => {
                 let entity_type = entity.get_entity().entity_type;
                 let level_info = current_world.level_info.load();
@@ -117,6 +125,8 @@ impl PortalType {
         source_portal: Option<&SourcePortalInfo>,
     ) -> Option<TeleportTransition> {
         match self {
+            // Gateways look for their exit through `EndGatewayBlockEntity::prepare_exit`.
+            Self::EndGateway => None,
             Self::End => {
                 let is_end_portal = dest_world.dimension == Dimension::THE_END
                     || current_level.dimension == Dimension::THE_END;
@@ -269,63 +279,49 @@ impl PortalType {
 
                 let mut exit_portal =
                     NetherPortal::search_for_portal(&dest_world, approximate_exit_pos).await;
-
-                if exit_portal.is_none() {
-                    let center_chunk =
-                        Vector2::new(approximate_exit_pos.0.x >> 4, approximate_exit_pos.0.z >> 4);
-                    for dx in -1..=1 {
-                        for dz in -1..=1 {
-                            let chunk_pos = Vector2::new(center_chunk.x + dx, center_chunk.y + dz);
-                            dest_world
-                                .level
-                                .try_get_or_fetch_chunk(chunk_pos, |_| ())
-                                .await?;
+                // A spectator only goes through to a portal that already exists.
+                if exit_portal.is_none() && !caller.is_spectator() {
+                    // Vanilla searches and creates in one go. Here another traveller may have
+                    // created the portal since the search above.
+                    let _creating = dest_world.portal_creation_lock.lock().await;
+                    exit_portal =
+                        NetherPortal::search_for_portal(&dest_world, approximate_exit_pos).await;
+                    if exit_portal.is_none() {
+                        exit_portal = NetherPortal::create_exit_portal(
+                            &dest_world,
+                            approximate_exit_pos,
+                            source_portal_axis,
+                        )
+                        .await;
+                        if exit_portal.is_none() {
+                            tracing::error!(
+                                "Unable to create a portal, likely target out of worldborder"
+                            );
                         }
                     }
-
-                    if let Some((build_pos, axis, is_fallback)) = NetherPortal::find_safe_location(
-                        &dest_world,
-                        approximate_exit_pos,
-                        source_portal_axis,
-                    ) {
-                        NetherPortal::build_portal_frame(&dest_world, build_pos, axis, is_fallback);
-                        exit_portal = Some(PortalSearchResult {
-                            lower_corner: build_pos,
-                            axis,
-                            width: 2,
-                            height: 3,
-                        });
-                    }
                 }
+                let exit_portal = exit_portal?;
 
-                let (final_pos, yaw) = exit_portal.map_or_else(
-                    || (approximate_exit_pos.0.to_f64(), None),
-                    |exit_portal| {
-                        let relative_offset = source_portal.map_or_else(
-                            || Vector3::new(0.5, 0.0, 0.0),
-                            |source| {
-                                let source_result = PortalSearchResult {
-                                    lower_corner: source.lower_corner,
-                                    axis: source.axis,
-                                    width: source.width,
-                                    height: source.height,
-                                };
-                                source_result.entity_pos_in_portal(pos, &dimensions)
-                            },
-                        );
-                        let target_pos =
-                            exit_portal.calculate_exit_position(relative_offset, &dimensions);
-                        let collision_free_pos =
-                            exit_portal.find_open_position(&dest_world, target_pos, &dimensions);
-                        let yaw = exit_portal.teleport_yaw_turn(source_portal_axis);
-                        (collision_free_pos, Some(yaw))
+                let relative_offset = source_portal.map_or_else(
+                    || Vector3::new(0.5, 0.0, 0.0),
+                    |source| {
+                        let source_result = PortalSearchResult {
+                            lower_corner: source.lower_corner,
+                            axis: source.axis,
+                            width: source.width,
+                            height: source.height,
+                        };
+                        source_result.entity_pos_in_portal(pos, &dimensions)
                     },
                 );
+                let target_pos = exit_portal.calculate_exit_position(relative_offset, &dimensions);
+                let position = exit_portal.find_open_position(&dest_world, target_pos, &dimensions);
+                let yaw = exit_portal.teleport_yaw_turn(source_portal_axis);
 
                 Some(TeleportTransition {
                     new_world: dest_world,
-                    position: final_pos,
-                    yaw,
+                    position,
+                    yaw: Some(yaw),
                     pitch: None,
                     relative_rotation: true,
                     missing_respawn_block: false,
@@ -370,6 +366,8 @@ pub struct PortalProcessor {
     pub inside_portal_this_tick: bool,
     pub destination_world: Arc<World>,
     pub source_portal: Option<SourcePortalInfo>,
+    /// The running exit lookup of an End gateway. Each lookup owns its own allocation.
+    pub(crate) gateway_request: Option<Arc<()>>,
 }
 
 impl PortalProcessor {
@@ -385,6 +383,7 @@ impl PortalProcessor {
             inside_portal_this_tick: true,
             destination_world,
             source_portal: None,
+            gateway_request: None,
         }
     }
 

@@ -1,13 +1,17 @@
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
 use pumpkin_data::{
-    Block, BlockDirection, BlockState, BlockStateId, Rotation,
+    Block, BlockState, BlockStateId, Rotation,
     block_properties::{Axis, HorizontalAxis, NetherPortalLikeProperties},
     dimension::Dimension,
     entity::EntityType,
+    environment_attribute::EnvironmentAttribute,
 };
 use pumpkin_macros::pumpkin_block;
-use pumpkin_util::{Difficulty, GameMode, math::vector3::Vector3};
+use pumpkin_util::{
+    GameMode,
+    math::{position::BlockPos, vector3::Vector3, wrap_degrees},
+};
 use rand::RngExt;
 use uuid::Uuid;
 
@@ -16,8 +20,16 @@ use crate::{
         BlockBehaviour, GetStateForNeighborUpdateArgs, OnEntityCollisionArgs, OnStateReplacedArgs,
         RandomTickArgs,
     },
-    entity::{EntityBase, r#type::from_type},
-    world::{World, portal::nether::NetherPortal},
+    entity::{
+        EntityBase,
+        mob::spawn::{EntitySpawnReason, finalize_spawn},
+        r#type::from_type,
+    },
+    world::{
+        World,
+        natural_spawner::{any_player_close_enough_for_spawning, is_valid_spawn_floor},
+        portal::{PortalType, nether::NetherPortal},
+    },
 };
 
 #[pumpkin_block("minecraft:nether_portal")]
@@ -40,6 +52,52 @@ impl NetherPortalBlock {
             }),
             _ => 0,
         }
+    }
+
+    /// Vanilla `EntityTypes.ZOMBIFIED_PIGLIN.spawn(level, pos.above(), EntitySpawnReason.STRUCTURE)`
+    /// in `NetherPortalBlock.randomTick`.
+    fn spawn_zombified_piglin(world: &Arc<World>, pos: &BlockPos) -> bool {
+        let mut bottom_pos = *pos;
+        while bottom_pos.0.y >= world.min_y && world.get_block(&bottom_pos) == &Block::NETHER_PORTAL
+        {
+            bottom_pos = bottom_pos.down();
+        }
+
+        if !is_valid_spawn_floor(
+            world.get_block_state(&bottom_pos),
+            &EntityType::ZOMBIFIED_PIGLIN,
+        ) {
+            return false;
+        }
+
+        let spawn_pos = Vector3::new(
+            f64::from(bottom_pos.0.x) + 0.5,
+            f64::from(bottom_pos.0.y + 1),
+            f64::from(bottom_pos.0.z) + 0.5,
+        );
+        let mob = from_type(
+            &EntityType::ZOMBIFIED_PIGLIN,
+            spawn_pos,
+            world,
+            Uuid::new_v4(),
+        );
+        let yaw = wrap_degrees(rand::rng().random::<f32>() * 360.0);
+        let entity = mob.get_entity();
+        entity.set_rotation(yaw, 0.0);
+        entity.body_yaw.store(yaw);
+        finalize_spawn(&mob, world, EntitySpawnReason::Structure, None);
+        entity.set_portal_cooldown();
+
+        if !world.spawn_entity(mob.clone()) {
+            return false;
+        }
+        if let Some(m) = mob.get_mob() {
+            m.play_ambient_sound();
+        }
+        if let Some(vehicle) = entity.get_vehicle() {
+            vehicle.get_entity().set_portal_cooldown();
+        }
+        true
     }
 }
 
@@ -69,55 +127,23 @@ impl BlockBehaviour for NetherPortalBlock {
     }
 
     fn random_tick(&self, args: RandomTickArgs<'_>) {
-        let level_info = args.world.level_info.load();
-        let difficulty = level_info.difficulty;
-        if !level_info.game_rules.spawn_mobs
-            || difficulty == Difficulty::Peaceful
-            || !args.world.dimension.nether_portal_spawns_piglin
+        if !args.world.should_spawn_monsters()
+            || !args.world.environment_attributes().get_value_bool(
+                EnvironmentAttribute::GameplayNetherPortalSpawnsPiglin,
+                args.position,
+            )
         {
             return;
         }
 
-        let difficulty_id = difficulty as u32;
-        let roll = rand::rng().random_range(0..2000);
-        if roll >= difficulty_id {
-            return;
-        }
-
-        let player_close = args
-            .world
-            .get_closest_player(args.position.to_centered_f64(), 128.0)
-            .is_some();
-        if !player_close {
-            return;
-        }
-
-        let mut bottom_pos = *args.position;
-        while args.world.get_block(&bottom_pos) == &Block::NETHER_PORTAL {
-            bottom_pos = bottom_pos.down();
-        }
-
-        if args
-            .world
-            .get_block_state(&bottom_pos)
-            .is_side_solid(BlockDirection::Up)
+        let difficulty_id = args.world.level_info.load().difficulty as u32;
+        if rand::rng().random_range(0..2000) >= difficulty_id
+            || !any_player_close_enough_for_spawning(args.world, args.position)
         {
-            let spawn_pos = Vector3::new(
-                bottom_pos.0.x as f64 + 0.5,
-                (bottom_pos.0.y + 1) as f64,
-                bottom_pos.0.z as f64 + 0.5,
-            );
-            let mob = from_type(
-                &EntityType::ZOMBIFIED_PIGLIN,
-                spawn_pos,
-                args.world,
-                Uuid::new_v4(),
-            );
-            mob.get_entity()
-                .portal_cooldown
-                .store(300, Ordering::Relaxed);
-            args.world.spawn_entity(mob);
+            return;
         }
+
+        Self::spawn_zombified_piglin(args.world, args.position);
     }
 
     fn on_entity_collision(&self, args: OnEntityCollisionArgs<'_>) {
@@ -141,9 +167,12 @@ impl BlockBehaviour for NetherPortalBlock {
             args.position,
             target_world.dimension.minecraft_name
         );
-        args.entity
-            .get_entity()
-            .try_use_portal(args.entity, target_world, *args.position);
+        args.entity.get_entity().try_use_portal(
+            args.entity,
+            target_world,
+            *args.position,
+            PortalType::Nether,
+        );
     }
 
     fn on_state_replaced(&self, args: OnStateReplacedArgs<'_>) {
