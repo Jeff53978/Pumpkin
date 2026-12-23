@@ -148,6 +148,24 @@ codegen-units = 16
 [profile.release.package.pumpkin-wasm-host]
 codegen-units = 16
 
+# Release with thin LTO: the final link uses every core instead of one. Each codegen unit is one LTO
+# module and the largest module bounds the link time, so only the two biggest crates stay split.
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+
+[profile.release-fast.package.pumpkin-core]
+codegen-units = 8
+
+[profile.release-fast.package.pumpkin-data]
+codegen-units = 1
+
+[profile.release-fast.package.pumpkin-world]
+codegen-units = 1
+
+[profile.release-fast.package.pumpkin-protocol]
+codegen-units = 1
+
 [profile.bench]
 debug = true
 
