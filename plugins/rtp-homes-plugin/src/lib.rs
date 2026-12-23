@@ -456,16 +456,18 @@ const fn seconds_ceil(ticks: u64) -> u64 {
 
 struct Shared {
     data_dir: PathBuf,
-    config: Mutex<Config>,
+    config: Mutex<Arc<Config>>,
     state: Mutex<State>,
 }
 
 impl Shared {
-    fn config(&self) -> Config {
-        self.config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    fn config(&self) -> Arc<Config> {
+        Arc::clone(
+            &self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -604,7 +606,7 @@ impl Plugin for RtpHomesPlugin {
             | 1;
         let shared = Arc::new(Shared {
             data_dir,
-            config: Mutex::new(config),
+            config: Mutex::new(Arc::new(config)),
             state: Mutex::new(State {
                 rng: seed,
                 homes,
