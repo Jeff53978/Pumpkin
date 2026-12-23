@@ -2,7 +2,7 @@
 
 use pumpkin_plugin_api::data_components::DataComponent;
 
-pub const ALL: [(&str, DataComponent); 122] = [
+pub const ALL: [(&str, DataComponent); 123] = [
     ("custom-data", DataComponent::CustomData),
     ("max-stack-size", DataComponent::MaxStackSize),
     ("max-damage", DataComponent::MaxDamage),
@@ -152,4 +152,5 @@ pub const ALL: [(&str, DataComponent); 122] = [
     ("sign-text-back", DataComponent::SignTextBack),
     ("waxed", DataComponent::Waxed),
     ("cushion-color", DataComponent::CushionColor),
+    ("dispense-behavior", DataComponent::DispenseBehavior),
 ];

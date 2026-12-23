@@ -19,7 +19,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 use pumpkin_plugin_api::{
@@ -41,6 +41,7 @@ use pumpkin_plugin_api::{
     player::Player,
     scheduler::schedule_delayed_task,
     text::TextComponent,
+    wit::pumpkin::plugin::game_rules::GameRule,
     world::World,
 };
 use serde::{Deserialize, Serialize};
@@ -59,11 +60,16 @@ const SLOT_LEGGINGS: i32 = 37;
 const SLOT_CHESTPLATE: i32 = 38;
 const SLOT_HELMET: i32 = 39;
 const SLOT_OFFHAND: i32 = 40;
-const SLOT_CURSOR: i32 = -1;
 const PAGE_SIZE: usize = 36;
 const TICKS_PER_SECOND: u64 = 20;
+/// Blocks around a grave in which a player has its missing visuals put back.
+const VISUALS_CHECK_RANGE: f64 = 48.0;
 const COMPASS_ID: &str = "minecraft:compass";
 const GRAVE_BLOCK: &str = "minecraft:barrier";
+const RESPAWN_COMPASS_DELAY: u64 = 5;
+const JOIN_COMPASS_DELAY: u64 = 10;
+/// Tries to hand out compasses while the player is still being respawned.
+const COMPASS_ATTEMPTS: u32 = 10;
 const FLAGS_NOTIFY_ALL: &[&str] = &[];
 /// Vanilla replaceable blocks of `universal_graves:replaceable`.
 const REPLACEABLE: &[&str] = &[
@@ -152,7 +158,7 @@ struct Saved {
     /// Display entities of graves that were gone from their unloaded chunk when the grave was
     /// removed or rebuilt: (world, dimension, uuid).
     #[serde(default)]
-    stale_visuals: Vec<(String, String, String)>,
+    stale_visuals: HashSet<(String, String, String)>,
 }
 
 enum UiKind {
@@ -198,6 +204,8 @@ struct State {
     uis: HashMap<String, OpenUi>,
     teleports: Vec<Teleport>,
     invulnerable: HashSet<String>,
+    /// Graves whose compass a player carried when they died. They get those back on respawn.
+    carried_compasses: HashMap<String, Vec<u64>>,
     /// Graves somebody is taking items from or moving. Those steps wait on the server, and
     /// another click in the meantime would see the same items again.
     busy: HashSet<u64>,
@@ -279,10 +287,30 @@ fn load_config(data_dir: &Path) -> Config {
 }
 
 fn load_saved(data_dir: &Path) -> Saved {
-    fs::read_to_string(data_dir.join("graves.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    let path = data_dir.join("graves.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Saved::default(),
+        Err(error) => {
+            error!(%error, "Could not read graves.json, starting without the stored graves");
+            keep_broken(&path);
+            return Saved::default();
+        }
+    };
+    serde_json::from_str(&text).unwrap_or_else(|error| {
+        error!(%error, "graves.json is invalid, starting without the stored graves");
+        keep_broken(&path);
+        Saved::default()
+    })
+}
+
+/// Sets an unreadable graves.json aside, so the next save does not overwrite it.
+fn keep_broken(path: &Path) {
+    let kept = path.with_file_name(format!("graves.json.broken-{}", now_seconds()));
+    match fs::rename(path, &kept) {
+        Ok(()) => error!(path = %kept.display(), "The unreadable graves.json was kept"),
+        Err(error) => error!(%error, "Could not set the unreadable graves.json aside"),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -771,16 +799,36 @@ impl Check {
 
 fn min_max_y(world: &World) -> (i32, i32) {
     let min = world.get_min_y();
-    // Overworld style dimensions start below zero and are 384 high, the others 256.
-    let height = if min < 0 { 384 } else { 256 };
-    (min, min + height - 1)
+    (min, (world.get_max_y() - 1).max(min))
 }
 
-fn is_valid_pos(config: &Config, world: &World, pos: [i32; 3], any_block: bool) -> Check {
+/// Where the other graves of this world are, also those whose block is missing.
+fn taken_positions(state: &State, world: &World) -> HashSet<[i32; 3]> {
+    let (name, dimension) = (world.get_name(), world.get_dimension());
+    state
+        .saved
+        .graves
+        .iter()
+        .filter(|grave| grave.world == name && grave.dimension == dimension)
+        .map(|grave| grave.pos)
+        .collect()
+}
+
+fn is_valid_pos(
+    config: &Config,
+    world: &World,
+    taken: &HashSet<[i32; 3]>,
+    pos: [i32; 3],
+    any_block: bool,
+) -> Check {
     let (min_y, max_y) = min_max_y(world);
     let inside_border =
         !config.placement.move_inside_world_border || within_border(world, pos[0], pos[2]);
-    if !(can_replace(world, pos, any_block) && inside_border && pos[1] >= min_y && pos[1] <= max_y)
+    if taken.contains(&pos)
+        || !(can_replace(world, pos, any_block)
+            && inside_border
+            && pos[1] >= min_y
+            && pos[1] <= max_y)
     {
         return Check::Block;
     }
@@ -806,12 +854,13 @@ fn random_below(limit: u32) -> u32 {
 fn find_pos(
     config: &Config,
     world: &World,
+    taken: &HashSet<[i32; 3]>,
     origin: [i32; 3],
     max_distance: i32,
     any_block: bool,
     iteration: i32,
 ) -> (Option<[i32; 3]>, Check) {
-    let mut result = is_valid_pos(config, world, origin, any_block);
+    let mut result = is_valid_pos(config, world, taken, origin, any_block);
     if result == Check::Allow {
         return (Some(origin), result);
     }
@@ -830,7 +879,7 @@ fn find_pos(
                         origin[1] - line + oy,
                         origin[2] - line + oz,
                     ];
-                    let temp = is_valid_pos(config, world, pos, any_block);
+                    let temp = is_valid_pos(config, world, taken, pos, any_block);
                     if temp.priority() >= result.priority() {
                         result = temp;
                     }
@@ -856,6 +905,7 @@ fn find_pos(
         return find_pos(
             config,
             world,
+            taken,
             shifted,
             max_distance,
             any_block,
@@ -868,6 +918,7 @@ fn find_pos(
 fn find_grave_position(
     config: &Config,
     world: &World,
+    taken: &HashSet<[i32; 3]>,
     block: [i32; 3],
     max_distance: i32,
     any_block: bool,
@@ -894,13 +945,13 @@ fn find_grave_position(
             pos[1] -= 1;
         }
     }
-    let first = is_valid_pos(config, world, pos, false);
+    let first = is_valid_pos(config, world, taken, pos, false);
     if first == Check::Allow {
         return (Some(pos), first);
     }
-    let (found, check) = find_pos(config, world, pos, max_distance, false, 0);
+    let (found, check) = find_pos(config, world, taken, pos, max_distance, false, 0);
     if found.is_none() && any_block {
-        return find_pos(config, world, pos, max_distance, true, 0);
+        return find_pos(config, world, taken, pos, max_distance, true, 0);
     }
     (found, check)
 }
@@ -950,10 +1001,7 @@ fn find_entity(
     world: &World,
     uuid: &str,
 ) -> Option<pumpkin_plugin_api::wit::pumpkin::plugin::world::Entity> {
-    world
-        .get_entities()
-        .into_iter()
-        .find(|entity| entity.get_uuid().to_string() == uuid)
+    world.get_entity_by_uuid(parse_uuid(uuid)?)
 }
 
 async fn spawn_visuals(config: &Config, world: &World, grave: &mut Grave, game_time: i64) {
@@ -1022,28 +1070,43 @@ fn remove_visuals(shared: &Shared, world: &World, grave: &Grave) {
 }
 
 fn clear_stale_visuals(shared: &Shared, server: &Server) {
-    let stale = shared.state().saved.stale_visuals.clone();
-    if stale.is_empty() {
+    if shared.state().saved.stale_visuals.is_empty() {
         return;
     }
-    let mut gone = Vec::new();
-    for (world_name, dimension, uuid) in stale {
-        let Some(world) = find_world(server, &world_name, &dimension) else {
-            continue;
-        };
-        if let Some(entity) = find_entity(&world, &uuid) {
-            entity.remove();
-            gone.push(uuid);
+    // One pass over what is loaded: the list can be far longer than the entity list, and this
+    // runs inside the server tick.
+    for world in server.get_all_worlds() {
+        let (name, dimension) = (world.get_name(), world.get_dimension());
+        for entity in world.get_entities() {
+            let key = (
+                name.clone(),
+                dimension.clone(),
+                entity.get_uuid().to_string(),
+            );
+            let stale = {
+                let mut state = shared.state();
+                let stale = state.saved.stale_visuals.remove(&key);
+                state.dirty |= stale;
+                stale
+            };
+            if stale {
+                entity.remove();
+            }
         }
     }
-    if !gone.is_empty() {
-        let mut state = shared.state();
-        state
-            .saved
-            .stale_visuals
-            .retain(|(_, _, uuid)| !gone.contains(uuid));
-        state.dirty = true;
-    }
+}
+
+/// Whether a player is close enough that the grave's chunk has its entities loaded. Farther away
+/// the visuals are only unloaded, and spawning them again would pile up copies in the chunk.
+fn has_player_nearby(server: &Server, grave: &Grave) -> bool {
+    server.get_all_players().iter().any(|player| {
+        let (x, _, z) = player.get_position();
+        let world = player.get_world();
+        (x - f64::from(grave.pos[0])).abs() <= VISUALS_CHECK_RANGE
+            && (z - f64::from(grave.pos[2])).abs() <= VISUALS_CHECK_RANGE
+            && world.get_dimension() == grave.dimension
+            && world.get_name() == grave.world
+    })
 }
 
 async fn update_hologram(config: &Config, world: &World, grave: &Grave, game_time: i64) {
@@ -1064,17 +1127,37 @@ async fn update_hologram(config: &Config, world: &World, grave: &Grave, game_tim
 // Grave operations
 // ---------------------------------------------------------------------------------------------
 
-/// `Grave.destroyGrave`: removes the grave and puts what it held on the ground.
-async fn destroy_grave(shared: &Shared, server: &Server, id: u64, breaker: Option<&str>) {
+fn is_loaded(world: &World, pos: [i32; 3]) -> bool {
+    world.is_chunk_loaded(pos[0] >> 4, pos[2] >> 4)
+}
+
+/// `Grave.destroyGrave`: removes the grave and puts what it held on the ground. Keeps the grave
+/// and returns `false` while somebody uses it or its chunk is not there to drop the items in.
+async fn destroy_grave(shared: &Shared, server: &Server, id: u64, breaker: Option<&str>) -> bool {
     let config = shared.config();
+    let place = shared
+        .state()
+        .saved
+        .graves
+        .iter()
+        .find(|grave| grave.id == id)
+        .map(|grave| (grave.world.clone(), grave.dimension.clone(), grave.pos));
+    let Some((world, dimension, pos)) = place else {
+        return true;
+    };
+    let Some(world) = find_world(server, &world, &dimension) else {
+        return false;
+    };
+    if !is_loaded(&world, pos) {
+        return false;
+    }
     let grave = {
         let mut state = shared.state();
         if state.busy.contains(&id) {
-            return;
+            return false;
         }
-        let game_time = state.saved.game_time;
         let Some(index) = state.saved.graves.iter().position(|grave| grave.id == id) else {
-            return;
+            return true;
         };
         let grave = state.saved.graves.remove(index);
         state.dirty = true;
@@ -1084,7 +1167,6 @@ async fn destroy_grave(shared: &Shared, server: &Server, id: u64, breaker: Optio
                 data.has_compass = false;
             }
         }
-        let _ = game_time;
         grave
     };
     remove_compasses(server, id).await;
@@ -1105,10 +1187,6 @@ async fn destroy_grave(shared: &Shared, server: &Server, id: u64, breaker: Optio
             &grave.placeholders(&config, game_time).await,
         );
     }
-    let Some(world) = find_world(server, &grave.world, &grave.dimension) else {
-        warn!(grave = id, world = %grave.world, "Grave world is not loaded, its items were kept out of the world");
-        return;
-    };
     let center = (
         f64::from(grave.pos[0]) + 0.5,
         f64::from(grave.pos[1]) + 0.5,
@@ -1139,6 +1217,7 @@ async fn destroy_grave(shared: &Shared, server: &Server, id: u64, breaker: Optio
     if block_name(&world, grave.pos) == GRAVE_BLOCK {
         set_block(&world, grave.pos, &restore).await;
     }
+    true
 }
 
 /// `Grave.tryBreak`.
@@ -1396,31 +1475,35 @@ fn xp_points(config: &Config, player: &Player) -> i32 {
     }
 }
 
-async fn collect_items(player: &Player) -> Vec<GraveItem> {
+/// What the grave stores, and the stacks it cannot store with their slots.
+async fn collect_items(player: &Player) -> (Vec<GraveItem>, Vec<(u8, ItemStack)>) {
     let mut items = Vec::new();
-    let inventory = player.get_inventory();
-    let mut stacks: Vec<(Option<ItemStack>, i32)> = (0..MAIN_SLOTS)
-        .map(|slot| (player.get_inventory_item(slot), i32::from(slot)))
-        .collect();
-    stacks.push((inventory.get_boots(), SLOT_BOOTS));
-    stacks.push((inventory.get_leggings(), SLOT_LEGGINGS));
-    stacks.push((inventory.get_chestplate(), SLOT_CHESTPLATE));
-    stacks.push((inventory.get_helmet(), SLOT_HELMET));
-    stacks.push((inventory.get_off_hand(), SLOT_OFFHAND));
-    for (stack, slot) in stacks {
-        if !is_empty(&stack).await
-            && let Some(stack) = stack
-            && let Some(item) = store_item(&stack).await
-        {
-            items.push(GraveItem { item, slot });
+    let mut unstorable = Vec::new();
+    for slot in 0..INVENTORY_SLOTS {
+        let stack = player.get_inventory_item(slot);
+        if is_empty(&stack).await {
+            continue;
+        }
+        let Some(stack) = stack else { continue };
+        match store_item(&stack).await {
+            Some(item) => items.push(GraveItem {
+                item,
+                slot: i32::from(slot),
+            }),
+            None => unstorable.push((slot, stack)),
         }
     }
-    let _ = SLOT_CURSOR;
-    items
+    (items, unstorable)
 }
 
-/// `GraveUtils.createGrave`.
-async fn create_grave(shared: &Arc<Shared>, server: &Server, player: &Player, cause: &str) {
+/// `GraveUtils.createGrave`. `Ok(false)` when there is nothing to store. Without a grave the
+/// inventory is left alone, so the server drops it.
+async fn create_grave(
+    shared: &Arc<Shared>,
+    server: &Server,
+    player: &Player,
+    cause: &str,
+) -> Result<bool, String> {
     let config = shared.config();
     let world = player.get_world();
     let world_name = world.get_name();
@@ -1439,6 +1522,15 @@ async fn create_grave(shared: &Arc<Shared>, server: &Server, player: &Player, ca
         );
         vars
     };
+    let (items, unstorable) = collect_items(player).await;
+    let xp = if config.storage.experience_type == "drop" {
+        0
+    } else {
+        xp_points(&config, player)
+    };
+    if items.is_empty() && (!config.storage.can_store_only_xp || xp == 0) {
+        return Ok(false);
+    }
     if config.placement.blacklisted_worlds.contains(&dimension)
         || config
             .placement
@@ -1446,11 +1538,13 @@ async fn create_grave(shared: &Arc<Shared>, server: &Server, player: &Player, ca
             .contains(&format!("minecraft:{world_name}"))
         || config.placement.player_grave_limit == 0
     {
-        return;
+        return Err("graves are turned off here in config.json".to_string());
     }
+    let taken = taken_positions(&shared.state(), &world);
     let (pos, check) = find_grave_position(
         &config,
         &world,
+        &taken,
         block,
         config.placement.max_distance_from_source_location,
         config.placement.replace_any_block,
@@ -1461,27 +1555,10 @@ async fn create_grave(shared: &Arc<Shared>, server: &Server, player: &Player, ca
             _ => &config.placement.creation_default_failure_text,
         };
         send(player, template, &vars);
-        return;
+        return Err("no free position near the player".to_string());
     };
-    let items = collect_items(player).await;
-    let xp = if config.storage.experience_type == "drop" {
-        0
-    } else {
-        xp_points(&config, player)
-    };
-    if items.is_empty() && (!config.storage.can_store_only_xp || xp == 0) {
-        return;
-    }
-    // Nothing may drop any more: the grave holds it all.
-    player.get_inventory().clear_all().await;
-    if config.storage.experience_type != "drop" {
-        player.set_experience_level(0).await;
-        player.set_experience_progress(0.0).await;
-        player.set_experience_points(0).await;
-    }
     let owner = player.get_id().to_string();
     let replaced = block_name(&world, pos);
-    set_block(&world, pos, GRAVE_BLOCK).await;
     let (id, game_time) = {
         let mut state = shared.state();
         let id = state.saved.next_id;
@@ -1515,15 +1592,28 @@ async fn create_grave(shared: &Arc<Shared>, server: &Server, player: &Player, ca
         };
         let mut state = shared.state();
         state.saved.graves.push(grave.clone());
-        state
-            .saved
-            .players
-            .entry(owner.clone())
-            .or_default()
-            .last_grave = Some(id);
-        state.saved.players.entry(owner).or_default().has_compass = false;
-        state.dirty = true;
         drop(state);
+        set_block(&world, pos, GRAVE_BLOCK).await;
+        if block_name(&world, pos) != GRAVE_BLOCK {
+            shared.state().saved.graves.retain(|grave| grave.id != id);
+            return Err(format!("the grave block could not be placed at {pos:?}"));
+        }
+        let mut state = shared.state();
+        state.saved.players.entry(owner).or_default().last_grave = Some(id);
+        drop(state);
+        // On disk before the inventory is emptied: a crash can then never lose the items.
+        shared.save();
+        player.get_inventory().clear_all().await;
+        for (slot, stack) in unstorable {
+            // Put back so the server drops it.
+            warn!(player = %grave.owner_name, slot, "A grave cannot store this item, it drops instead");
+            player.set_inventory_item(slot, Some(stack)).await;
+        }
+        if config.storage.experience_type != "drop" {
+            player.set_experience_level(0).await;
+            player.set_experience_progress(0.0).await;
+            player.set_experience_points(0).await;
+        }
         spawn_visuals(&config, &world, &mut grave, game_time).await;
         let mut state = shared.state();
         if let Some(saved) = state.saved.graves.iter_mut().find(|saved| saved.id == id) {
@@ -1555,6 +1645,7 @@ async fn create_grave(shared: &Arc<Shared>, server: &Server, player: &Player, ca
             destroy_grave(shared, server, oldest, None).await;
         }
     }
+    Ok(true)
 }
 
 fn pick_model(config: &Config, _player: &Player) -> String {
@@ -1683,6 +1774,28 @@ async fn remove_stale_compasses(shared: &Shared, player: &Player) {
     }
 }
 
+/// Takes every grave compass from a player who died and remembers them for the respawn. Left in
+/// the inventory they would end up in a new grave that holds nothing else.
+async fn take_compasses(shared: &Shared, player: &Player) {
+    let mut ids = Vec::new();
+    for slot in 0..INVENTORY_SLOTS {
+        if let Some(stack) = player.get_inventory_item(slot)
+            && let Some(id) = compass_grave_id(&stack).await
+        {
+            player.set_inventory_item(slot, None).await;
+            ids.push(id);
+        }
+    }
+    if !ids.is_empty() {
+        shared
+            .state()
+            .carried_compasses
+            .entry(player.get_id().to_string())
+            .or_default()
+            .extend(ids);
+    }
+}
+
 async fn give_compass_if_needed(shared: &Shared, player: &Player) {
     remove_stale_compasses(shared, player).await;
     let config = shared.config();
@@ -1690,27 +1803,42 @@ async fn give_compass_if_needed(shared: &Shared, player: &Player) {
         return;
     }
     let owner = player.get_id().to_string();
-    let grave = {
-        let state = shared.state();
-        let Some(data) = state.saved.players.get(&owner) else {
-            return;
-        };
-        if data.has_compass {
-            return;
+    let graves: Vec<Grave> = {
+        let mut state = shared.state();
+        let mut ids = state.carried_compasses.remove(&owner).unwrap_or_default();
+        if let Some(data) = state.saved.players.get_mut(&owner)
+            && !data.has_compass
+            && let Some(id) = data.last_grave
+        {
+            data.has_compass = true;
+            ids.push(id);
+            state.dirty = true;
         }
-        let Some(id) = data.last_grave else { return };
         state
             .saved
             .graves
             .iter()
-            .find(|grave| grave.id == id)
+            .filter(|grave| ids.contains(&grave.id))
             .cloned()
+            .collect()
     };
-    let Some(grave) = grave else { return };
-    give(player, create_compass(&grave, false).await).await;
-    let mut state = shared.state();
-    state.saved.players.entry(owner).or_default().has_compass = true;
-    state.dirty = true;
+    for grave in graves {
+        give(player, create_compass(&grave, false).await).await;
+    }
+}
+
+/// Gives the compasses a moment after a join or respawn, once the player is alive.
+fn schedule_compass(shared: Arc<Shared>, uuid: String, delay: u64, attempts: u32) {
+    schedule_delayed_task(delay, move |server| async move {
+        let Some(player) = parse_uuid(&uuid).and_then(|id| server.get_player_by_uuid(id)) else {
+            return;
+        };
+        if player.get_health() > 0.0 {
+            give_compass_if_needed(&shared, &player).await;
+        } else if attempts > 1 {
+            schedule_compass(shared, uuid, delay, attempts - 1);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2269,7 +2397,12 @@ async fn grave_click(
                     reopen(shared, server, &name, rebuild(&c, true, false), c.page).await;
                 }
             } else if c.confirm_protect {
-                destroy_grave(shared, server, c.id, Some(&name)).await;
+                if !destroy_grave(shared, server, c.id, Some(&name)).await {
+                    player.send_system_message(
+                        TextComponent::text("This grave is too far away to break right now."),
+                        false,
+                    );
+                }
                 player.close_inventory().await;
             } else {
                 reopen(shared, server, &name, rebuild(&c, true, false), c.page).await;
@@ -2482,20 +2615,32 @@ impl EventHandler<PlayerDeathEvent> for DeathHandler {
         let Ok(mut event) = event_ref.get() else {
             return;
         };
-        if event.keep_inventory {
+        // The event does not carry the game rule.
+        let world = event.player.get_world();
+        if event.keep_inventory || world.get_game_rule_bool(GameRule::KeepInventory) == Some(true) {
             return;
         }
         let config = self.0.config();
         let cause = event.death_message.get_text();
-        let before = self.0.state().saved.graves.len();
-        create_grave(&self.0, &server, &event.player, &cause).await;
-        if self.0.state().saved.graves.len() > before && config.storage.experience_type != "drop" {
+        take_compasses(&self.0, &event.player).await;
+        let created = match create_grave(&self.0, &server, &event.player, &cause).await {
+            Ok(created) => created,
+            Err(reason) => {
+                let position = event.player.get_position();
+                warn!(player = %event.player.get_name(), ?position, %reason, "No grave was made, the items drop");
+                false
+            }
+        };
+        // Left alone otherwise: the server then drops it as orbs.
+        if created && config.storage.experience_type != "drop" {
             event.dropped_exp = 0;
         }
         let owner = event.player.get_id().to_string();
-        let mut state = self.0.state();
-        let data = state.saved.players.entry(owner).or_default();
-        data.has_compass = false;
+        {
+            let mut state = self.0.state();
+            state.saved.players.entry(owner).or_default().has_compass = false;
+            state.dirty = true;
+        }
         let _ = event_ref.set(event);
     }
 }
@@ -2507,13 +2652,12 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         let Ok(event) = event_ref.get() else {
             return;
         };
-        let shared = Arc::clone(&self.0);
-        let uuid = event.player.get_id().to_string();
-        schedule_delayed_task(10, move |server| async move {
-            if let Some(player) = parse_uuid(&uuid).and_then(|id| server.get_player_by_uuid(id)) {
-                give_compass_if_needed(&shared, &player).await;
-            }
-        });
+        schedule_compass(
+            Arc::clone(&self.0),
+            event.player.get_id().to_string(),
+            JOIN_COMPASS_DELAY,
+            COMPASS_ATTEMPTS,
+        );
     }
 }
 
@@ -2524,13 +2668,12 @@ impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
         let Ok(event) = event_ref.get() else {
             return;
         };
-        let shared = Arc::clone(&self.0);
-        let uuid = event.player.get_id().to_string();
-        schedule_delayed_task(5, move |server| async move {
-            if let Some(player) = parse_uuid(&uuid).and_then(|id| server.get_player_by_uuid(id)) {
-                give_compass_if_needed(&shared, &player).await;
-            }
-        });
+        schedule_compass(
+            Arc::clone(&self.0),
+            event.player.get_id().to_string(),
+            RESPAWN_COMPASS_DELAY,
+            COMPASS_ATTEMPTS,
+        );
     }
 }
 
@@ -2769,7 +2912,7 @@ async fn second_tick(shared: &Arc<Shared>, server: &Server, tick: u64) {
             );
         }
         // Visuals come back if the chunk lost them.
-        if tick % (TICKS_PER_SECOND * 10) == 0 {
+        if tick % (TICKS_PER_SECOND * 10) == 0 && has_player_nearby(server, &grave) {
             let missing = grave
                 .entities
                 .iter()
@@ -2778,14 +2921,18 @@ async fn second_tick(shared: &Arc<Shared>, server: &Server, tick: u64) {
                 remove_visuals(shared, &world, &grave);
                 let mut rebuilt = grave.clone();
                 spawn_visuals(&config, &world, &mut rebuilt, game_time).await;
-                if block_name(&world, grave.pos) != GRAVE_BLOCK {
-                    set_block(&world, grave.pos, GRAVE_BLOCK).await;
-                }
                 let mut state = shared.state();
                 if let Some(slot) = state.saved.graves.iter_mut().find(|g| g.id == id) {
                     slot.entities = rebuilt.entities;
                 }
                 state.dirty = true;
+            }
+            // Without its block a grave cannot be clicked.
+            if is_loaded(&world, grave.pos)
+                && block_name(&world, grave.pos) != GRAVE_BLOCK
+                && can_replace(&world, grave.pos, config.placement.replace_any_block)
+            {
+                set_block(&world, grave.pos, GRAVE_BLOCK).await;
             }
         }
     }
@@ -2994,11 +3141,15 @@ fn register_permission(
 // Plugin
 // ---------------------------------------------------------------------------------------------
 
-struct GravesPlugin;
+struct GravesPlugin {
+    shared: OnceLock<Arc<Shared>>,
+}
 
 impl Plugin for GravesPlugin {
     fn new() -> Self {
-        Self
+        Self {
+            shared: OnceLock::new(),
+        }
     }
 
     fn metadata(&self) -> PluginMetadata {
@@ -3031,6 +3182,7 @@ impl Plugin for GravesPlugin {
             config: Mutex::new(config),
             state: Mutex::new(state),
         });
+        let _ = self.shared.set(Arc::clone(&shared));
 
         let op = |level| permission::PermissionDefault::Op(level);
         register_permission(
@@ -3179,6 +3331,9 @@ impl Plugin for GravesPlugin {
     }
 
     async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+        if let Some(shared) = self.shared.get() {
+            shared.save();
+        }
         Ok(())
     }
 }
