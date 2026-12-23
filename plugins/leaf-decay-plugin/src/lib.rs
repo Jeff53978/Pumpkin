@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
 use pumpkin_plugin_api::{
@@ -30,6 +30,8 @@ const PLAYER_RANGE: f64 = 64.0;
 const MIN_SPREAD: u64 = 60;
 const MAX_SPREAD: u64 = 140;
 const PLACED_FILE: &str = "placed_logs.json";
+/// The file holds every placed log and is rewritten whole, so a building spree shares one write.
+const SAVE_DELAY: u64 = 100;
 
 /// World name and dimension, to find the same world again later.
 type WorldKey = (String, String);
@@ -40,6 +42,7 @@ struct State {
     placed: HashSet<(String, String, Pos)>,
     /// Leaves already waiting for their turn.
     pending: HashSet<(WorldKey, Pos)>,
+    save_queued: bool,
     rng: u64,
 }
 
@@ -48,15 +51,29 @@ struct Shared {
     state: Mutex<State>,
 }
 
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn queue_save(self: &Arc<Self>) {
+        if std::mem::replace(&mut self.state().save_queued, true) {
+            return;
+        }
+        let shared = Arc::clone(self);
+        schedule_delayed_task(SAVE_DELAY, move |_| async move { shared.save() });
+    }
+
     fn save(&self) {
-        let placed: Vec<_> = self.state().placed.iter().cloned().collect();
+        let json = {
+            let mut state = self.state();
+            state.save_queued = false;
+            serde_json::to_string(&state.placed)
+        };
         let temporary = self.file.with_extension("tmp");
-        if let Err(error) = serde_json::to_string(&placed)
+        if let Err(error) = json
             .map_err(std::io::Error::from)
             .and_then(|json| fs::write(&temporary, json))
             .and_then(|()| fs::rename(&temporary, &self.file))
@@ -260,7 +277,7 @@ impl EventHandler<BlockBreakEvent> for BreakHandler {
                 .placed
                 .remove(&(key.0.clone(), key.1.clone(), cut));
             if was_placed {
-                shared.save();
+                shared.queue_save();
             } else if natural {
                 scan(&shared, &server, &key, cut, species);
             }
@@ -290,7 +307,7 @@ impl EventHandler<BlockPlaceEvent> for PlaceHandler {
             .placed
             .insert((world.get_name(), world.get_dimension(), pos));
         if new {
-            self.0.save();
+            self.0.queue_save();
         }
     }
 }
@@ -341,12 +358,23 @@ impl Plugin for LeafDecayPlugin {
                 ..State::default()
             }),
         });
+        let _ = SHARED.set(Arc::clone(&shared));
         context.register_event_handler(
             BreakHandler(Arc::clone(&shared)),
             EventPriority::Lowest,
             false,
         );
         context.register_event_handler(PlaceHandler(shared), EventPriority::Lowest, false);
+        Ok(())
+    }
+
+    async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+        if let Some(shared) = SHARED.get() {
+            let unsaved = shared.state().save_queued;
+            if unsaved {
+                shared.save();
+            }
+        }
         Ok(())
     }
 }
