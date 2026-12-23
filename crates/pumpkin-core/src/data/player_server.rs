@@ -7,12 +7,22 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_inventory::screen_handler::ScreenHandler;
 use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
 use pumpkin_world::data::player_data::{PlayerDataError, PlayerDataStorage};
-use std::sync::Arc;
+use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
 use tracing::{debug, error};
+use uuid::Uuid;
+
+/// Player NBT captured at one point in time, ordered by `generation`.
+struct PlayerDataSnapshot {
+    uuid: Uuid,
+    generation: u64,
+    nbt: NbtCompound,
+}
 
 /// Helper for managing player data in the server context.
 ///
@@ -22,6 +32,10 @@ pub struct ServerPlayerData {
     storage: Arc<PlayerDataStorage>,
     save_interval: Duration,
     last_save: AtomicCell<Instant>,
+    next_generation: AtomicU64,
+    /// Generation of the last snapshot written for each player. Writes hold this lock, so
+    /// saves of one file never overlap and an older snapshot never replaces a newer one.
+    saved_generations: Arc<Mutex<FxHashMap<Uuid, u64>>>,
 }
 
 impl ServerPlayerData {
@@ -31,6 +45,8 @@ impl ServerPlayerData {
             storage: Arc::new(PlayerDataStorage::new(data_path, enabled)),
             save_interval,
             last_save: AtomicCell::new(Instant::now()),
+            next_generation: AtomicU64::new(0),
+            saved_generations: Arc::default(),
         }
     }
 
@@ -76,9 +92,7 @@ impl ServerPlayerData {
                     if !player.client.should_persist_player_data() {
                         continue;
                     }
-                    let mut nbt = NbtCompound::new();
-                    player.write_nbt(&mut nbt);
-                    snapshots.push((player.gameprofile.id, nbt));
+                    snapshots.push(self.snapshot_player(player));
                 }
             }
 
@@ -89,9 +103,11 @@ impl ServerPlayerData {
             let storage = self.storage.clone();
             // The tick runs on a simulation thread with no Tokio context, so use the
             // server's runtime handle instead of `tokio::task::spawn_blocking`.
+            let saved_generations = self.saved_generations.clone();
             server.runtime.spawn_blocking(move || {
-                for (uuid, nbt) in snapshots {
-                    if let Err(e) = storage.save_player_data(&uuid, nbt) {
+                for snapshot in snapshots {
+                    let uuid = snapshot.uuid;
+                    if let Err(e) = save_snapshot(&storage, &saved_generations, snapshot) {
                         error!("Failed to save player data for {uuid}: {e}");
                     }
                 }
@@ -177,13 +193,49 @@ impl ServerPlayerData {
             return Ok(());
         }
 
-        let uuid = player.gameprofile.id;
+        save_snapshot(
+            &self.storage,
+            &self.saved_generations,
+            self.snapshot_player(player),
+        )
+    }
+
+    fn snapshot_player(&self, player: &Player) -> PlayerDataSnapshot {
+        // Taken before reading the player, so a capture that overlaps a later one (such as a
+        // periodic save still reading a player who is disconnecting) ranks older.
+        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
         let mut nbt = NbtCompound::new();
         player.write_nbt(&mut nbt);
-
-        self.storage.save_player_data(&uuid, nbt)?;
-        Ok(())
+        PlayerDataSnapshot {
+            uuid: player.gameprofile.id,
+            generation,
+            nbt,
+        }
     }
+}
+
+/// Writes a snapshot unless a newer snapshot of the same player was already written.
+fn save_snapshot(
+    storage: &PlayerDataStorage,
+    saved_generations: &Mutex<FxHashMap<Uuid, u64>>,
+    snapshot: PlayerDataSnapshot,
+) -> Result<(), PlayerDataError> {
+    let mut saved = saved_generations
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if saved
+        .get(&snapshot.uuid)
+        .is_some_and(|&generation| generation > snapshot.generation)
+    {
+        debug!(
+            "Skipped an outdated player data snapshot for {}",
+            snapshot.uuid
+        );
+        return Ok(());
+    }
+    storage.save_player_data(&snapshot.uuid, snapshot.nbt)?;
+    saved.insert(snapshot.uuid, snapshot.generation);
+    Ok(())
 }
 
 /// Slots of an offline inventory: 36 main slots, then boots, leggings, chest plate, helmet, offhand.

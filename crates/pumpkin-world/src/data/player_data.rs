@@ -1,8 +1,9 @@
 use pumpkin_nbt::compound::NbtCompound;
-use std::fs::{File, create_dir_all};
-use std::io;
-use std::path::PathBuf;
-use tracing::{debug, error};
+use std::fs::{self, File, create_dir_all};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 /// Manages the storage and retrieval of player data from disk and memory cache.
@@ -63,95 +64,122 @@ impl PlayerDataStorage {
         self.get_data_path().join(format!("{uuid}.dat"))
     }
 
-    /// Loads player data from NBT file or cache.
+    /// The copy of the previous save, like vanilla's `<uuid>.dat_old`.
+    fn get_player_data_backup_path(&self, uuid: &Uuid) -> PathBuf {
+        self.get_data_path().join(format!("{uuid}.dat_old"))
+    }
+
+    /// Loads a player's data file, falling back to the copy of the previous save when the data
+    /// file is missing or unreadable.
     ///
-    /// This function first checks if player data exists in the cache.
-    /// If not, it attempts to load the data from a .dat file on disk.
-    ///
-    /// # Arguments
-    ///
-    /// * `uuid` - The UUID of the player to load data for.
-    ///
-    /// # Returns
-    ///
-    /// A Result containing either the player's NBT data or an error.
+    /// Returns whether data was found, and the data.
     pub fn load_player_data(&self, uuid: &Uuid) -> Result<(bool, NbtCompound), PlayerDataError> {
         // If player data saving is disabled, return empty data
         if !self.is_save_enabled() {
             return Ok((false, NbtCompound::new()));
         }
 
-        // If not in cache, load from disk
-        let path = self.get_player_data_path(uuid);
-        if !path.exists() {
-            debug!("No player data file found for {uuid}");
-            return Ok((false, NbtCompound::new()));
-        }
-
-        let file = match File::open(&path) {
-            Ok(file) => file,
+        let data_error = match read_player_data_file(&self.get_player_data_path(uuid)) {
+            Ok(Some(nbt)) => {
+                debug!("Loaded player data for {uuid} from disk");
+                return Ok((true, nbt));
+            }
+            Ok(None) => None,
             Err(e) => {
-                error!("Failed to open player data file for {uuid}: {e}");
-                return Err(PlayerDataError::Io(e));
+                error!("Failed to read player data for {uuid}: {e}");
+                if matches!(e, PlayerDataError::Nbt(_)) {
+                    self.set_corrupted_data_aside(uuid);
+                }
+                Some(e)
             }
         };
 
-        match pumpkin_nbt::nbt_compress::read_gzip_compound_tag(file) {
-            Ok(nbt) => {
-                debug!("Loaded player data for {uuid} from disk");
+        match read_player_data_file(&self.get_player_data_backup_path(uuid)) {
+            Ok(Some(nbt)) => {
+                warn!("Loaded player data for {uuid} from the previous save");
                 Ok((true, nbt))
             }
+            Ok(None) => data_error.map_or_else(
+                || {
+                    debug!("No player data file found for {uuid}");
+                    Ok((false, NbtCompound::new()))
+                },
+                Err,
+            ),
             Err(e) => {
-                error!("Failed to read player data for {uuid}: {e}");
-                Err(PlayerDataError::Nbt(e.to_string()))
+                error!("Failed to read previous player data for {uuid}: {e}");
+                Err(e)
             }
         }
     }
 
-    /// Saves player data to NBT file and updates cache.
+    /// Keeps an unreadable data file under another name, so the next save cannot move it over
+    /// `<uuid>.dat_old`.
+    fn set_corrupted_data_aside(&self, uuid: &Uuid) {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let corrupted = self
+            .get_data_path()
+            .join(format!("{uuid}_corrupted_{seconds}.dat"));
+        if let Err(e) = fs::rename(self.get_player_data_path(uuid), corrupted) {
+            error!("Failed to set corrupted player data aside for {uuid}: {e}");
+        }
+    }
+
+    /// Saves a player's data file, keeping the previous file as `<uuid>.dat_old`.
     ///
-    /// This function saves the player's data to a .dat file on disk and also
-    /// updates the in-memory cache with the latest data.
-    ///
-    /// # Arguments
-    ///
-    /// * `uuid` - The UUID of the player to save data for.
-    /// * `data` - The NBT compound data to save.
-    ///
-    /// # Returns
-    ///
-    /// A Result indicating success or the error that occurred.
+    /// Like vanilla `PlayerDataStorage.save`, the data goes to a temporary file first, so a
+    /// failed or interrupted save leaves the previous data readable.
     pub fn save_player_data(&self, uuid: &Uuid, data: NbtCompound) -> Result<(), PlayerDataError> {
         // Skip saving if disabled in config
         if !self.is_save_enabled() {
             return Ok(());
         }
 
-        let path = self.get_player_data_path(uuid);
-
-        // Ensure parent directory exists
-        if let Some(parent) = path.parent()
-            && let Err(e) = create_dir_all(parent)
-        {
-            error!("Failed to create player data directory for {uuid}: {e}");
-            return Err(PlayerDataError::Io(e));
+        if let Err(e) = self.write_player_data_file(uuid, data) {
+            error!("Failed to save player data for {uuid}: {e}");
+            return Err(e);
         }
-
-        // Create the file and write directly with GZip compression
-        match File::create(&path) {
-            Ok(file) => {
-                if let Err(e) = pumpkin_nbt::nbt_compress::write_gzip_compound_tag(data, file) {
-                    error!("Failed to write compressed player data for {uuid}: {e}");
-                    Err(PlayerDataError::Nbt(e.to_string()))
-                } else {
-                    debug!("Saved player data for {uuid} to disk");
-                    Ok(())
-                }
-            }
-            Err(e) => {
-                error!("Failed to create player data file for {uuid}: {e}");
-                Err(PlayerDataError::Io(e))
-            }
-        }
+        debug!("Saved player data for {uuid} to disk");
+        Ok(())
     }
+
+    fn write_player_data_file(
+        &self,
+        uuid: &Uuid,
+        data: NbtCompound,
+    ) -> Result<(), PlayerDataError> {
+        create_dir_all(self.get_data_path())?;
+
+        let mut bytes = Vec::new();
+        pumpkin_nbt::nbt_compress::write_gzip_compound_tag(data, &mut bytes)
+            .map_err(|e| PlayerDataError::Nbt(e.to_string()))?;
+
+        let new_path = self.get_data_path().join(format!("{uuid}.dat_new"));
+        let mut file = File::create(&new_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+
+        let path = self.get_player_data_path(uuid);
+        match fs::rename(&path, self.get_player_data_backup_path(uuid)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        fs::rename(&new_path, &path)?;
+        Ok(())
+    }
+}
+
+/// Reads one data file, `None` when it doesn't exist.
+fn read_player_data_file(path: &Path) -> Result<Option<NbtCompound>, PlayerDataError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    pumpkin_nbt::nbt_compress::read_gzip_compound_tag(file)
+        .map(Some)
+        .map_err(|e| PlayerDataError::Nbt(e.to_string()))
 }
