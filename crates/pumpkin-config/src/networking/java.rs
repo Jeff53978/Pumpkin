@@ -53,6 +53,14 @@ pub struct JavaConfig {
     /// Byte limits for books edited by clients.
     #[toml(default = Self::default().book_size)]
     pub book_size: BookSizeConfig,
+    /// Whether plugins see every outbound packet of clients on the current version. Turn it off
+    /// when the only packet handler is a version translator, since it costs a plugin call per packet.
+    #[toml(default = Self::default().observe_current_version_packets)]
+    pub observe_current_version_packets: bool,
+    /// Whether the server itself translates packets for older clients. A plugin that registered
+    /// the client's version takes precedence.
+    #[toml(default = Self::default().translate_older_versions)]
+    pub translate_older_versions: bool,
 }
 
 impl Default for JavaConfig {
@@ -76,6 +84,8 @@ impl Default for JavaConfig {
             authentication: AuthenticationConfig::default(),
             packet_limiter: PacketLimiterConfig::default(),
             book_size: BookSizeConfig::default(),
+            observe_current_version_packets: true,
+            translate_older_versions: true,
         }
     }
 }

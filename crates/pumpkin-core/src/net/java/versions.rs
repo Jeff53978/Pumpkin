@@ -4,10 +4,34 @@ use std::sync::{PoisonError, RwLock};
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_util::version::JavaMinecraftVersion;
 
+use crate::server::Server;
+
 /// Thread-safe registry for Java Minecraft client versions supported by plugins.
 #[derive(Debug, Default)]
 pub struct JavaVersions {
     versions: RwLock<BTreeMap<String, BTreeSet<JavaMinecraftVersion>>>,
+}
+
+/// Whether the server translates `version` itself instead of leaving it to a plugin.
+#[must_use]
+pub fn translates_natively(server: &Server, version: JavaMinecraftVersion) -> bool {
+    pumpkin_java_multiversion::translates(version)
+        && server
+            .advanced_config
+            .networking
+            .java
+            .translate_older_versions
+        && !server.plugin_manager.java_versions.is_registered(version)
+}
+
+/// Whether a client with this protocol number can join.
+#[must_use]
+pub fn admits_protocol(server: &Server, protocol: u32) -> bool {
+    server
+        .plugin_manager
+        .java_versions
+        .admits_protocol(protocol)
+        || translates_natively(server, JavaMinecraftVersion::from_protocol(protocol))
 }
 
 impl JavaVersions {

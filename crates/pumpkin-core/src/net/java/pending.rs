@@ -47,7 +47,7 @@ use crate::{
     },
 };
 
-use super::{JavaClient, JavaReadHalf, JavaWriteHalf};
+use super::{JavaClient, JavaReadHalf, JavaWriteHalf, versions::translates_natively};
 
 const BRAND_CHANNEL_PREFIX: &str = "minecraft:brand";
 
@@ -95,7 +95,7 @@ pub struct PendingConnection {
     /// Whether `CFinishConfig` was sent. `SAcknowledgeFinishConfig` is only valid after it.
     pub finish_config_sent: bool,
     /// For the connection packet events.
-    server: Weak<Server>,
+    pub(super) server: Weak<Server>,
 }
 
 impl PendingConnection {
@@ -301,6 +301,22 @@ impl PendingConnection {
         let Some(server) = self.translating_server() else {
             return (Some(packet_data), Vec::new());
         };
+        if translates_natively(&server, self.version.load()) {
+            let mut payload = &packet_data[..];
+            let Ok(packet_id) = payload.get_var_int() else {
+                return (None, Vec::new());
+            };
+            let translated = pumpkin_java_multiversion::connection_to_client(
+                self.connection_state.load(),
+                packet_id.0,
+                payload,
+                self.version.load(),
+            );
+            return (
+                translated.and_then(|(id, payload)| Self::frame_raw_packet(id, &payload)),
+                Vec::new(),
+            );
+        }
         if !server
             .plugin_manager
             .has_handlers::<JavaConnectionPacketSentEvent>()
@@ -346,6 +362,18 @@ impl PendingConnection {
         let Some(server) = self.translating_server() else {
             return Some(unchanged());
         };
+        if translates_natively(&server, self.version.load()) {
+            return pumpkin_java_multiversion::connection_to_server(
+                self.connection_state.load(),
+                packet.id,
+                &packet.payload,
+                self.version.load(),
+            )
+            .map(|(id, payload)| RawPacket {
+                id,
+                payload: payload.into(),
+            });
+        }
         if !server
             .plugin_manager
             .has_handlers::<JavaConnectionPacketReceivedEvent>()

@@ -3098,7 +3098,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "zip",
+ "zip 9.10.0",
 ]
 
 [[package]]
@@ -3225,6 +3225,7 @@ dependencies = [
  "pumpkin-data",
  "pumpkin-gametest",
  "pumpkin-inventory",
+ "pumpkin-java-multiversion",
  "pumpkin-macros",
  "pumpkin-nbt",
  "pumpkin-protocol",
@@ -3275,7 +3276,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
- "zip",
+ "zip 9.10.0",
 ]
 
 [[package]]
@@ -3343,6 +3344,26 @@ dependencies = [
  "rustc-hash",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "pumpkin-java-multiversion"
+version = "0.3.0+26.4.1-26.70"
+dependencies = [
+ "bytes",
+ "flate2",
+ "phf",
+ "pumpkin-data",
+ "pumpkin-nbt",
+ "pumpkin-protocol",
+ "pumpkin-util",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "toml",
+ "uuid",
+ "zip 8.6.0",
 ]
 
 [[package]]
@@ -3803,6 +3824,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -5188,6 +5210,12 @@ dependencies = [
 
 [[package]]
 name = "typed-path"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
+
+[[package]]
+name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
@@ -6404,6 +6432,19 @@ dependencies = [
 
 [[package]]
 name = "zip"
+version = "8.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "indexmap",
+ "memchr",
+ "typed-path 0.12.4",
+]
+
+[[package]]
+name = "zip"
 version = "9.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9fffaf455379727f22cc7e9c3cbb53957829e61d7d92d8462d626e7f9114d304"
@@ -6416,7 +6457,7 @@ dependencies = [
  "libc",
  "memchr",
  "nix 0.32.0",
- "typed-path",
+ "typed-path 0.13.0",
  "windows-sys 0.101.0",
  "zeroize",
 ]

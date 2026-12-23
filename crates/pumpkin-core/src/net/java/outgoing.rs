@@ -3,12 +3,13 @@
 //! then `Connection.flushChannel` once so `CBlockEvent` and entity motion share a tick.
 
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
 };
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -297,10 +298,10 @@ fn complete_dropped(completion: Option<Completion>) {
 }
 
 /// Keeps the flag set while the writer runs a packet handler, including during close.
-struct ActiveTransform<'a>(&'a AtomicBool);
+pub(super) struct ActiveTransform<'a>(&'a AtomicBool);
 
 impl<'a> ActiveTransform<'a> {
-    fn new(flag: &'a AtomicBool) -> Self {
+    pub(super) fn new(flag: &'a AtomicBool) -> Self {
         flag.store(true, Ordering::Release);
         Self(flag)
     }
@@ -312,31 +313,45 @@ impl Drop for ActiveTransform<'_> {
     }
 }
 
-async fn transform_packet<W: AsyncWrite + Unpin>(
+/// Runs `transform` and queues its packets in `ready`. Packets already in `ready` are only
+/// written first when the transform has to wait or a sender awaits one of them, so a client
+/// whose every packet is translated still gets a tick framed as one batch.
+async fn transform_packet<W: AsyncWrite + Unpin + Send + 'static>(
+    mut writer: TCPNetworkEncoder<W>,
     mut packet: FramePacket,
     transform: Transform,
     ready: &mut VecDeque<FramePacket>,
-    writer: &mut TCPNetworkEncoder<W>,
     state: &mut FlushState,
     ctx: &WriterCtx,
-) -> Option<()> {
+) -> Option<TCPNetworkEncoder<W>> {
+    if ready.iter().any(|packet| packet.completion.is_some()) {
+        writer = write_ready_frames(writer, ready, state, ctx).await?;
+    }
+    if !state.on_flush.is_empty() {
+        state.flush_pending(&mut writer, ctx).await.ok()?;
+    }
     // A handler sending to this client cannot wait on its own writer.
     // Assembling an unobserved bundle cannot reenter the writer.
     let active = (!matches!(packet.group, PacketGroup::Bundle { observed: false }))
         .then(|| ActiveTransform::new(&ctx.in_transform));
-    let transformed = transform(std::mem::take(&mut packet.data));
-    tokio::pin!(transformed);
+    let mut transformed = transform(std::mem::take(&mut packet.data));
+    let first_poll = poll_fn(|cx| Poll::Ready(transformed.as_mut().poll(cx))).await;
     let Transformed {
         packet: data,
         extras,
-    } = tokio::select! {
-        biased;
-        () = ctx.close_token.cancelled() => {
-            // The close deadline still bounds the handler, but the completed prefix can flush now.
-            state.flush_pending(writer, ctx).await.ok()?;
-            transformed.await
+    } = if let Poll::Ready(result) = first_poll {
+        result
+    } else {
+        writer = write_ready_frames(writer, ready, state, ctx).await?;
+        tokio::select! {
+            biased;
+            () = ctx.close_token.cancelled() => {
+                // The close deadline still bounds the handler, but the completed prefix can flush now.
+                state.flush_pending(&mut writer, ctx).await.ok()?;
+                transformed.await
+            }
+            result = &mut transformed => result,
         }
-        result = &mut transformed => result,
     };
     drop(active);
     if matches!(packet.group, PacketGroup::Bundle { .. }) {
@@ -346,7 +361,7 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
         let growth = len.saturating_sub(packet.reserved);
         if growth > 0 && reserve(growth, ctx).is_none() {
             packet.discard(ctx);
-            return Some(());
+            return Some(writer);
         }
         decrement_pending_bytes(&ctx.pending_bytes, packet.reserved.saturating_sub(len));
         ready.extend(data.into_iter().chain(extras).map(|data| FramePacket {
@@ -357,14 +372,14 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
             completion: None,
             chunk_batch: None,
         }));
-        return Some(());
+        return Some(writer);
     }
     if let Some(data) = data {
         // A bigger replacement counts its growth, under the same limit.
         let growth = data.len().saturating_sub(packet.reserved);
         if growth > 0 && reserve(growth, ctx).is_none() {
             packet.discard(ctx);
-            return Some(());
+            return Some(writer);
         }
         packet.reserved += growth;
         packet.data = data;
@@ -388,7 +403,7 @@ async fn transform_packet<W: AsyncWrite + Unpin>(
             chunk_batch: None,
         });
     }
-    Some(())
+    Some(writer)
 }
 
 /// Counts bytes in `pending_bytes` under `MAX_PENDING_BYTES`. `None` (and the
@@ -659,11 +674,7 @@ async fn write_queued_frames<W: AsyncWrite + Unpin + Send + 'static>(
             continue;
         }
         if let Some(transform) = packet.transform.take() {
-            writer = write_ready_frames(writer, &mut ready, state, ctx).await?;
-            if !state.on_flush.is_empty() {
-                state.flush_pending(&mut writer, ctx).await.ok()?;
-            }
-            transform_packet(packet, transform, &mut ready, &mut writer, state, ctx).await?;
+            writer = transform_packet(writer, packet, transform, &mut ready, state, ctx).await?;
         } else {
             ready.push_back(packet);
         }

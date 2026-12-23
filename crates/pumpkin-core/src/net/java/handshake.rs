@@ -6,7 +6,10 @@ use pumpkin_protocol::{ConnectionState, java::server::handshake::SHandShake};
 use pumpkin_util::{text::TextComponent, version::JavaMinecraftVersion};
 use tracing::debug;
 
-use crate::{net::java::pending::PendingConnection, server::Server};
+use crate::{
+    net::java::{pending::PendingConnection, versions::admits_protocol},
+    server::Server,
+};
 use std::sync::Arc;
 
 impl PendingConnection {
@@ -31,12 +34,8 @@ impl PendingConnection {
         }
         if self.connection_state.load() != ConnectionState::Status {
             let protocol = version;
-            // A plugin translating this version (see `register_java_versions`) admits it.
-            if server
-                .plugin_manager
-                .java_versions
-                .admits_protocol(protocol)
-            {
+            // Translated by the server or by a plugin (see `register_java_versions`).
+            if admits_protocol(server, protocol) {
                 return;
             }
             if protocol < LOWEST_SUPPORTED_MC_VERSION.protocol_version() as u32 {
