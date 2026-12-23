@@ -749,10 +749,11 @@ impl BedrockClient {
                                 break;
                             }
                             let levels = beacon_entity.levels.load(Ordering::Relaxed);
+                            // Bedrock ids of the beacon effects are the Java registry id + 1.
                             let primary_id =
-                                (primary_effect_id.0 > 0).then_some(primary_effect_id.0);
+                                (primary_effect_id.0 > 0).then_some(primary_effect_id.0 - 1);
                             let secondary_id =
-                                (secondary_effect_id.0 > 0).then_some(secondary_effect_id.0);
+                                (secondary_effect_id.0 > 0).then_some(secondary_effect_id.0 - 1);
 
                             if BeaconBlockEntity::validate_effects(primary_id, secondary_id, levels)
                             {

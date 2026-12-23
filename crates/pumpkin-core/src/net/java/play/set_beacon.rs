@@ -75,16 +75,13 @@ impl JavaClient {
         };
 
         if !is_valid {
-            let primary_id = packet.primary_effect.map(|v| v.0);
-            let secondary_id = packet.secondary_effect.map(|v| v.0);
+            // Vanilla `BeaconMenu.updateEffects` ignores an invalid choice instead of kicking.
             warn!(
                 "Player {} tried to set invalid beacon effects: primary {:?}, secondary {:?}",
-                player.gameprofile.name, primary_id, secondary_id
+                player.gameprofile.name,
+                packet.primary_effect.map(|v| v.0),
+                packet.secondary_effect.map(|v| v.0)
             );
-            self.try_kick(&TextComponent::translate(
-                "multiplayer.disconnect.generic",
-                &[],
-            ));
         }
     }
 }

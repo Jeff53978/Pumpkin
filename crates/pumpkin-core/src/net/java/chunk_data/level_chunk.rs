@@ -2,7 +2,9 @@
 
 use super::light;
 use super::util::write_compound_nbt;
+use crate::block::entities::sends_update_tag;
 use pumpkin_data::packet::clientbound::play::LEVEL_CHUNK_WITH_LIGHT;
+use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::ClientPacket;
 use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::packet::MultiVersionJavaPacket;
@@ -122,7 +124,10 @@ impl ClientPacket for CChunkData<'_> {
                 });
                 write.write_var_int(&VarInt(id as i32))?;
 
-                let mut client_nbt = nbt.clone();
+                let mut client_nbt = nbt
+                    .get_string("id")
+                    .filter(|id| sends_update_tag(id))
+                    .map_or_else(NbtCompound::new, |_| nbt.clone());
                 for key in [
                     "id",
                     "x",

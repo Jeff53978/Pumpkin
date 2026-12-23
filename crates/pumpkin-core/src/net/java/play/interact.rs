@@ -117,8 +117,14 @@ impl JavaClient {
                                 return;
                             }
                             let before = stack.clone();
-                            let native_interaction =
-                                event.target.interact_with_hand(player, &mut stack, hand);
+                            let native_interaction = interact
+                                .target_position
+                                .and_then(|location| {
+                                    event.target.interact_at(player, &mut stack, location)
+                                })
+                                .or_else(|| {
+                                    event.target.interact_with_hand(player, &mut stack, hand)
+                                });
                             let mut interacted = native_interaction
                                 .unwrap_or_else(|| event.target.interact(player, &mut stack));
                             let item_id = before.item.id;
@@ -129,7 +135,7 @@ impl JavaClient {
                             }
                             if interacted || !stack.are_equal(&before) {
                                 player.trigger_interacted_with_entity(
-                                    event.target.get_entity(),
+                                    event.target.as_ref(),
                                     &before,
                                 );
                             }

@@ -193,12 +193,13 @@ impl JavaClient {
 
         // use_on_block may have moved the player, skip placement and old-world reads
         let still_in_world = Arc::ptr_eq(&player.world(), &world);
+        let mut started_consuming = false;
 
         if still_in_world && should_try_block_placement(&item_result) {
             // Check if the item is a block, because not every item can be placed :D
             let item_id = item.item.id;
             if let Some(block) = Block::from_item_id(item_id) {
-                should_try_decrement = Self::run_is_block_place(
+                let placed = Self::run_is_block_place(
                     player,
                     block,
                     server,
@@ -206,7 +207,20 @@ impl JavaClient {
                     position,
                     face,
                     &item,
-                )?;
+                );
+                // Vanilla `BlockItem.useOn`: food that is not placed is eaten. The client then
+                // sends no separate use packet.
+                if matches!(placed, Ok(false) | Err(BlockPlacingError::BlockOutOfWorld))
+                    && Arc::ptr_eq(&player.world(), &world)
+                    && item.get_data_component::<ConsumableImpl>().is_some()
+                {
+                    started_consuming = Self::start_consuming(player, hand, &mut item, server);
+                }
+                if matches!(placed, Ok(false)) && !started_consuming {
+                    // The client already took one from the stack for the block it expected here.
+                    player.sync_hand_slot(slot_index, player.inventory().get_stack(slot_index));
+                }
+                should_try_decrement = placed?;
             }
         }
 
@@ -220,7 +234,7 @@ impl JavaClient {
 
         // placement events may also have moved the player
         if Arc::ptr_eq(&player.world(), &world)
-            && (item_result.consumes_action() || !item.are_equal(&before))
+            && (item_result.consumes_action() || started_consuming || !item.are_equal(&before))
         {
             // fresh block: advancement reads the result
             let block = world.get_block(&position);

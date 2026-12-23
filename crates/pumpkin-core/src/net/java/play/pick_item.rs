@@ -1,5 +1,6 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use pumpkin_data::{block_properties::LightLikeProperties, data_component_impl::BlockStateImpl};
 
 impl JavaClient {
     pub fn handle_pick_item_from_block(
@@ -12,17 +13,19 @@ impl JavaClient {
         }
 
         let world = player.world();
-        let block = world.get_block(&pick_item.pos);
+        let (block, state) = world.get_block_and_state_id(&pick_item.pos);
 
-        if block.item_id == 0 {
-            // Invalid block id (blocks such as tall seagrass)
-            return;
-        }
-
-        let Some(item) = Item::from_id(block.item_id) else {
+        // Blocks such as tall seagrass have no item
+        let Some(item) = world.block_registry.get_clone_item(block) else {
             return;
         };
         let mut stack = ItemStack::new(1, item);
+        if block == &pumpkin_data::Block::LIGHT {
+            let level = LightLikeProperties::from_state_id(state).level;
+            stack.set_data_component(BlockStateImpl {
+                properties: vec![("level".into(), level.to_string().into())].into(),
+            });
+        }
         if player.gamemode.load() == GameMode::Creative
             && pick_item.include_data
             && let Some(block_entity) = world.get_block_entity(&pick_item.pos)

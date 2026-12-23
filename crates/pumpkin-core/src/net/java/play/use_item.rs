@@ -24,13 +24,7 @@ impl JavaClient {
 
         let mut item_in_hand = inventory.get_stack_in_hand(hand);
 
-        let mut consume_event =
-            crate::plugin::api::events::player::player_item_consume::PlayerItemConsumeEvent::new(
-                player.clone(),
-                item_in_hand.item.registry_key.to_string(),
-            );
-        consume_event = server.plugin_manager.fire_blocking(server, consume_event);
-        if consume_event.cancelled {
+        if Self::is_consume_cancelled(player, &item_in_hand, server) {
             return;
         }
 
@@ -90,6 +84,29 @@ impl JavaClient {
         }}
     }
 
+    fn is_consume_cancelled(player: &Arc<Player>, item: &ItemStack, server: &Arc<Server>) -> bool {
+        let event =
+            crate::plugin::api::events::player::player_item_consume::PlayerItemConsumeEvent::new(
+                player.clone(),
+                item.item.registry_key.to_string(),
+            );
+        server.plugin_manager.fire_blocking(server, event).cancelled
+    }
+
+    /// Starts eating or drinking `held` and returns whether the player is doing so now.
+    pub(super) fn start_consuming(
+        player: &Arc<Player>,
+        hand: Hand,
+        held: &mut ItemStack,
+        server: &Arc<Server>,
+    ) -> bool {
+        if Self::is_consume_cancelled(player, held, server) {
+            return false;
+        }
+        Self::prepare_hand_item_for_use(player, hand, held);
+        player.living_entity.is_using_item_in_hand(hand, held)
+    }
+
     fn prepare_hand_item_for_use(player: &Arc<Player>, hand: Hand, held: &mut ItemStack) {
         let inventory = player.inventory();
 
@@ -101,11 +118,14 @@ impl JavaClient {
             return;
         }
 
-        if held.get_data_component::<ConsumableImpl>().is_some()
-            || held.get_data_component::<BlocksAttacksImpl>().is_some()
-            || held
-                .get_data_component::<pumpkin_data::data_component_impl::KineticWeaponImpl>()
-                .is_some()
+        // Vanilla `startUsingItem` does nothing during a use, so a repeated packet must not
+        // restart the timer
+        if !player.living_entity.is_using_item_in_hand(hand, held)
+            && (held.get_data_component::<ConsumableImpl>().is_some()
+                || held.get_data_component::<BlocksAttacksImpl>().is_some()
+                || held
+                    .get_data_component::<pumpkin_data::data_component_impl::KineticWeaponImpl>()
+                    .is_some())
         {
             // If its food we want to make sure we can actually consume it
             if let Some(food) = held.get_data_component::<FoodImpl>() {
