@@ -461,6 +461,23 @@ pub struct MapDecoration {
     pub display_name: Option<String>,
 }
 
+/// Vanilla `MapItemSavedData.calculateRotation`: sixteenths of a turn, random in the Nether.
+#[must_use]
+pub fn calculate_rotation(world: &World, yaw: f32) -> i8 {
+    if world.dimension == Dimension::THE_NETHER {
+        let step = (world.get_world_age() / 10) as i32;
+        let noise = step
+            .wrapping_mul(step)
+            .wrapping_mul(34_187_121)
+            .wrapping_add(step.wrapping_mul(121));
+        ((noise >> 15) & 15) as i8
+    } else {
+        let yaw = f64::from(yaw);
+        let adjusted = if yaw < 0.0 { yaw - 8.0 } else { yaw + 8.0 };
+        ((adjusted * 16.0 / 360.0) as i32 & 15) as i8
+    }
+}
+
 /// Finds the nearest structure matching a `#tag` or single structure ID for an exploration map.
 #[must_use]
 pub fn find_nearest_structure_for_destination(

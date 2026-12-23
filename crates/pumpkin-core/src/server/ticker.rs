@@ -132,7 +132,8 @@ impl Ticker {
                 );
             }
 
-            server.update_tick_times(tick_duration_nanos);
+            // Plugins run inside the tick, so the reported tick time has to include their handlers.
+            server.update_tick_times(elapsed_nanos(base) - tick_start_nanos);
 
             if server.stop_token.is_cancelled() {
                 break 'ticker;

@@ -27,6 +27,8 @@ use tracing::{debug, error, info, trace, warn};
 
 mod active_chunks;
 pub mod brightness;
+mod chunk_ticket;
+pub(crate) use chunk_ticket::ChunkTicket;
 pub mod chunker;
 mod entity_index;
 pub(crate) use entity_index::EntityIndex;
@@ -137,7 +139,7 @@ use pumpkin_protocol::java::client::play::{
     PlayerSpawnData,
 };
 use pumpkin_protocol::java::client::play::{
-    CPlayerSpawnPosition, CRecipeBookAdd, CRecipeBookSettings, CSystemChatMessage,
+    CPlayerSpawnPosition, CRecipeBookAdd, CSystemChatMessage,
 };
 use pumpkin_protocol::java::client::play::{CSetEntityMetadata, Metadata};
 use pumpkin_protocol::{
@@ -220,6 +222,7 @@ mod player_touch;
 mod tnt_bench;
 pub(crate) use player_touch::pickup_area;
 pub mod scoreboard;
+pub mod waypoints;
 pub mod weather;
 
 pub use environment::EnvironmentAttributes;
@@ -333,7 +336,7 @@ impl PumpkinError for GetBlockError {
 struct PendingPortalTeleport {
     entity_id: i32,
     cause: TeleportCause,
-    transition: portal::TeleportTransition,
+    destination: portal::PortalDestination,
 }
 
 #[repr(C)]
@@ -384,6 +387,8 @@ pub struct World {
     /// Persisted vanilla POI storage for portals, test controllers, and other block POIs.
     pub portal_poi: std::sync::Mutex<portal::PortalPoiStorage>,
     pending_portal_teleports: crossbeam::queue::SegQueue<PendingPortalTeleport>,
+    /// Vanilla `TicketType.PORTAL`: the center chunks and the world age they expire at.
+    portal_tickets: std::sync::Mutex<FxHashMap<Vector2<i32>, i64>>,
     pending_mounts: crossbeam::queue::SegQueue<(i32, Uuid)>,
     poi_chunk_receiver: std::sync::Mutex<Receiver<(ChunkPos, Weak<ChunkData>)>>,
     /// Villager job sites and their current owners.
@@ -400,6 +405,8 @@ pub struct World {
     /// Serializes `save_dimension_data` snapshot capture and disk replacement so concurrent saves
     /// cannot rename an older snapshot over a newer one.
     dimension_data_save_lock: tokio::sync::Mutex<()>,
+    /// Held while an exit portal is created, so two travellers do not each create one.
+    portal_creation_lock: tokio::sync::Mutex<()>,
     /// End Dragon fight manager (only present in `THE_END` dimension).
     pub dragon_fight: Option<std::sync::Mutex<dragon_fight::DragonFight>>,
     pub spawn_state: ArcSwap<SpawnState>,
@@ -631,6 +638,7 @@ impl World {
             unsent_block_changes: std::sync::Mutex::new(HashMap::new()),
             portal_poi: std::sync::Mutex::new(portal_poi),
             pending_portal_teleports: crossbeam::queue::SegQueue::new(),
+            portal_tickets: std::sync::Mutex::default(),
             pending_mounts: crossbeam::queue::SegQueue::new(),
             poi_chunk_receiver: std::sync::Mutex::new(poi_chunk_receiver),
             wandering_trader_spawner: wandering_trader_spawner::WanderingTraderSpawner::default(),
@@ -641,6 +649,7 @@ impl World {
             raids: std::sync::Mutex::new(raids),
             raids_tick_lock: std::sync::Mutex::new(()),
             dimension_data_save_lock: tokio::sync::Mutex::new(()),
+            portal_creation_lock: tokio::sync::Mutex::new(()),
             dragon_fight,
             spawn_state: ArcSwap::new(Arc::new(SpawnState::empty())),
             natural_spawn_chunk_cache: std::sync::Mutex::new(NaturalSpawnChunkCache::default()),
@@ -946,6 +955,7 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        self.collect_portal_chunks(&mut forced_chunks);
         forced_chunks.extend(
             self.game_test_forced_chunks
                 .lock()
@@ -1122,6 +1132,7 @@ impl World {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .contains_key(&pos)
+                        || world.has_portal_ticket(pos)
                         || world.dragon_fight.as_ref().is_some_and(|fight| {
                             let fight = fight
                                 .lock()
@@ -1314,16 +1325,79 @@ impl World {
         self.level.shutdown().await;
     }
 
+    const PORTAL_TICKET_TIMEOUT: i64 = 300;
+    /// Vanilla's radius 3 portal ticket keeps the central 3x3 chunks entity-ticking.
+    const PORTAL_TICKET_LEVEL: i8 =
+        pumpkin_world::chunk_system::ChunkLoading::get_level_from_simulation_distance(1);
+
+    /// Vanilla `Entity.placePortalTicket`.
+    pub(crate) fn place_portal_ticket(&self, pos: BlockPos) {
+        let center = pos.chunk_position();
+        let expires = self
+            .get_world_age()
+            .saturating_add(Self::PORTAL_TICKET_TIMEOUT);
+        let mut tickets = self
+            .portal_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tickets.insert(center, expires).is_none() {
+            let mut loading = self
+                .level
+                .chunk_loading
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loading.add_ticket(center, Self::PORTAL_TICKET_LEVEL);
+            loading.send_change();
+        }
+    }
+
+    fn portal_chunks(center: Vector2<i32>) -> impl Iterator<Item = Vector2<i32>> {
+        pumpkin_data::chunk_view_lut::get_chebyshev_square(1)
+            .iter()
+            .map(move |&(x, z)| center.add_raw(i32::from(x), i32::from(z)))
+    }
+
+    fn has_portal_ticket(&self, pos: Vector2<i32>) -> bool {
+        let now = self.get_world_age();
+        let tickets = self
+            .portal_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::portal_chunks(pos)
+            .any(|center| tickets.get(&center).is_some_and(|expires| *expires > now))
+    }
+
+    fn collect_portal_chunks(&self, active: &mut FxHashSet<Vector2<i32>>) {
+        let now = self.get_world_age();
+        self.portal_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|center, expires| {
+                if now >= *expires {
+                    let mut loading = self
+                        .level
+                        .chunk_loading
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loading.remove_ticket(*center, Self::PORTAL_TICKET_LEVEL);
+                    loading.send_change();
+                    return false;
+                }
+                active.extend(Self::portal_chunks(*center));
+                true
+            });
+    }
+
     pub(crate) fn queue_portal_teleport(
         &self,
         entity_id: i32,
         cause: TeleportCause,
-        transition: portal::TeleportTransition,
+        destination: portal::PortalDestination,
     ) {
         self.pending_portal_teleports.push(PendingPortalTeleport {
             entity_id,
             cause,
-            transition,
+            destination,
         });
     }
 
@@ -1336,7 +1410,31 @@ impl World {
             let Some(entity_arc) = self.get_entity_by_id(pending.entity_id) else {
                 continue;
             };
-            Entity::complete_portal_teleport(self, &entity_arc, pending.cause, pending.transition);
+            let transition = match pending.destination {
+                portal::PortalDestination::Ready(transition) => transition,
+                portal::PortalDestination::Gateway(request, exit) => {
+                    let entity = entity_arc.get_entity();
+                    let accepted = entity
+                        .portal_manager
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take_if(|portal| {
+                            portal
+                                .gateway_request
+                                .as_ref()
+                                .is_some_and(|active| Arc::ptr_eq(active, &request))
+                        });
+                    if accepted.is_none() || !entity_arc.can_use_portal() {
+                        continue;
+                    }
+                    let Some(position) = exit.and_then(|exit| exit.resolve(self)) else {
+                        continue;
+                    };
+                    let angle = (entity.entity_type == &EntityType::ENDER_PEARL).then_some(0.0);
+                    portal::TeleportTransition::absolute(self.clone(), position, angle, angle)
+                }
+            };
+            Entity::complete_portal_teleport(self, &entity_arc, pending.cause, transition);
         }
         while let Some((vehicle_id, player_uuid)) = self.pending_mounts.pop() {
             let Some(vehicle) = self.get_entity_by_id(vehicle_id) else {
@@ -2698,6 +2796,7 @@ impl World {
             .clone();
         self.update_active_chunks();
         self.tick_environment();
+        waypoints::tick(self);
         self.level.set_game_time(self.get_world_age());
         {
             let _raids_tick = self
@@ -3806,6 +3905,16 @@ impl World {
                 if let Some(shape) =
                     crate::block::blocks::powder_snow::collision_shape_for_entity(entity, &pos)
                 {
+                    let shape = shape.at_pos(pos);
+                    if shape.intersects(&bounding_box) {
+                        collided = true;
+                        collisions.push(shape);
+                    }
+                }
+            } else if block == &Block::SCAFFOLDING {
+                for shape in crate::block::blocks::scaffolding::collision_shapes_for_entity(
+                    entity, state, &pos,
+                ) {
                     let shape = shape.at_pos(pos);
                     if shape.intersects(&bounding_box) {
                         collided = true;
@@ -5135,6 +5244,15 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let (reduced_debug_info, immediate_respawn, limited_crafting) = {
+            let level_info = self.level_info.load();
+            let rules = &level_info.game_rules;
+            (
+                rules.reduced_debug_info,
+                rules.immediate_respawn,
+                rules.limited_crafting,
+            )
+        };
         // Send the login packet for our new player
         client
             .send_packet(&CLogin::new(
@@ -5162,9 +5280,9 @@ impl World {
                     .simulation_distance
                     .get()
                     .into(), // TODO: sim view dinstance
-                false,
-                true,
-                false,
+                reduced_debug_info,
+                !immediate_respawn,
+                limited_crafting,
                 PlayerSpawnData::new(
                     self.dimension.clone(),
                     self.client_hashed_seed(), // seed
@@ -5461,11 +5579,19 @@ impl World {
             .living_entity
             .send_current_equipment_attribute_modifiers();
 
+        if let crate::net::ClientPlatform::Java(java_client) = player.client.as_ref() {
+            java_client.send_recipe_sets(&server.recipe_manager.get_dynamic_recipes_internal());
+        }
+
         if let crate::net::ClientPlatform::Java(java_client) = player.client.as_ref()
             && server.advanced_config.recipe.send_recipes
             && java_client.version.load() >= JavaMinecraftVersion::V_1_21_2
         {
-            let settings_packet = CRecipeBookSettings::default_closed();
+            let settings_packet = player
+                .recipe_book
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .settings_packet();
             if let Ok(data) = java_client.serialize_packet(&settings_packet) {
                 java_client.send_packet_now(data).await;
             }
@@ -5660,14 +5786,17 @@ impl World {
             if player.position().squared_distance_to_vec(&position) > 4096.0 {
                 continue;
             }
-            player.try_send_client_packet(&CExplosion::new(
-                position,
-                power,
-                block_count as i32,
-                None,
-                VarInt(particle as i32),
-                sound.clone(),
-            ));
+            player.try_send_client_packet(
+                &CExplosion::new(
+                    position,
+                    power,
+                    block_count as i32,
+                    None,
+                    VarInt(particle as i32),
+                    sound.clone(),
+                )
+                .with_block_particles(explosion.block_particles()),
+            );
         }
     }
 
@@ -5977,6 +6106,7 @@ impl World {
         // An `alive` respawn (leaving the End) keeps all player data, like vanilla `restoreFrom(old, true)`.
         if !alive && !keep_inventory {
             player.set_experience(0, 0.0, 0);
+            player.set_score(0);
             player.inventory.clear();
         }
 
@@ -6011,6 +6141,11 @@ impl World {
 
         // TODO: difficulty, exp bar, status effect
 
+        // The connection can end during the transfer, when neither world listed the player.
+        if player.get_entity().is_removed() {
+            target_world.remove_player(player, false).await;
+            return;
+        }
         // Registered after positioning; a same-dimension respawn keeps its client entities.
         if target_world.uuid == self.uuid {
             // Clients never remove a dead entity themselves, so viewers would keep the corpse.

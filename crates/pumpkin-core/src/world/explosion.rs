@@ -14,7 +14,8 @@ use pumpkin_data::{
     sound::Sound,
     tag::{Tag, Taggable},
 };
-use pumpkin_protocol::java::client::play::CAddEntityMotion;
+use pumpkin_protocol::codec::var_int::VarInt;
+use pumpkin_protocol::java::client::play::{CAddEntityMotion, ExplosionParticleInfo};
 use pumpkin_util::math::{
     boundingbox::BoundingBox, position::BlockPos, vector2::Vector2, vector3::Vector3,
 };
@@ -26,7 +27,12 @@ use rustc_hash::FxHashSet;
 
 use crate::{
     block::{
-        ExplodeArgs, ExplosionRemoval, blocks::infested::InfestedBlock, finish_loot, roll_loot,
+        ExplodeArgs, ExplosionRemoval,
+        blocks::{
+            fire::{FireBlockBase, fire::FireBlock},
+            infested::InfestedBlock,
+        },
+        finish_loot, roll_loot, try_drop_experience,
     },
     entity::{Entity, EntityBase, item::ItemEntity, projectile::is_redirectable, tnt::TNTEntity},
     world::loot::LootContextParameters,
@@ -381,6 +387,7 @@ pub struct Explosion<'a> {
     block_interaction: BlockInteraction,
     damage_calculator: Option<Arc<dyn ExplosionDamageCalculator>>,
     preserve_rails: bool,
+    fire: bool,
     source: Option<&'a dyn EntityBase>,
     /// The entity credited with the explosion when it isn't the source itself.
     indirect_source: Option<Arc<dyn EntityBase>>,
@@ -388,9 +395,26 @@ pub struct Explosion<'a> {
     damage_type: Option<DamageType>,
     small_particle: Particle,
     large_particle: Particle,
+    block_particles: &'static [ExplosionParticleInfo],
     sound: Sound,
     from_wind_charge: bool,
 }
+
+/// Vanilla `Level.DEFAULT_EXPLOSION_BLOCK_PARTICLES`.
+const DEFAULT_EXPLOSION_BLOCK_PARTICLES: &[ExplosionParticleInfo] = &[
+    ExplosionParticleInfo {
+        particle: VarInt(Particle::Poof as i32),
+        scaling: 0.5,
+        speed: 1.0,
+        weight: VarInt(1),
+    },
+    ExplosionParticleInfo {
+        particle: VarInt(Particle::Smoke as i32),
+        scaling: 1.0,
+        speed: 1.0,
+        weight: VarInt(1),
+    },
+];
 
 impl<'a> Explosion<'a> {
     #[must_use]
@@ -401,12 +425,14 @@ impl<'a> Explosion<'a> {
             block_interaction,
             damage_calculator: None,
             preserve_rails: false,
+            fire: false,
             source: None,
             indirect_source: None,
             source_is_indirect: false,
             damage_type: None,
             small_particle: Particle::Explosion,
             large_particle: Particle::ExplosionEmitter,
+            block_particles: DEFAULT_EXPLOSION_BLOCK_PARTICLES,
             sound: Sound::EntityGenericExplode,
             from_wind_charge: false,
         }
@@ -424,6 +450,13 @@ impl<'a> Explosion<'a> {
     #[must_use]
     pub const fn preserving_rails(mut self) -> Self {
         self.preserve_rails = true;
+        self
+    }
+
+    /// Leaves fires behind in the air it reaches.
+    #[must_use]
+    pub const fn with_fire(mut self) -> Self {
+        self.fire = true;
         self
     }
 
@@ -453,6 +486,15 @@ impl<'a> Explosion<'a> {
             |tnt| tnt.owner.get(&world),
         );
         owner.filter(|owner| owner.get_living_entity().is_some())
+    }
+
+    /// Whether the blocks it breaks give experience: a player, or what a player lit or shot,
+    /// has to be the one exploding, whoever is credited for the damage.
+    pub(crate) fn drops_experience(&self) -> bool {
+        self.source.is_some_and(|source| {
+            source.get_player().is_some()
+                || Self::source_owner(source).is_some_and(|owner| owner.get_player().is_some())
+        })
     }
 
     /// Credits the explosion to `cause` instead of the source's owner, for sources that pass their own damage source.
@@ -505,6 +547,7 @@ impl<'a> Explosion<'a> {
         )
     }
 
+    /// Explosions with their own particles have none for the destroyed blocks.
     #[must_use]
     pub const fn with_particles_and_sound(
         mut self,
@@ -514,6 +557,7 @@ impl<'a> Explosion<'a> {
     ) -> Self {
         self.small_particle = small_particle;
         self.large_particle = large_particle;
+        self.block_particles = &[];
         self.sound = sound;
         self
     }
@@ -563,6 +607,11 @@ impl<'a> Explosion<'a> {
     }
 
     #[must_use]
+    pub const fn block_particles(&self) -> &'static [ExplosionParticleInfo] {
+        self.block_particles
+    }
+
+    #[must_use]
     pub const fn sound(&self) -> Sound {
         self.sound
     }
@@ -578,14 +627,19 @@ impl<'a> Explosion<'a> {
             || block.id == Block::ACTIVATOR_RAIL.id
     }
 
-    /// Vanilla `calculateExplodedPositions`, shuffled like `interactWithBlocks`.
-    fn get_blocks_to_destroy(&self, world: &World, blocks: &ExplosionChunks<'_>) -> Vec<BlockPos> {
+    /// Vanilla `calculateExplodedPositions`, shuffled like `interactWithBlocks`: the blocks, and
+    /// the air an explosion with fire can light.
+    fn get_blocks_to_destroy(
+        &self,
+        world: &World,
+        blocks: &ExplosionChunks<'_>,
+    ) -> (Vec<BlockPos>, FxHashSet<BlockPos>) {
         // TODO: vanilla rolls from `level.random`; same odds, not seed-reproducible.
-        let positions = self.exploded_positions(world, blocks, rand::random::<f32>);
+        let (positions, air) = self.exploded_positions(world, blocks, rand::random::<f32>);
         let mut positions: Vec<_> = positions.into_iter().collect();
         // TODO: vanilla shuffles with `level.random`, same odds, not seed-reproducible.
         positions.shuffle(&mut rand::rng());
-        positions
+        (positions, air)
     }
 
     /// The ray march of `calculateExplodedPositions`; `ray_roll` gives each ray's random draw.
@@ -593,13 +647,17 @@ impl<'a> Explosion<'a> {
     /// A ray takes steps of 0.3, about three per block. A step in the block the previous step
     /// was in costs what that one did (blocks don't change while rays march), so the block,
     /// its fluid and its resistance are read once per block, not once per step, as in Horizon.
+    ///
+    /// Vanilla returns the air a ray passes along with the blocks. Only `createFire` uses it, so
+    /// it comes separately and stays empty without `fire`.
     fn exploded_positions(
         &self,
         world: &World,
         blocks: &ExplosionChunks<'_>,
         mut ray_roll: impl FnMut() -> f32,
-    ) -> FxHashSet<BlockPos> {
+    ) -> (FxHashSet<BlockPos>, FxHashSet<BlockPos>) {
         let mut positions = FxHashSet::default();
+        let mut air = FxHashSet::default();
 
         let default_calc = DefaultExplosionDamageCalculator;
         let calc: &dyn ExplosionDamageCalculator = match &self.damage_calculator {
@@ -646,7 +704,12 @@ impl<'a> Explosion<'a> {
                             self.explosion_cell(world, blocks, calc, block_pos)
                         });
 
-                        if !matches!(cell.resistance, RayResistance::Empty) {
+                        if matches!(cell.resistance, RayResistance::Empty) {
+                            if self.fire && !cell.added {
+                                air.insert(block_pos);
+                                cell.added = true;
+                            }
+                        } else {
                             if let RayResistance::Resists(resistance) = cell.resistance {
                                 h -= (resistance + 0.3) * 0.3;
                             }
@@ -670,7 +733,7 @@ impl<'a> Explosion<'a> {
             }
         }
 
-        positions
+        (positions, air)
     }
 
     /// Reads the block a ray step is in: its resistance to this explosion and whether the
@@ -1015,13 +1078,28 @@ impl<'a> Explosion<'a> {
         }
     }
 
+    /// Vanilla `createFire`.
+    fn create_fire<'b>(world: &Arc<World>, positions: impl Iterator<Item = &'b BlockPos>) {
+        for pos in positions {
+            // TODO: vanilla rolls from `level.random`; same odds, not seed-reproducible.
+            if rand::random_range(0..3) == 0
+                && world.get_block_state(pos).is_air()
+                && world.get_block_state(&pos.down()).is_solid_render()
+            {
+                let fire = FireBlockBase::get_fire_type(world, pos);
+                let state = FireBlock.get_state_for_position(world, &fire, pos);
+                world.set_block_state(pos, state, BlockFlags::NOTIFY_ALL);
+            }
+        }
+    }
+
     /// Runs the explosion, returning `None` if cancelled by a plugin explosion event.
     pub(crate) fn explode_inner(&self, world: &Arc<World>) -> Option<u32> {
         // Vanilla collects the positions before `hurtEntities`: a crystal set off by the damage
         // must not change which blocks this explosion breaks. `Keep` counts them too, for the packet.
         // Covers the rays (at most 1.74 × power long) and the entity search box (2 × power + 1).
         let chunks = ExplosionChunks::around(world, self.pos, f64::from(self.power) * 2.0 + 2.0);
-        let candidate_blocks = self.get_blocks_to_destroy(world, &chunks);
+        let (candidate_blocks, air) = self.get_blocks_to_destroy(world, &chunks);
         let blocks = if self.source.is_some() {
             self.fire_entity_explode_event(world, candidate_blocks)?
         } else {
@@ -1053,6 +1131,7 @@ impl<'a> Explosion<'a> {
                     this_entity: self.source,
                     ..Default::default()
                 };
+                let drops_experience = self.drops_experience();
                 let mut drops: Vec<(BlockPos, ItemStack)> = Vec::new();
 
                 for pos in &blocks {
@@ -1063,7 +1142,6 @@ impl<'a> Explosion<'a> {
                     }
                     let pumpkin_block = world.block_registry.get_pumpkin_block(block.id);
 
-                    // TODO vanilla `onExplosionHit`: blocks drop XP (`spawnAfterBreak`) when the indirect source is a player.
                     let drop_items =
                         pumpkin_block.is_none_or(|s| s.should_drop_items_on_explosion());
                     let items = drop_items.then(|| {
@@ -1096,6 +1174,9 @@ impl<'a> Explosion<'a> {
                         continue;
                     }
                     if let Some(items) = items {
+                        if drops_experience {
+                            try_drop_experience(world, block, pos);
+                        }
                         for stack in finish_loot(world, block, pos, items) {
                             add_or_append_stack(&mut drops, stack, *pos);
                         }
@@ -1116,10 +1197,12 @@ impl<'a> Explosion<'a> {
                 for (pos, stack) in drops {
                     world.drop_stack(&pos, stack);
                 }
-                // TODO: fire
                 blocks.len() as u32
             }
         };
+        if self.fire {
+            Self::create_fire(world, blocks.iter().chain(&air));
+        }
         Some(count)
     }
 }
@@ -1494,7 +1577,7 @@ mod tests {
             let mut stepwise_rolls = rolls.iter().copied();
             let chunks =
                 super::ExplosionChunks::around(&world, center, f64::from(power) * 2.0 + 2.0);
-            let cached = explosion
+            let (cached, _) = explosion
                 .exploded_positions(&world, &chunks, || cached_rolls.next().unwrap_or(0.5));
             let stepwise =
                 stepwise_positions(&explosion, &world, || stepwise_rolls.next().unwrap_or(0.5));

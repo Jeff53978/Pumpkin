@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use pumpkin_data::game_rules::{GameRule, GameRuleRegistry, GameRuleValue};
+use pumpkin_protocol::java::client::play::GameEvent;
 use pumpkin_util::PermissionLvl;
 use pumpkin_util::permission::{Permission, PermissionDefault, PermissionRegistry};
 use pumpkin_util::text::TextComponent;
@@ -93,6 +94,20 @@ impl CommandExecutor for SetBoolExecutor {
             // Vanilla `MinecraftServer.onGameRuleChanged`: clients run the clock themselves
             for world in context.server().worlds.load().iter() {
                 world.send_time();
+            }
+        }
+        if let Some(event) = match self.0 {
+            GameRule::LimitedCrafting => Some(GameEvent::LimitedCrafting),
+            GameRule::ImmediateRespawn => Some(GameEvent::EnabledRespawnScreen),
+            _ => None,
+        } {
+            for player in context.server().get_all_players() {
+                player.send_game_event(event, f32::from(u8::from(arg_value)));
+            }
+        }
+        if self.0 == GameRule::ReducedDebugInfo {
+            for player in context.server().get_all_players() {
+                player.send_reduced_debug_info(arg_value);
             }
         }
         if self.0 == GameRule::SpectatorsGenerateChunks {
