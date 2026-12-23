@@ -195,6 +195,10 @@ pub struct ChunkEntityData {
     pub live: AtomicBool,
 
     pub dirty: AtomicBool,
+
+    /// Set when the stored chunk could not be read. Its data is left untouched on disk, so it
+    /// must never be written back.
+    pub read_failed: AtomicBool,
 }
 
 impl ChunkEntityData {
@@ -1212,12 +1216,18 @@ impl ChunkData {
             .heightmap
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        heightmaps.world_surface = heightmaps.world_surface.take().or(primed.world_surface);
-        heightmaps.motion_blocking = heightmaps.motion_blocking.take().or(primed.motion_blocking);
-        heightmaps.motion_blocking_no_leaves = heightmaps
-            .motion_blocking_no_leaves
-            .take()
-            .or(primed.motion_blocking_no_leaves);
+        if heightmaps.bits == primed.bits {
+            heightmaps.world_surface = heightmaps.world_surface.take().or(primed.world_surface);
+            heightmaps.motion_blocking =
+                heightmaps.motion_blocking.take().or(primed.motion_blocking);
+            heightmaps.motion_blocking_no_leaves = heightmaps
+                .motion_blocking_no_leaves
+                .take()
+                .or(primed.motion_blocking_no_leaves);
+        } else {
+            // The maps of one chunk share their column width
+            *heightmaps = primed;
+        }
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 

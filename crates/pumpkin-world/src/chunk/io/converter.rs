@@ -4,6 +4,7 @@ use bytes::Bytes;
 use pumpkin_config::chunk::{AnvilChunkConfig, ChunkConfig};
 use pumpkin_util::math::vector2::Vector2;
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 use thiserror::Error;
 use tracing::warn;
 
@@ -338,6 +339,79 @@ fn upgrade_pump_region(path: &Path, region: Vector2<i32>) -> Result<usize, Chunk
     Ok(count)
 }
 
+/// Lists the `.pump` files of its folder that hold no legacy chunks, so a start only has to
+/// read the ones that changed since.
+const PUMP_CHECKED_FILE: &str = "pump_checked.txt";
+
+/// Name, size and modification time of a region file, as one line of [`PUMP_CHECKED_FILE`].
+fn region_fingerprint(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!(
+        "{} {} {}",
+        path.file_name()?.to_str()?,
+        metadata.len(),
+        modified.as_nanos()
+    ))
+}
+
+/// Upgrades the legacy chunks in the `.pump` files of `folder`, skipping the files that were
+/// checked before and are unchanged.
+fn upgrade_pump_folder(
+    folder: &Path,
+    regions: Vec<(PathBuf, Vector2<i32>)>,
+) -> Result<ConversionStats, ChunkConversionError> {
+    if regions.is_empty() {
+        return Ok(ConversionStats::default());
+    }
+    let checked_path = folder.join(PUMP_CHECKED_FILE);
+    let version_line = format!("version {PUMP_CHUNK_VERSION}");
+    let previous = std::fs::read_to_string(&checked_path).unwrap_or_default();
+    let mut lines = previous.lines();
+    let checked: FxHashSet<&str> = if lines.next() == Some(version_line.as_str()) {
+        lines.collect()
+    } else {
+        FxHashSet::default()
+    };
+
+    let results: Result<Vec<(usize, Option<String>)>, ChunkConversionError> = regions
+        .into_par_iter()
+        .map(|(path, region)| {
+            if let Some(fingerprint) = region_fingerprint(&path)
+                && checked.contains(fingerprint.as_str())
+            {
+                return Ok((0, Some(fingerprint)));
+            }
+            let count = upgrade_pump_region(&path, region)?;
+            Ok((count, region_fingerprint(&path)))
+        })
+        .collect();
+    let results = results?;
+
+    let mut content = version_line;
+    for fingerprint in results.iter().filter_map(|(_, line)| line.as_ref()) {
+        content.push('\n');
+        content.push_str(fingerprint);
+    }
+    if content != previous {
+        let tmp_path = checked_path.with_extension("tmp");
+        if let Err(err) = std::fs::write(&tmp_path, content)
+            .and_then(|()| std::fs::rename(&tmp_path, &checked_path))
+        {
+            warn!("Failed to write {}: {err}", checked_path.display());
+        }
+    }
+
+    Ok(ConversionStats {
+        regions_converted: results.iter().filter(|(count, _)| *count > 0).count(),
+        chunks_converted: results.iter().map(|(count, _)| count).sum(),
+    })
+}
+
 fn discover_dimension_folders(root_folder: &Path) -> Vec<PathBuf> {
     let mut dim_folders = vec![
         root_folder.to_path_buf(),
@@ -360,12 +434,13 @@ fn discover_dimension_folders(root_folder: &Path) -> Vec<PathBuf> {
 
 /// Upgrades any legacy `PCHK` v1/v2 chunks in `.pump` region files under `root_folder` to v3.
 pub fn upgrade_pump_world(root_folder: &Path) -> Result<ConversionStats, ChunkConversionError> {
-    let mut pump_regions = Vec::new();
+    let mut total = ConversionStats::default();
     for dim_folder in discover_dimension_folders(root_folder) {
         let region_dir = dim_folder.join("region");
         let Ok(entries) = std::fs::read_dir(&region_dir) else {
             continue;
         };
+        let mut pump_regions = Vec::new();
         for entry in entries {
             let entry = entry?;
             let file_name = entry.file_name();
@@ -375,22 +450,9 @@ pub fn upgrade_pump_world(root_folder: &Path) -> Result<ConversionStats, ChunkCo
                 pump_regions.push((entry.path(), region));
             }
         }
+        total.add(upgrade_pump_folder(&region_dir, pump_regions)?);
     }
-
-    if pump_regions.is_empty() {
-        return Ok(ConversionStats::default());
-    }
-
-    let counts: Result<Vec<usize>, ChunkConversionError> = pump_regions
-        .into_par_iter()
-        .map(|(path, region)| upgrade_pump_region(&path, region))
-        .collect();
-    let counts = counts?;
-
-    Ok(ConversionStats {
-        regions_converted: counts.iter().filter(|&&c| c > 0).count(),
-        chunks_converted: counts.into_iter().sum(),
-    })
+    Ok(total)
 }
 
 fn force_upgrade_region_file<R: RegionFile>(
@@ -577,17 +639,7 @@ pub fn convert_folder(
         });
     }
 
-    if !to_upgrade.is_empty() {
-        let results: Result<Vec<usize>, ChunkConversionError> = to_upgrade
-            .into_par_iter()
-            .map(|(path, region)| upgrade_pump_region(&path, region))
-            .collect();
-        let counts = results?;
-        total.add(ConversionStats {
-            regions_converted: counts.iter().filter(|&&c| c > 0).count(),
-            chunks_converted: counts.into_iter().sum(),
-        });
-    }
+    total.add(upgrade_pump_folder(folder, to_upgrade)?);
 
     Ok(total)
 }
