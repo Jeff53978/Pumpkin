@@ -111,7 +111,7 @@ impl ItemBehaviour for GlassBottleItem {
                 player
                     .get_entity()
                     .emit_own_game_event(player, GameEvent::FluidPickup);
-                player.trigger_interacted_with_entity(&cloud.entity, &held);
+                player.trigger_interacted_with_entity(cloud, &held);
                 Self::turn_bottle_into_item(
                     player,
                     hand,

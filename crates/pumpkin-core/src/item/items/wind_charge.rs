@@ -47,8 +47,6 @@ impl ItemBehaviour for WindChargeItem {
         }
 
         let world = player.world();
-        let position = player.eye_position();
-
         world.play_sound_fine(
             Sound::EntityWindChargeThrow,
             pumpkin_data::sound::SoundCategory::Neutral,
@@ -57,11 +55,14 @@ impl ItemBehaviour for WindChargeItem {
             0.4 / (rng().random::<f32>() * 0.4 + 0.8),
         );
 
-        let entity = Entity::new(world.clone(), position, &EntityType::WIND_CHARGE);
+        let entity = Entity::new(
+            world.clone(),
+            player.eye_position(),
+            &EntityType::WIND_CHARGE,
+        );
 
-        let wind_charge = ThrownItemEntity::new(entity, player.get_entity(), WIND_CHARGE_GRAVITY);
-        wind_charge.entity.pos.store(position);
-        wind_charge.set_velocity_from(pitch, yaw, 0.0, POWER, 1.0);
+        let wind_charge = ThrownItemEntity::owned(entity, player.get_entity(), WIND_CHARGE_GRAVITY);
+        wind_charge.shoot_from_rotation(player.get_entity(), pitch, yaw, 0.0, POWER, 1.0);
 
         world.spawn_entity(Arc::new(WindChargeEntity::new_normal(wind_charge)));
 

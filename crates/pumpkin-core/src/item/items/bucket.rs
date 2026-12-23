@@ -514,7 +514,20 @@ fn try_place_liquid(
     let can_waterlog_clicked =
         is_water && !is_sneaking && block.is_waterloggable() && !block.is_waterlogged(state.id);
 
-    let place_pos = if can_waterlog_clicked {
+    // Vanilla `SeagrassBlock` and `KelpBlock` are `LiquidBlockContainer`s that take no water:
+    // the bucket empties into them without changing the block.
+    let holds_water = |block: &Block| {
+        is_water
+            && [
+                &Block::SEAGRASS,
+                &Block::TALL_SEAGRASS,
+                &Block::KELP,
+                &Block::KELP_PLANT,
+            ]
+            .contains(&block)
+    };
+
+    let place_pos = if can_waterlog_clicked || holds_water(block) && !is_sneaking {
         pos
     } else {
         pos.offset(direction.to_offset())
@@ -549,6 +562,10 @@ fn try_place_liquid(
 
     if bucket_evaporates(item, world, &place_pos) {
         play_bucket_evaporation(world, &place_pos.to_f64());
+        return Some(place_pos);
+    }
+
+    if holds_water(target_block) {
         return Some(place_pos);
     }
 

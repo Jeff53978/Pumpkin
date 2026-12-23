@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use crate::block::registry::BlockActionResult;
 use crate::entity::Entity;
 use crate::entity::decoration::item_frame::ItemFrameEntity;
+use crate::entity::decoration::item_frame_survives;
 use crate::entity::decoration::painting::PaintingEntity;
 use crate::entity::player::Player;
 use crate::item::{ItemBehaviour, ItemMetadata};
@@ -60,7 +61,7 @@ impl ItemBehaviour for HangingEntityItem {
 
             let variant = if let Some(comp) = item.get_data_component::<PaintingVariantImpl>() {
                 if let Some(v) = PaintingVariant::from_name(&comp.value) {
-                    if !PaintingEntity::painting_fits(&world, location, face, v) {
+                    if !PaintingEntity::painting_fits(&world, None, location, face, v) {
                         return BlockActionResult::Consume;
                     }
                     v
@@ -101,18 +102,14 @@ impl ItemBehaviour for HangingEntityItem {
             if !world.is_in_build_limit(target_pos) {
                 return BlockActionResult::Fail;
             }
-            let (support_block, support_state) = world.get_block_and_state(&location);
-            let is_diode = face.is_horizontal()
-                && (support_block == &Block::REPEATER || support_block == &Block::COMPARATOR);
-            if !support_state.is_side_solid(face) && !support_state.is_solid() && !is_diode {
-                return BlockActionResult::Consume;
-            }
-
             let entity_type = if item.item.id == Item::GLOW_ITEM_FRAME.id {
                 &EntityType::GLOW_ITEM_FRAME
             } else {
                 &EntityType::ITEM_FRAME
             };
+            if !item_frame_survives(&world, None, entity_type, target_pos, face) {
+                return BlockActionResult::Consume;
+            }
 
             let frame_pos = pos.sub(
                 &face
