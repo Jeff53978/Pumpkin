@@ -11,7 +11,7 @@ On first load it creates `plugins/data/pumpkin-voxy-vss/vss-server-config.json`.
 | `max_chunks_per_tick` | `16` | Maximum chunks processed per player per tick. |
 | `max_pending_chunks_per_player` | `30000` | Bound each player's request queue. |
 | `max_requests_per_packet` | `1024` | Reject oversized request payloads. |
-| `enable_chunk_generation` | `true` | Force-load missing chunks so Pumpkin can generate them. |
+| `enable_chunk_generation` | `true` | Force-load chunks that players request and that are missing, so Pumpkin can generate them. |
 | `generation_concurrency_limit_per_player` | `16` | Bound outstanding forced chunk loads per player. |
 | `generation_concurrency_limit_global` | `64` | Bound outstanding forced chunk loads across all VSS players. |
 | `bytes_per_second_limit_per_player` | `8388608` | Per-player pre-compression send cap. |
@@ -32,7 +32,7 @@ No player needs to be online. Commands work from the server console or in-game (
 | `/lod status` | Show progress of the running and queued jobs. |
 | `/lod cancel` | Stop all jobs and release their force-loaded chunks. |
 
-In-game the sender's world is used; from the console, the default world. Each column is cached for both Voxy protocols (18 and 20), because the client's version is unknown without a session. Clients get the cached columns when they request them. Jobs run one at a time on the server tick. Every `progress_report_interval_seconds` the console and online operators get a line like `[LOD] 480.2 chunks/s | 4122/11289 (36.5%) | ETA 17s | 1868 generating | MSPT 21.5 | x12.80`.
+In-game the sender's world is used; from the console, the default world. Columns are cached for Voxy protocol 20 only (LSS 0.24 and newer); a protocol 18 client gets the chunks that are loaded. Pre-generation also works with `enable_chunk_generation` off, which only stops player requests from generating chunks. Clients get the cached columns when they request them. When players or explosions change a chunk, its column is cached again within about 10 seconds and the clients in range are told to request it. Jobs run one at a time on the server tick. Every `progress_report_interval_seconds` the console and online operators get a line like `[LOD] 480.2 chunks/s | 4122/11289 (36.5%) | ETA 17s | 1868 generating | MSPT 21.5 | x12.80`.
 
 ### Dynamic limits
 

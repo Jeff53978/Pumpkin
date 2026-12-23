@@ -5,8 +5,11 @@ use std::{
     io::Write,
     os::fd::{AsRawFd, FromRawFd},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use pumpkin_plugin_api::{
@@ -14,10 +17,12 @@ use pumpkin_plugin_api::{
     command::{Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, StringType},
     commands::CommandHandler,
     events::{
-        EventHandler, EventPriority, EventRef, PlayerCustomPayloadEvent, PlayerLeaveEvent,
-        ServerTickEndEvent,
+        BlockBreakEvent, BlockExplodeEvent, BlockPlaceEvent, EntityExplodeEvent, EventHandler,
+        EventPriority, EventRef, PlayerBucketEmptyEvent, PlayerBucketFillEvent,
+        PlayerCustomPayloadEvent, PlayerLeaveEvent, ServerTickEndEvent,
     },
     permission,
+    wit::pumpkin::plugin::{biomes::Biome, common::BlockPos},
 };
 use tracing::{debug, info, warn};
 
@@ -27,8 +32,11 @@ const HANDSHAKE: &str = "lss:handshake_c2s";
 const REQUEST: &str = "lss:batch_chunk_req";
 const SESSION_CONFIG: &str = "lss:session_config";
 const VOXEL_COLUMN: &str = "lss:voxel_column";
+const DIRTY_COLUMNS: &str = "lss:dirty_columns";
 const PROTOCOL_V18: i32 = 18;
 const PROTOCOL_V20: i32 = 20;
+/// The only protocol with a LOD cache; clients on another one are served from loaded chunks.
+const CACHED_PROTOCOL: i32 = PROTOCOL_V20;
 const MAX_REQUESTS_PER_PACKET: usize = 1024;
 const DEFAULT_MAX_CHUNKS_PER_TICK: usize = 64;
 const DEFAULT_MAX_PENDING_PER_PLAYER: usize = 30_000;
@@ -51,6 +59,11 @@ const ADJUST_INTERVAL_TICKS: u32 = 20;
 const MAX_ADAPTIVE_CHUNKS_PER_TICK: usize = 1024;
 const MAX_FORCED_CHECKS_PER_TICK: usize = 256;
 const MAX_ADAPTIVE_GENERATION_IN_FLIGHT: usize = 2048;
+/// How often changed chunks are collected, so building in one chunk is not sent block by block.
+const REFRESH_INTERVAL_TICKS: usize = 200;
+/// How long a client that asks for a column again is left waiting for the one already sent.
+const RESEND_DELAY: Duration = Duration::from_secs(5);
+const TICKS_PER_SECOND: u64 = 20;
 const PLUGIN_NAME: &str = "pumpkin-voxy-vss";
 const LOD_COMMAND: &str = "lod";
 const LOD_COMMAND_PERMISSION: &str = "command.lod";
@@ -59,6 +72,7 @@ struct VoxyVssPlugin {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     pregen: Arc<Mutex<VecDeque<PregenJob>>>,
     adaptive: Arc<Mutex<Adaptive>>,
+    changed: ChangedChunks,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -154,6 +168,17 @@ struct Session {
     forced_queue: VecDeque<(i32, i32)>,
     /// `world_key` of the world the queue and force tickets belong to.
     world: Option<String>,
+    /// Bytes this player may still be sent, see [`refill`].
+    send_credit: i64,
+    /// Columns sent in the last [`RESEND_DELAY`].
+    sent: HashMap<(i32, i32), Instant>,
+}
+
+/// Adds one tick of a byte limit. A column is sent while there is credit left and can take it
+/// below zero, so a column larger than one tick's share still goes out.
+fn refill(credit: i64, bytes_per_second: u64) -> i64 {
+    let per_tick = i64::try_from(bytes_per_second / TICKS_PER_SECOND).unwrap_or(i64::MAX);
+    credit.saturating_add(per_tick).min(per_tick)
 }
 
 /// Whether `world` is the server's own world for its dimension, not one made by a plugin.
@@ -216,6 +241,7 @@ fn enter_world(session: &mut Session, key: &str) -> Option<(String, HashSet<(i32
     session.queue.clear();
     session.queued.clear();
     session.forced_queue.clear();
+    session.sent.clear();
     let forced = std::mem::take(&mut session.forced);
     previous.map(|previous| (previous, forced))
 }
@@ -241,6 +267,7 @@ impl Plugin for VoxyVssPlugin {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             pregen: Arc::new(Mutex::new(VecDeque::new())),
             adaptive: Arc::new(Mutex::new(Adaptive::default())),
+            changed: ChangedChunks::default(),
         }
     }
 
@@ -288,10 +315,34 @@ impl Plugin for VoxyVssPlugin {
                 adaptive: Arc::clone(&self.adaptive),
                 config: Arc::clone(&config),
                 cache_dir,
+                turn: AtomicUsize::new(0),
+                send_credit: AtomicI64::new(0),
+                changed: self.changed.clone(),
+                refresh: Mutex::new(VecDeque::new()),
+                refresh_ticks: AtomicUsize::new(0),
             },
             EventPriority::Normal,
             false,
         );
+        if config.enabled {
+            macro_rules! watch_changes {
+                ($($event:ty),*) => {$(
+                    context.register_event_handler::<$event, _>(
+                        ChangeHandler(self.changed.clone()),
+                        EventPriority::Lowest,
+                        false,
+                    );
+                )*};
+            }
+            watch_changes!(
+                BlockPlaceEvent,
+                BlockBreakEvent,
+                BlockExplodeEvent,
+                EntityExplodeEvent,
+                PlayerBucketEmptyEvent,
+                PlayerBucketFillEvent
+            );
+        }
         xaero::register(
             &context,
             config.xaero.clone(),
@@ -320,6 +371,7 @@ impl Plugin for VoxyVssPlugin {
     }
 
     async fn on_unload(&self, _context: Context) -> pumpkin_plugin_api::Result<()> {
+        xaero::flush();
         info!("Voxy VSS plugin unloaded");
         Ok(())
     }
@@ -459,7 +511,7 @@ impl CommandHandler for LodCommandHandler {
                     return Ok(1);
                 }
                 if let Ok(adaptive) = self.adaptive.lock() {
-                    let limits = adaptive.limits(&self.config);
+                    let limits = adaptive.limits(&self.config, server.get_player_count() > 0);
                     sender.send_message(text(&format!(
                         "MSPT {:.1} | scale x{:.2} | {} chunks/tick | {} generating at once",
                         limits.mspt, limits.scale, limits.chunks_per_tick, limits.generation_global
@@ -498,12 +550,6 @@ impl CommandHandler for LodCommandHandler {
                 Ok(1)
             }
             LodAction::Pregen(mode) => {
-                if !self.config.enable_chunk_generation {
-                    sender.send_error(text(
-                        "Voxy chunk generation is disabled in the plugin config.",
-                    ));
-                    return Ok(0);
-                }
                 let parse_arg = |key| match args.get_value(key) {
                     Arg::Simple(value) => value.parse::<i32>().ok(),
                     Arg::Num(Ok(pumpkin_plugin_api::command_wit::Number::Int32(value))) => {
@@ -626,6 +672,8 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
                             forced: HashSet::new(),
                             forced_queue: VecDeque::new(),
                             world: None,
+                            send_credit: 0,
+                            sent: HashMap::new(),
                         },
                     );
                 }
@@ -693,8 +741,11 @@ impl EventHandler<PlayerCustomPayloadEvent> for CustomPayloadHandler {
                         // newly requested columns after movement or a radius change.
                         session.queue.clear();
                         session.queued.clear();
+                        session.sent.retain(|_, sent| sent.elapsed() < RESEND_DELAY);
                         for position in requests {
-                            if session.forced.contains(&position) {
+                            if session.forced.contains(&position)
+                                || session.sent.contains_key(&position)
+                            {
                                 continue;
                             }
                             if session.queue.len() >= self.config.max_pending_chunks_per_player {
@@ -785,8 +836,11 @@ impl Adaptive {
         self.saturated = false;
     }
 
-    fn limits(&self, config: &VssConfig) -> TickLimits {
-        let scale = if config.adaptive_limits {
+    fn limits(&self, config: &VssConfig, players_online: bool) -> TickLimits {
+        let scale = if config.adaptive_limits && players_online {
+            // A tick filled up to 50 ms is still on time, but delays everything players do.
+            self.scale.min(1.0)
+        } else if config.adaptive_limits {
             self.scale
         } else {
             1.0
@@ -854,6 +908,14 @@ struct TickHandler {
     adaptive: Arc<Mutex<Adaptive>>,
     config: Arc<VssConfig>,
     cache_dir: Arc<PathBuf>,
+    /// Which player goes first.
+    turn: AtomicUsize,
+    /// Bytes that may still be sent to all players together, see [`refill`].
+    send_credit: AtomicI64,
+    changed: ChangedChunks,
+    /// Changed chunks by `world_key`, waiting for their column to be written again.
+    refresh: Mutex<VecDeque<(String, (i32, i32))>>,
+    refresh_ticks: AtomicUsize,
 }
 
 impl EventHandler<ServerTickEndEvent> for TickHandler {
@@ -869,11 +931,12 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
                 adaptive.ticks_since_adjust = 0;
                 adaptive.adjust(server.get_mspt());
             }
-            adaptive.limits(&self.config)
+            adaptive.limits(&self.config, server.get_player_count() > 0)
         }) else {
             return;
         };
         let players_saturated = self.tick_players(&server, tick_started, &limits).await;
+        self.tick_changed(&server, tick_started, &limits).await;
         let pregen_saturated = self.tick_pregen(&server, tick_started, &limits).await;
         if let Ok(mut adaptive) = self.adaptive.lock() {
             adaptive.own_tick_time += tick_started.elapsed();
@@ -891,13 +954,34 @@ impl TickHandler {
         limits: &TickLimits,
     ) -> bool {
         let mut saturated = false;
-        let players: Vec<String> = self.sessions.lock().map_or_else(
+        // The names that have work, and how many force-loaded chunks each one waits for.
+        let mut players: Vec<(String, usize)> = self.sessions.lock().map_or_else(
             |_| Vec::new(),
-            |sessions| sessions.keys().cloned().collect(),
+            |sessions| {
+                sessions
+                    .iter()
+                    .filter(|(_, session)| !session.queue.is_empty() || !session.forced.is_empty())
+                    .map(|(name, session)| (name.clone(), session.forced_queue.len()))
+                    .collect()
+            },
         );
-        let mut global_tick_budget = self.config.bytes_per_second_limit_global / 20;
-        for name in players {
-            let mut player_tick_budget = self.config.bytes_per_second_limit_per_player / 20;
+        if players.is_empty() {
+            return false;
+        }
+        // Everyone gets an equal share of the time, and another one goes first every tick.
+        let count = players.len();
+        players.sort_unstable();
+        players.rotate_left(self.turn.fetch_add(1, Ordering::Relaxed) % count);
+        let mut global_credit = refill(
+            self.send_credit.load(Ordering::Relaxed),
+            self.config.bytes_per_second_limit_global,
+        );
+        for (index, (name, mut forced_checks)) in players.into_iter().enumerate() {
+            let share = limits
+                .time_budget
+                .saturating_sub(tick_started.elapsed())
+                .div_f64((count - index) as f64);
+            let deadline = std::time::Instant::now() + share;
             let Some(player) = server.get_player_by_name(&name) else {
                 continue;
             };
@@ -906,9 +990,14 @@ impl TickHandler {
             let key = world_key(server, &world);
             let session_state = self.sessions.lock().ok().and_then(|mut sessions| {
                 let session = sessions.get_mut(&name)?;
-                Some((session.protocol, enter_world(session, &key)))
+                let left = enter_world(session, &key);
+                session.send_credit = refill(
+                    session.send_credit,
+                    self.config.bytes_per_second_limit_per_player,
+                );
+                Some((session.protocol, left, session.send_credit))
             });
-            let Some((protocol, left)) = session_state else {
+            let Some((protocol, left, mut player_credit)) = session_state else {
                 continue;
             };
             if let Some((previous, forced)) = left {
@@ -918,39 +1007,47 @@ impl TickHandler {
                 continue;
             };
             for iteration in 0..=limits.chunks_per_tick {
-                if tick_started.elapsed() >= limits.time_budget {
-                    return true;
+                if std::time::Instant::now() >= deadline || player_credit <= 0 || global_credit <= 0
+                {
+                    saturated = true;
+                    break;
                 }
-                let Some(position) = self.sessions.lock().ok().and_then(|mut sessions| {
-                    let session = sessions.get_mut(&name)?;
-                    if let Some(position) = session.forced_queue.pop_front()
-                        && session.forced.contains(&position)
-                    {
-                        return Some(position);
-                    }
-                    let position = session.queue.pop_front()?;
-                    session.queued.remove(&position);
-                    Some(position)
-                }) else {
+                let Some((position, was_forced)) =
+                    self.sessions.lock().ok().and_then(|mut sessions| {
+                        let session = sessions.get_mut(&name)?;
+                        // Each chunk still loading is looked at once per tick, not over and over.
+                        while forced_checks > 0 {
+                            forced_checks -= 1;
+                            if let Some(position) = session.forced_queue.pop_front()
+                                && session.forced.contains(&position)
+                            {
+                                return Some((position, true));
+                            }
+                        }
+                        let position = session.queue.pop_front()?;
+                        session.queued.remove(&position);
+                        Some((position, false))
+                    })
+                else {
                     break;
                 };
                 if iteration == limits.chunks_per_tick {
-                    self.requeue(&name, position, true);
+                    if was_forced {
+                        self.poll_again(&name, position);
+                    } else {
+                        self.requeue(&name, position, true);
+                    }
                     saturated = true;
                     break;
                 }
                 let (cx, cz) = position;
-                let cache_path = lod_cache_path(
-                    &self.cache_dir,
-                    &key,
-                    protocol,
-                    self.config.data_version,
-                    cx,
-                    cz,
-                );
+                let caches_column = protocol == CACHED_PROTOCOL && caches_world(&key);
+                let cache_path =
+                    lod_cache_path(&self.cache_dir, &key, self.config.data_version, cx, cz);
                 // A cached column needs no chunk, so check it first to avoid loading chunks and their entities.
-                let cached_column = if caches_world(&key) {
-                    fs::read(&cache_path).ok()
+                // A force-loaded one was not in the cache when it was asked for.
+                let cached_column = if !was_forced && caches_column {
+                    fs::read(&cache_path).ok().map(repair_biome_names)
                 } else {
                     None
                 };
@@ -991,11 +1088,7 @@ impl TickHandler {
                                     );
                                 }
                             } else if already_forced {
-                                if let Ok(mut sessions) = self.sessions.lock()
-                                    && let Some(session) = sessions.get_mut(&name)
-                                {
-                                    session.forced_queue.push_back(position);
-                                }
+                                self.poll_again(&name, position);
                             } else {
                                 self.requeue(&name, position, false);
                                 saturated = true;
@@ -1026,14 +1119,10 @@ impl TickHandler {
                     }
                     continue;
                 };
-                if !cache_hit && caches_world(&key) {
+                if !cache_hit && caches_column {
                     save_column(&cache_path, &column);
                 }
-                let column_bytes = u64::try_from(column.len()).unwrap_or(u64::MAX);
-                if column_bytes > global_tick_budget || column_bytes > player_tick_budget {
-                    self.requeue(&name, position, true);
-                    break;
-                }
+                let column_bytes = i64::try_from(column.len()).unwrap_or(i64::MAX);
                 let player_allowed = self.sessions.lock().ok().is_some_and(|mut sessions| {
                     let Some(session) = sessions.get_mut(&name) else {
                         return false;
@@ -1042,18 +1131,116 @@ impl TickHandler {
                     if session.forced.remove(&position) {
                         world.set_chunk_force_loaded(cx, cz, false);
                     }
+                    session.sent.insert(position, Instant::now());
                     true
                 });
                 if player_allowed {
                     java_player
                         .send_custom_payload(VOXEL_COLUMN.to_string(), column)
                         .await;
-                    global_tick_budget -= column_bytes;
-                    player_tick_budget -= column_bytes;
+                    global_credit -= column_bytes;
+                    player_credit -= column_bytes;
                 }
             }
+            if let Ok(mut sessions) = self.sessions.lock()
+                && let Some(session) = sessions.get_mut(&name)
+            {
+                session.send_credit = player_credit;
+            }
         }
+        self.send_credit.store(global_credit, Ordering::Relaxed);
         saturated
+    }
+
+    /// Writes the cached columns of changed chunks again and tells the clients to ask for them.
+    async fn tick_changed(
+        &self,
+        server: &Server,
+        tick_started: std::time::Instant,
+        limits: &TickLimits,
+    ) {
+        let ticks = self.refresh_ticks.fetch_add(1, Ordering::Relaxed);
+        if ticks % REFRESH_INTERVAL_TICKS == 0
+            && let Ok(mut refresh) = self.refresh.lock()
+        {
+            refresh.extend(self.changed.take());
+        }
+        let mut refreshed: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+        for processed in 0..limits.chunks_per_tick {
+            if processed > 0 && tick_started.elapsed() >= limits.time_budget {
+                break;
+            }
+            let Some((key, (cx, cz))) = self
+                .refresh
+                .lock()
+                .ok()
+                .and_then(|mut refresh| refresh.pop_front())
+            else {
+                break;
+            };
+            let Some(world) = find_world(server, &key) else {
+                continue;
+            };
+            if caches_world(&key) {
+                let Some(chunk) = world.get_chunk(cx, cz) else {
+                    // Its new blocks can only be read once it is loaded again
+                    self.changed.insert(key, [(cx, cz)]);
+                    continue;
+                };
+                xaero::capture_hook(&world.get_dimension(), cx, cz, &chunk);
+                let dimension = client_dimension(server, &world);
+                self.cache_pregen_column(&chunk, &key, &dimension, cx, cz);
+            }
+            refreshed.entry(key).or_default().push((cx, cz));
+        }
+        for (key, positions) in refreshed {
+            self.announce_changes(server, &key, &positions).await;
+        }
+    }
+
+    async fn announce_changes(&self, server: &Server, key: &str, positions: &[(i32, i32)]) {
+        let names: Vec<String> = self.sessions.lock().map_or_else(
+            |_| Vec::new(),
+            |mut sessions| {
+                sessions
+                    .iter_mut()
+                    .filter(|(_, session)| session.world.as_deref() == Some(key))
+                    .map(|(name, session)| {
+                        for position in positions {
+                            session.sent.remove(position);
+                        }
+                        name.clone()
+                    })
+                    .collect()
+            },
+        );
+        for name in names {
+            let Some(player) = server.get_player_by_name(&name) else {
+                continue;
+            };
+            let (x, _, z) = player.get_position();
+            let center_x = (x.floor() as i32).div_euclid(16);
+            let center_z = (z.floor() as i32).div_euclid(16);
+            let near: Vec<_> = positions
+                .iter()
+                .filter(|(cx, cz)| {
+                    (cx - center_x).abs().max((cz - center_z).abs())
+                        <= self.config.lod_distance_chunks
+                })
+                .collect();
+            let Some(java_player) = player.as_java().filter(|_| !near.is_empty()) else {
+                continue;
+            };
+            let mut payload = Vec::with_capacity(near.len() * 8 + 5);
+            write_varint(&mut payload, near.len() as i32);
+            for (cx, cz) in near {
+                payload.extend_from_slice(&cx.to_be_bytes());
+                payload.extend_from_slice(&cz.to_be_bytes());
+            }
+            java_player
+                .send_custom_payload(DIRTY_COLUMNS.to_string(), payload)
+                .await;
+        }
     }
 
     /// Advances the first queued pre-generation job; it needs no player and no Voxy session.
@@ -1220,7 +1407,7 @@ impl TickHandler {
         saturated
     }
 
-    /// The client protocol is unknown without a session, so this caches every supported one.
+    /// Writes a chunk's column to the LOD cache.
     fn cache_pregen_column(
         &self,
         chunk: &pumpkin_plugin_api::world::Chunk,
@@ -1244,25 +1431,16 @@ impl TickHandler {
             );
             return;
         };
-        for protocol in [PROTOCOL_V18, PROTOCOL_V20] {
-            let Some(column) = serialize_column(&encoded, dimension, cx, cz, protocol) else {
-                warn!(
-                    chunk_x = cx,
-                    chunk_z = cz,
-                    "Could not serialize Voxy VSS chunk"
-                );
-                continue;
-            };
-            let path = lod_cache_path(
-                &self.cache_dir,
-                key,
-                protocol,
-                self.config.data_version,
-                cx,
-                cz,
+        let Some(column) = serialize_column(&encoded, dimension, cx, cz, CACHED_PROTOCOL) else {
+            warn!(
+                chunk_x = cx,
+                chunk_z = cz,
+                "Could not serialize Voxy VSS chunk"
             );
-            save_column(&path, &column);
-        }
+            return;
+        };
+        let path = lod_cache_path(&self.cache_dir, key, self.config.data_version, cx, cz);
+        save_column(&path, &column);
     }
 
     fn pregen_forced_count(&self) -> usize {
@@ -1278,6 +1456,15 @@ impl TickHandler {
                 session.forced.remove(&position)
             })
         })
+    }
+
+    /// Keeps a force-loaded position on the list of chunks to look at.
+    fn poll_again(&self, name: &str, position: (i32, i32)) {
+        if let Ok(mut sessions) = self.sessions.lock()
+            && let Some(session) = sessions.get_mut(name)
+        {
+            session.forced_queue.push_back(position);
+        }
     }
 
     /// Puts a position back in the player's queue, at the front when it should be retried first.
@@ -1372,7 +1559,6 @@ fn save_column(cache_path: &Path, column: &[u8]) {
 fn lod_cache_path(
     cache_dir: &PathBuf,
     world_key: &str,
-    protocol: i32,
     data_version: i32,
     cx: i32,
     cz: i32,
@@ -1382,7 +1568,7 @@ fn lod_cache_path(
         .replace('/', "_")
         .replace('\\', "_");
     cache_dir
-        .join(format!("v{protocol}-data{data_version}-r2"))
+        .join(format!("v{CACHED_PROTOCOL}-data{data_version}-r2"))
         .join(world_key)
         .join(format!("{cx}_{cz}.vss"))
 }
@@ -1391,7 +1577,7 @@ fn lod_cache_path(
 struct SectionData {
     y: i32,
     states: Vec<u16>,
-    biomes: Vec<pumpkin_plugin_api::wit::pumpkin::plugin::biomes::Biome>,
+    biomes: Vec<Biome>,
     block_light: Option<Vec<u8>>,
     sky_light: Option<Vec<u8>>,
     non_air: i16,
@@ -1591,9 +1777,7 @@ fn serialize_column(
                         Some(identity) => identity,
                         None => {
                             let biome = data.biomes.iter().find(|biome| **biome as u16 == id)?;
-                            identities
-                                .entry(id)
-                                .or_insert(biome_identity(&format!("{biome:?}")))
+                            identities.entry(id).or_insert(biome_identity(*biome))
                         }
                     };
                     global_palette.push(dictionary.index(identity)?);
@@ -1733,7 +1917,10 @@ fn block_state_identity(state_id: u16) -> Option<String> {
     Some(identity)
 }
 
-fn biome_identity(name: &str) -> String {
+pub(crate) fn biome_identity(biome: Biome) -> String {
+    let debug = format!("{biome:?}");
+    // The bindings print enums with their type name, as in `Biome::DeepOcean`
+    let name = debug.rsplit("::").next().unwrap_or_default();
     let mut result = String::from("minecraft:");
     for (index, character) in name.chars().enumerate() {
         if character.is_ascii_uppercase() {
@@ -1746,6 +1933,52 @@ fn biome_identity(name: &str) -> String {
         }
     }
     result
+}
+
+/// Columns cached by earlier versions name their biomes `minecraft:biome::_deep_ocean`, which
+/// clients draw as plains.
+fn repair_biome_names(column: Vec<u8>) -> Vec<u8> {
+    with_repaired_biome_names(&column).unwrap_or(column)
+}
+
+/// `None` when there is nothing to repair.
+fn with_repaired_biome_names(column: &[u8]) -> Option<Vec<u8>> {
+    const WRONG_PREFIX: &[u8] = b"minecraft:biome::_";
+    const TIMESTAMP_AND_FLAGS: usize = size_of::<i64>() + 2;
+
+    let (dimension_length, offset) = read_varint(column, 2 * size_of::<i32>())?;
+    let body_length_at =
+        offset.checked_add(usize::try_from(dimension_length).ok()?)? + TIMESTAMP_AND_FLAGS;
+    let (_, body_at) = read_varint(column, body_length_at)?;
+    let (count, mut offset) = read_varint(column, body_at)?;
+    let mut dictionary = Vec::new();
+    write_varint(&mut dictionary, count);
+    let mut repaired = false;
+    for _ in 0..count {
+        let (length, start) = read_varint(column, offset)?;
+        offset = start.checked_add(usize::try_from(length).ok()?)?;
+        let identity = column.get(start..offset)?;
+        if let Some(name) = identity.strip_prefix(WRONG_PREFIX) {
+            repaired = true;
+            write_string(
+                &mut dictionary,
+                &format!("minecraft:{}", std::str::from_utf8(name).ok()?),
+            );
+        } else {
+            write_varint(&mut dictionary, length);
+            dictionary.extend_from_slice(identity);
+        }
+    }
+    if !repaired {
+        return None;
+    }
+    let sections = &column[offset..];
+    let mut result = Vec::with_capacity(column.len());
+    result.extend_from_slice(&column[..body_length_at]);
+    write_varint(&mut result, (dictionary.len() + sections.len()) as i32);
+    result.extend_from_slice(&dictionary);
+    result.extend_from_slice(sections);
+    Some(result)
 }
 
 fn palette_bits(size: usize, blocks: bool) -> Option<u8> {
@@ -1779,6 +2012,69 @@ fn now_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+/// Chunks whose blocks changed since the last refresh, by `world_key`.
+#[derive(Clone, Default)]
+struct ChangedChunks(Arc<Mutex<HashMap<String, HashSet<(i32, i32)>>>>);
+
+impl ChangedChunks {
+    fn insert(&self, key: String, chunks: impl IntoIterator<Item = (i32, i32)>) {
+        if let Ok(mut changed) = self.0.lock() {
+            changed.entry(key).or_default().extend(chunks);
+        }
+    }
+
+    fn take(&self) -> Vec<(String, (i32, i32))> {
+        let changed = self
+            .0
+            .lock()
+            .map(|mut changed| std::mem::take(&mut *changed))
+            .unwrap_or_default();
+        changed
+            .into_iter()
+            .flat_map(|(key, chunks)| chunks.into_iter().map(move |chunk| (key.clone(), chunk)))
+            .collect()
+    }
+}
+
+struct ChangeHandler(ChangedChunks);
+
+impl ChangeHandler {
+    fn mark(
+        &self,
+        server: &Server,
+        world: &pumpkin_plugin_api::world::World,
+        blocks: impl IntoIterator<Item = BlockPos>,
+    ) {
+        let chunks = blocks
+            .into_iter()
+            .map(|pos| (pos.x.div_euclid(16), pos.z.div_euclid(16)));
+        self.0.insert(world_key(server, world), chunks);
+    }
+}
+
+macro_rules! mark_changes {
+    ($($event_type:ty: |$event:ident| $world:expr, $blocks:expr;)*) => {$(
+        impl EventHandler<$event_type> for ChangeHandler {
+            async fn handle(&self, server: Server, event_ref: EventRef<'_, $event_type>) {
+                if let Ok($event) = event_ref.get()
+                    && !$event.cancelled
+                {
+                    self.mark(&server, &$world, $blocks);
+                }
+            }
+        }
+    )*};
+}
+
+mark_changes! {
+    BlockPlaceEvent: |event| event.player.get_world(), [event.block_pos];
+    BlockBreakEvent: |event| event.target_world, [event.block_pos];
+    BlockExplodeEvent: |event| event.target_world, event.affected_blocks;
+    EntityExplodeEvent: |event| event.target_world, event.affected_blocks;
+    PlayerBucketEmptyEvent: |event| event.target_world, [event.block_pos];
+    PlayerBucketFillEvent: |event| event.target_world, [event.block_pos];
 }
 
 struct LeaveHandler {

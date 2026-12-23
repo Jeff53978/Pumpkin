@@ -14,11 +14,25 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use miniz_oxide::{
+    deflate::core::{
+        CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output,
+        create_comp_flags_from_zip_params,
+    },
+    inflate::{
+        TINFLStatus,
+        core::{
+            DecompressorOxide, decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        },
+        decompress_to_vec_with_limit,
+    },
+};
 use pumpkin_plugin_api::{
     Context, Server,
     events::{
@@ -26,7 +40,7 @@ use pumpkin_plugin_api::{
         PlayerLeaveEvent, ServerTickEndEvent,
     },
     player::Player,
-    wit::pumpkin::plugin::{biomes::Biome, world::block_state_to_info},
+    wit::pumpkin::plugin::world::block_state_to_info,
     world::Chunk,
 };
 use serde::{Deserialize, Serialize};
@@ -63,7 +77,20 @@ const BACKFILL_POLL_PER_TICK: usize = 32;
 const BACKFILL_TIMEOUT_TICKS: u64 = 1200;
 const BACKFILL_DONE_FILE: &str = "backfill.done";
 /// A tick this long means the server is busy, so no more chunks are loaded for the backfill.
-const BUSY_TICK: std::time::Duration = std::time::Duration::from_millis(60);
+const BUSY_TICK: Duration = Duration::from_millis(60);
+/// The map runs inside the server tick, so each part stops for this tick once its time is up.
+const CAPTURE_BUDGET: Duration = Duration::from_millis(2);
+const STORE_BUDGET: Duration = Duration::from_millis(2);
+const SYNC_BUDGET: Duration = Duration::from_millis(2);
+/// How much of a region is encoded, packed or unpacked between two looks at the clock.
+const STEP_TILES: usize = 32;
+const STEP_BYTES: usize = 32 * 1024;
+const PIX_BYTES: usize = 9;
+const STORED_REGION_BYTES: usize = REGION_CHUNKS * REGION_CHUNKS * (1 + 256 * PIX_BYTES);
+const STORE_LEVEL: u8 = 4;
+const ZIP_LEVEL: u8 = 6;
+/// Enough of a packed region file to read when the region was last modified.
+const HEADER_BYTES: u64 = 4096;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -356,7 +383,7 @@ impl Palettes {
 // Tiles
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Pix {
     state: u16,
     /// Biome index plus one, 0 for none.
@@ -366,35 +393,15 @@ struct Pix {
     water: u8,
 }
 
-type Tile = Vec<Pix>;
-
-fn biome_name(biome: Biome) -> String {
-    let debug = format!("{biome:?}");
-    let mut name = String::from("minecraft:");
-    for (index, c) in debug.chars().enumerate() {
-        if c.is_ascii_uppercase() {
-            if index > 0 {
-                name.push('_');
-            }
-            name.push(c.to_ascii_lowercase());
-        } else {
-            name.push(c);
-        }
-    }
-    name
-}
+/// Shared, so a region can be written out over several ticks from a cheap copy.
+type Tile = Arc<Vec<Pix>>;
 
 fn render_tile(chunk: &Chunk, palettes: &mut Palettes) -> Option<Tile> {
     let (low, high) = chunk.get_section_y_range();
-    let mut sections = Vec::new();
-    for section_y in (low..=high).rev() {
-        let ids = chunk.get_block_state_ids(section_y);
-        if ids.len() != 4096 {
-            return None;
-        }
-        sections.push((section_y, ids));
-    }
-    let mut biomes: Vec<Option<Vec<u16>>> = vec![None; sections.len()];
+    // Read from the top down and only as deep as the surface goes: a section is an 8 KB copy.
+    let mut below = (low..=high).rev();
+    let mut sections: Vec<(i32, Vec<u16>, bool)> = Vec::new();
+    let mut biomes: Vec<Option<Vec<u16>>> = Vec::new();
     let mut tile = Vec::with_capacity(256);
     let floor = i16::try_from(low * 16).unwrap_or(i16::MIN);
     for x in 0..16_usize {
@@ -402,7 +409,25 @@ fn render_tile(chunk: &Chunk, palettes: &mut Palettes) -> Option<Tile> {
             let mut water = 0_u8;
             let mut top: Option<i16> = None;
             let mut found = None;
-            'scan: for (index, (section_y, ids)) in sections.iter().enumerate() {
+            let mut index = 0;
+            'scan: loop {
+                if index == sections.len() {
+                    let Some(section_y) = below.next() else {
+                        break;
+                    };
+                    let ids = chunk.get_block_state_ids(section_y);
+                    if ids.len() != 4096 {
+                        return None;
+                    }
+                    let empty = ids.iter().all(|id| *id == 0);
+                    sections.push((section_y, ids, empty));
+                    biomes.push(None);
+                }
+                let (section_y, ids, empty) = &sections[index];
+                if *empty {
+                    index += 1;
+                    continue;
+                }
                 for ly in (0..16_usize).rev() {
                     let id = ids[ly * 256 + z * 16 + x];
                     let y = i16::try_from(section_y * 16 + ly as i32).unwrap_or(i16::MAX);
@@ -418,6 +443,7 @@ fn render_tile(chunk: &Chunk, palettes: &mut Palettes) -> Option<Tile> {
                         }
                     }
                 }
+                index += 1;
             }
             let Some((state, y, index, ly)) = found else {
                 tile.push(Pix {
@@ -433,7 +459,7 @@ fn render_tile(chunk: &Chunk, palettes: &mut Palettes) -> Option<Tile> {
                 let list = chunk.get_biomes(sections[index].0);
                 biomes[index] = Some(if list.len() == 64 {
                     list.into_iter()
-                        .map(|biome| palettes.biome(&biome_name(biome)) + 1)
+                        .map(|biome| palettes.biome(&crate::biome_identity(biome)) + 1)
                         .collect()
                 } else {
                     vec![0; 64]
@@ -451,7 +477,7 @@ fn render_tile(chunk: &Chunk, palettes: &mut Palettes) -> Option<Tile> {
             });
         }
     }
-    Some(tile)
+    Some(Arc::new(tile))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -554,46 +580,144 @@ impl XaeroWriter<'_> {
     }
 }
 
-fn encode_region(tiles: &[Option<Tile>], palettes: &Palettes) -> Vec<u8> {
-    let mut writer = XaeroWriter {
-        out: vec![0xFF],
-        palettes,
-        block_palette: HashMap::new(),
-        biome_palette: HashMap::new(),
-    };
-    writer
-        .out
-        .extend_from_slice(&((FORMAT_MAJOR << 16) | FORMAT_MINOR).to_be_bytes());
-    for tile_chunk_x in 0..TILE_CHUNK_SIDE {
-        for tile_chunk_z in 0..TILE_CHUNK_SIDE {
-            writer.out.push(((tile_chunk_x << 4) | tile_chunk_z) as u8);
-            for tile_i in 0..TILES_PER_TILE_CHUNK {
-                for tile_j in 0..TILES_PER_TILE_CHUNK {
-                    let chunk_x = tile_chunk_x * TILES_PER_TILE_CHUNK + tile_i;
-                    let chunk_z = tile_chunk_z * TILES_PER_TILE_CHUNK + tile_j;
-                    let Some(tile) = &tiles[chunk_x * REGION_CHUNKS + chunk_z] else {
-                        writer.out.extend_from_slice(&(-1_i32).to_be_bytes());
-                        continue;
-                    };
-                    for pix in tile {
-                        writer.pixel(*pix);
-                    }
-                    writer.out.push(1);
-                    writer.out.extend_from_slice(&i32::MAX.to_be_bytes());
-                    writer.out.push(0);
-                }
+fn region_header() -> Vec<u8> {
+    let mut out = vec![0xFF];
+    out.extend_from_slice(&((FORMAT_MAJOR << 16) | FORMAT_MINOR).to_be_bytes());
+    out
+}
+
+fn encode_tile_chunk(writer: &mut XaeroWriter<'_>, tiles: &[Option<Tile>], index: usize) {
+    let tile_chunk_x = index / TILE_CHUNK_SIDE;
+    let tile_chunk_z = index % TILE_CHUNK_SIDE;
+    writer.out.push(((tile_chunk_x << 4) | tile_chunk_z) as u8);
+    for tile_i in 0..TILES_PER_TILE_CHUNK {
+        for tile_j in 0..TILES_PER_TILE_CHUNK {
+            let chunk_x = tile_chunk_x * TILES_PER_TILE_CHUNK + tile_i;
+            let chunk_z = tile_chunk_z * TILES_PER_TILE_CHUNK + tile_j;
+            let Some(tile) = &tiles[chunk_x * REGION_CHUNKS + chunk_z] else {
+                writer.out.extend_from_slice(&(-1_i32).to_be_bytes());
+                continue;
+            };
+            for pix in tile.iter() {
+                writer.pixel(*pix);
+            }
+            writer.out.push(1);
+            writer.out.extend_from_slice(&i32::MAX.to_be_bytes());
+            writer.out.push(0);
+        }
+    }
+}
+
+/// Raw deflate over input that arrives in pieces.
+struct Deflater {
+    compressor: Box<CompressorOxide>,
+    out: Vec<u8>,
+}
+
+impl Deflater {
+    fn new(level: u8) -> Self {
+        let flags = create_comp_flags_from_zip_params(level.into(), 0, 0);
+        Self {
+            compressor: Box::new(CompressorOxide::new(flags)),
+            out: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, mut data: &[u8], last: bool) {
+        let flush = if last {
+            TDEFLFlush::Finish
+        } else {
+            TDEFLFlush::None
+        };
+        let Self { compressor, out } = self;
+        loop {
+            let (status, used) = compress_to_output(compressor, data, flush, |bytes| {
+                out.extend_from_slice(bytes);
+                true
+            });
+            data = data.get(used..).unwrap_or_default();
+            if status != TDEFLStatus::Okay || (data.is_empty() && !last) {
+                return;
             }
         }
     }
-    writer.out
+
+    /// Packs the next piece of `data` from `at`; true once the last one is in.
+    fn step(&mut self, data: &[u8], at: &mut usize) -> bool {
+        let end = (*at + STEP_BYTES).min(data.len());
+        let last = end == data.len();
+        self.push(&data[*at..end], last);
+        *at = end;
+        last
+    }
+}
+
+/// Builds the zip a client gets for one region, a piece at a time.
+struct ZipJob {
+    key: RegionKey,
+    tiles: Vec<Option<Tile>>,
+    modified: i64,
+    version: u64,
+    next: usize,
+    data: Vec<u8>,
+    block_palette: HashMap<u16, i32>,
+    biome_palette: HashMap<u16, i32>,
+    crc: crc32fast::Hasher,
+    deflater: Deflater,
+    packed: usize,
+}
+
+impl ZipJob {
+    fn new(key: RegionKey, region: &Region) -> Self {
+        Self {
+            key,
+            tiles: region.tiles.clone(),
+            modified: region.modified,
+            version: region.version,
+            next: 0,
+            data: region_header(),
+            block_palette: HashMap::new(),
+            biome_palette: HashMap::new(),
+            crc: crc32fast::Hasher::new(),
+            deflater: Deflater::new(ZIP_LEVEL),
+            packed: 0,
+        }
+    }
+
+    /// True once the whole region is packed.
+    fn step(&mut self, palettes: &Palettes) -> bool {
+        if self.next < TILE_CHUNK_SIDE * TILE_CHUNK_SIDE {
+            let mut writer = XaeroWriter {
+                out: std::mem::take(&mut self.data),
+                palettes,
+                block_palette: std::mem::take(&mut self.block_palette),
+                biome_palette: std::mem::take(&mut self.biome_palette),
+            };
+            encode_tile_chunk(&mut writer, &self.tiles, self.next);
+            self.data = writer.out;
+            self.block_palette = writer.block_palette;
+            self.biome_palette = writer.biome_palette;
+            self.next += 1;
+            return false;
+        }
+        let from = self.packed;
+        let done = self.deflater.step(&self.data, &mut self.packed);
+        self.crc.update(&self.data[from..self.packed]);
+        done
+    }
+
+    /// The zip and its hash.
+    fn finish(self) -> (Vec<u8>, String) {
+        let zip = zip_region(self.crc.finalize(), self.data.len(), &self.deflater.out);
+        let hash = format!("{:08x}", crc32fast::hash(&zip));
+        (zip, hash)
+    }
 }
 
 /// A zip with the one `region.xaero` entry, deflated.
-fn zip_region(data: &[u8]) -> Vec<u8> {
+fn zip_region(crc: u32, length: usize, compressed: &[u8]) -> Vec<u8> {
     const NAME: &[u8] = b"region.xaero";
-    let compressed = miniz_oxide::deflate::compress_to_vec(data, 6);
-    let crc = crc32fast::hash(data);
-    let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    let size = u32::try_from(length).unwrap_or(u32::MAX);
     let packed = u32::try_from(compressed.len()).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(compressed.len() + 200);
     out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
@@ -608,7 +732,7 @@ fn zip_region(data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(NAME.len() as u16).to_le_bytes());
     out.extend_from_slice(&0_u16.to_le_bytes());
     out.extend_from_slice(NAME);
-    out.extend_from_slice(&compressed);
+    out.extend_from_slice(compressed);
     let directory = out.len();
     out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
     out.extend_from_slice(&20_u16.to_le_bytes());
@@ -647,6 +771,8 @@ struct Region {
     zip: Option<(Vec<u8>, String)>,
     dirty: bool,
     used: u64,
+    /// Goes up with every changed tile, so a zip of an older state is not kept.
+    version: u64,
 }
 
 impl Region {
@@ -657,6 +783,7 @@ impl Region {
             zip: None,
             dirty: false,
             used: 0,
+            version: 0,
         }
     }
 }
@@ -665,124 +792,279 @@ fn region_path(dir: &Path, (dim, x, z): RegionKey) -> PathBuf {
     dir.join(dim.folder()).join(format!("{x}_{z}.bin"))
 }
 
-fn save_region(dir: &Path, key: RegionKey, region: &Region, palettes: &Palettes) {
-    let mut used_states: Vec<u16> = Vec::new();
-    let mut used_biomes: Vec<u16> = Vec::new();
-    let mut state_map: HashMap<u16, u16> = HashMap::new();
-    let mut biome_map: HashMap<u16, u16> = HashMap::new();
-    let mut body = Vec::new();
-    for tile in &region.tiles {
-        let Some(tile) = tile else {
-            body.push(0);
-            continue;
+/// When a stored region was last modified, without unpacking all of it.
+fn stored_modified(dir: &Path, key: RegionKey) -> Option<i64> {
+    let mut packed = Vec::new();
+    fs::File::open(region_path(dir, key))
+        .ok()?
+        .take(HEADER_BYTES)
+        .read_to_end(&mut packed)
+        .ok()?;
+    let size = size_of::<i64>();
+    let data = match decompress_to_vec_with_limit(&packed, size) {
+        Ok(data) => data,
+        // There is more in the file than was asked for.
+        Err(error) if error.status == TINFLStatus::HasMoreOutput => error.output,
+        Err(_) => return None,
+    };
+    Some(i64::from_le_bytes(data.get(..size)?.try_into().ok()?))
+}
+
+/// Writes one region to disk, a piece at a time.
+struct SaveJob {
+    key: RegionKey,
+    tiles: Vec<Option<Tile>>,
+    modified: i64,
+    next: usize,
+    used_states: Vec<u16>,
+    used_biomes: Vec<u16>,
+    state_map: HashMap<u16, u16>,
+    biome_map: HashMap<u16, u16>,
+    body: Vec<u8>,
+    deflater: Deflater,
+    packed: usize,
+}
+
+impl SaveJob {
+    fn new(key: RegionKey, region: &Region) -> Self {
+        Self {
+            key,
+            tiles: region.tiles.clone(),
+            modified: region.modified,
+            next: 0,
+            used_states: Vec::new(),
+            used_biomes: Vec::new(),
+            state_map: HashMap::new(),
+            biome_map: HashMap::new(),
+            body: Vec::with_capacity(STORED_REGION_BYTES),
+            deflater: Deflater::new(STORE_LEVEL),
+            packed: 0,
+        }
+    }
+
+    /// True once the whole region is packed.
+    fn step(&mut self, palettes: &Palettes) -> bool {
+        if self.next < self.tiles.len() {
+            let end = (self.next + STEP_TILES).min(self.tiles.len());
+            for index in self.next..end {
+                self.tile(index);
+            }
+            self.next = end;
+            if end == self.tiles.len() {
+                let head = self.head(palettes);
+                self.deflater.push(&head, false);
+            }
+            return false;
+        }
+        self.deflater.step(&self.body, &mut self.packed)
+    }
+
+    fn tile(&mut self, index: usize) {
+        let Some(tile) = &self.tiles[index] else {
+            self.body.push(0);
+            return;
         };
-        body.push(1);
-        for pix in tile {
-            let state = *state_map.entry(pix.state).or_insert_with(|| {
-                used_states.push(pix.state);
-                u16::try_from(used_states.len() - 1).unwrap_or(0)
+        self.body.push(1);
+        for pix in tile.iter() {
+            let state = *self.state_map.entry(pix.state).or_insert_with(|| {
+                self.used_states.push(pix.state);
+                u16::try_from(self.used_states.len() - 1).unwrap_or(0)
             });
             let biome = if pix.biome == 0 {
                 0
             } else {
-                *biome_map.entry(pix.biome - 1).or_insert_with(|| {
-                    used_biomes.push(pix.biome - 1);
-                    u16::try_from(used_biomes.len()).unwrap_or(0)
+                *self.biome_map.entry(pix.biome - 1).or_insert_with(|| {
+                    self.used_biomes.push(pix.biome - 1);
+                    u16::try_from(self.used_biomes.len()).unwrap_or(0)
                 })
             };
-            body.extend_from_slice(&state.to_le_bytes());
-            body.extend_from_slice(&biome.to_le_bytes());
-            body.extend_from_slice(&pix.height.to_le_bytes());
-            body.extend_from_slice(&pix.top.to_le_bytes());
-            body.push(pix.water);
+            self.body.extend_from_slice(&state.to_le_bytes());
+            self.body.extend_from_slice(&biome.to_le_bytes());
+            self.body.extend_from_slice(&pix.height.to_le_bytes());
+            self.body.extend_from_slice(&pix.top.to_le_bytes());
+            self.body.push(pix.water);
         }
     }
-    let mut out = Vec::new();
-    out.extend_from_slice(&region.modified.to_le_bytes());
-    out.extend_from_slice(&u32::try_from(used_states.len()).unwrap_or(0).to_le_bytes());
-    for state in &used_states {
-        let (name, properties) = &palettes.states[usize::from(*state)];
-        put_utf(&mut out, name);
-        put_varint(&mut out, properties.len());
-        for (key, value) in properties {
-            put_utf(&mut out, key);
-            put_utf(&mut out, value);
+
+    /// The part before the tiles; the palettes in it are known once every tile is encoded.
+    fn head(&self, palettes: &Palettes) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.modified.to_le_bytes());
+        let count = u32::try_from(self.used_states.len()).unwrap_or(0);
+        out.extend_from_slice(&count.to_le_bytes());
+        for state in &self.used_states {
+            let (name, properties) = &palettes.states[usize::from(*state)];
+            put_utf(&mut out, name);
+            put_varint(&mut out, properties.len());
+            for (key, value) in properties {
+                put_utf(&mut out, key);
+                put_utf(&mut out, value);
+            }
         }
+        let count = u32::try_from(self.used_biomes.len()).unwrap_or(0);
+        out.extend_from_slice(&count.to_le_bytes());
+        for biome in &self.used_biomes {
+            put_utf(&mut out, &palettes.biomes[usize::from(*biome)]);
+        }
+        out
     }
-    out.extend_from_slice(&u32::try_from(used_biomes.len()).unwrap_or(0).to_le_bytes());
-    for biome in &used_biomes {
-        put_utf(&mut out, &palettes.biomes[usize::from(*biome)]);
-    }
-    out.extend_from_slice(&body);
-    let packed = miniz_oxide::deflate::compress_to_vec(&out, 4);
-    let path = region_path(dir, key);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let temporary = path.with_extension("tmp");
-    if fs::write(&temporary, packed)
-        .and_then(|()| fs::rename(&temporary, &path))
-        .is_err()
-    {
-        warn!(path = %path.display(), "Could not save a Xaero region");
+
+    fn write(&self, dir: &Path) {
+        let path = region_path(dir, self.key);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let temporary = path.with_extension("tmp");
+        if fs::write(&temporary, &self.deflater.out)
+            .and_then(|()| fs::rename(&temporary, &path))
+            .is_err()
+        {
+            warn!(path = %path.display(), "Could not save a Xaero region");
+        }
     }
 }
 
-fn load_region(dir: &Path, key: RegionKey, palettes: &mut Palettes) -> Option<Region> {
-    let packed = fs::read(region_path(dir, key)).ok()?;
-    let data = miniz_oxide::inflate::decompress_to_vec(&packed).ok()?;
-    let mut reader = Reader::new(&data);
-    let modified = {
-        let bytes = reader.take(8)?;
-        let mut array = [0_u8; 8];
-        array.copy_from_slice(bytes);
-        i64::from_le_bytes(array)
-    };
-    let le_u32 = |reader: &mut Reader<'_>| -> Option<usize> {
-        let bytes = reader.take(4)?;
-        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
-    };
-    let count = le_u32(&mut reader)?;
-    let mut states = Vec::new();
-    for _ in 0..count.min(65_535) {
-        let name = reader.utf(MAX_STRING)?;
-        let mut properties = Vec::new();
-        for _ in 0..reader.varint()?.min(64) {
-            properties.push((reader.utf(MAX_STRING)?, reader.utf(MAX_STRING)?));
-        }
-        states.push(palettes.state((name, properties)));
+enum Loading {
+    More,
+    Done(Region),
+    /// No such file, or one that cannot be read.
+    Failed,
+}
+
+/// Reads one region from disk, a piece at a time.
+struct LoadJob {
+    key: RegionKey,
+    packed: Vec<u8>,
+    read: usize,
+    inflater: Box<DecompressorOxide>,
+    data: Vec<u8>,
+    filled: usize,
+    tiles: Option<TileReader>,
+}
+
+struct TileReader {
+    region: Region,
+    states: Vec<u16>,
+    biomes: Vec<u16>,
+    at: usize,
+    next: usize,
+}
+
+impl LoadJob {
+    fn new(dir: &Path, key: RegionKey) -> Option<Self> {
+        Some(Self {
+            key,
+            packed: fs::read(region_path(dir, key)).ok()?,
+            read: 0,
+            inflater: Box::default(),
+            data: Vec::with_capacity(STORED_REGION_BYTES + STEP_BYTES),
+            filled: 0,
+            tiles: None,
+        })
     }
-    let count = le_u32(&mut reader)?;
-    let mut biomes = Vec::new();
-    for _ in 0..count.min(65_535) {
-        biomes.push(palettes.biome(&reader.utf(MAX_STRING)?));
-    }
-    let mut region = Region::empty();
-    region.modified = modified;
-    for slot in &mut region.tiles {
-        if reader.u8()? == 0 {
-            continue;
+
+    fn step(&mut self, palettes: &mut Palettes) -> Loading {
+        let Some(tiles) = &mut self.tiles else {
+            return self.unpack(palettes).unwrap_or(Loading::Failed);
+        };
+        match tiles.step(&self.data) {
+            None => Loading::Failed,
+            Some(false) => Loading::More,
+            Some(true) => self
+                .tiles
+                .take()
+                .map_or(Loading::Failed, |tiles| Loading::Done(tiles.region)),
         }
-        let mut tile = Vec::with_capacity(256);
-        for _ in 0..256 {
-            let bytes = reader.take(9)?;
-            let state = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
-            let biome = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
-            tile.push(Pix {
-                state: *states.get(state)?,
-                biome: if biome == 0 {
-                    0
-                } else {
-                    biomes.get(biome - 1)? + 1
-                },
-                height: i16::from_le_bytes([bytes[4], bytes[5]]),
-                top: i16::from_le_bytes([bytes[6], bytes[7]]),
-                water: bytes[8],
-            });
-        }
-        *slot = Some(tile);
     }
-    Some(region)
+
+    fn unpack(&mut self, palettes: &mut Palettes) -> Option<Loading> {
+        self.data.resize(self.filled + STEP_BYTES, 0);
+        let (status, read, written) = decompress(
+            &mut self.inflater,
+            self.packed.get(self.read..)?,
+            &mut self.data,
+            self.filled,
+            TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        );
+        self.read += read;
+        self.filled += written;
+        match status {
+            TINFLStatus::HasMoreOutput => {}
+            TINFLStatus::Done => {
+                self.data.truncate(self.filled);
+                self.tiles = Some(TileReader::new(&self.data, palettes)?);
+            }
+            _ => return None,
+        }
+        Some(Loading::More)
+    }
+}
+
+impl TileReader {
+    fn new(data: &[u8], palettes: &mut Palettes) -> Option<Self> {
+        let mut reader = Reader::new(data);
+        let modified = i64::from_le_bytes(reader.take(8)?.try_into().ok()?);
+        let le_u32 = |reader: &mut Reader<'_>| -> Option<usize> {
+            let bytes = reader.take(4)?;
+            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+        };
+        let count = le_u32(&mut reader)?;
+        let mut states = Vec::new();
+        for _ in 0..count.min(65_535) {
+            let name = reader.utf(MAX_STRING)?;
+            let mut properties = Vec::new();
+            for _ in 0..reader.varint()?.min(64) {
+                properties.push((reader.utf(MAX_STRING)?, reader.utf(MAX_STRING)?));
+            }
+            states.push(palettes.state((name, properties)));
+        }
+        let count = le_u32(&mut reader)?;
+        let mut biomes = Vec::new();
+        for _ in 0..count.min(65_535) {
+            biomes.push(palettes.biome(&reader.utf(MAX_STRING)?));
+        }
+        let mut region = Region::empty();
+        region.modified = modified;
+        Some(Self {
+            region,
+            states,
+            biomes,
+            at: reader.at,
+            next: 0,
+        })
+    }
+
+    /// `Some(true)` once every tile is read, `None` when the data is damaged.
+    fn step(&mut self, data: &[u8]) -> Option<bool> {
+        let mut reader = Reader { data, at: self.at };
+        let end = (self.next + STEP_TILES).min(self.region.tiles.len());
+        for slot in &mut self.region.tiles[self.next..end] {
+            if reader.u8()? == 0 {
+                continue;
+            }
+            let mut tile = Vec::with_capacity(256);
+            for _ in 0..256 {
+                let bytes = reader.take(PIX_BYTES)?;
+                let state = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+                let biome = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+                tile.push(Pix {
+                    state: *self.states.get(state)?,
+                    biome: if biome == 0 {
+                        0
+                    } else {
+                        self.biomes.get(biome - 1)? + 1
+                    },
+                    height: i16::from_le_bytes([bytes[4], bytes[5]]),
+                    top: i16::from_le_bytes([bytes[6], bytes[7]]),
+                    water: bytes[8],
+                });
+            }
+            *slot = Some(Arc::new(tile));
+        }
+        self.at = reader.at;
+        self.next = end;
+        Some(end == self.region.tiles.len())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -809,6 +1091,7 @@ struct Part {
 
 struct Job {
     candidates: VecDeque<RegionKey>,
+    zipping: Option<ZipJob>,
     meta: HashMap<String, (i64, String)>,
     out: VecDeque<Part>,
     total: usize,
@@ -826,7 +1109,123 @@ struct Inner {
     cursors: HashMap<String, usize>,
     tick: u64,
     last_generation: i64,
+    /// Changed regions waiting to be written.
     flush_queue: VecDeque<RegionKey>,
+    saving: Option<SaveJob>,
+    /// Regions waiting to be read, and the tiles captured for them in the meantime.
+    load_queue: VecDeque<RegionKey>,
+    loading: Option<LoadJob>,
+    waiting: HashMap<RegionKey, Vec<(usize, Tile)>>,
+    /// When regions that are not loaded were last modified.
+    stamps: HashMap<RegionKey, i64>,
+}
+
+fn tile_index(chunk_x: i32, chunk_z: i32) -> usize {
+    chunk_x.rem_euclid(32) as usize * REGION_CHUNKS + chunk_z.rem_euclid(32) as usize
+}
+
+impl Inner {
+    /// Whether the region is loaded; queues it when it is not.
+    fn ready(&mut self, key: RegionKey) -> bool {
+        if self.regions.contains_key(&key) {
+            return true;
+        }
+        let loading = self.loading.as_ref().is_some_and(|job| job.key == key);
+        if !loading && !self.load_queue.contains(&key) {
+            self.load_queue.push_back(key);
+        }
+        false
+    }
+
+    /// Stores a tile. One that shows what the map already had changes nothing on disk.
+    fn put_tile(&mut self, key: RegionKey, index: usize, tile: Tile) {
+        let Some(region) = self.regions.get_mut(&key) else {
+            return;
+        };
+        region.used = self.tick;
+        if region.tiles[index].as_ref() == Some(&tile) {
+            return;
+        }
+        let now = now_seconds();
+        region.tiles[index] = Some(tile);
+        region.modified = now;
+        region.zip = None;
+        region.dirty = true;
+        region.version += 1;
+        self.last_generation = now;
+    }
+
+    fn insert_region(&mut self, key: RegionKey, mut region: Region) {
+        region.used = self.tick;
+        self.regions.insert(key, region);
+        for (index, tile) in self.waiting.remove(&key).unwrap_or_default() {
+            self.put_tile(key, index, tile);
+        }
+    }
+
+    /// One piece of the region being read; false when none is.
+    fn load_step(&mut self, dir: &Path) -> bool {
+        let Some(job) = &mut self.loading else {
+            let Some(key) = self.load_queue.pop_front() else {
+                return false;
+            };
+            self.loading = LoadJob::new(dir, key);
+            if self.loading.is_none() {
+                self.insert_region(key, Region::empty());
+            }
+            return true;
+        };
+        let key = job.key;
+        let region = match job.step(&mut self.palettes) {
+            Loading::More => return true,
+            Loading::Done(region) => region,
+            Loading::Failed => Region::empty(),
+        };
+        self.loading = None;
+        self.insert_region(key, region);
+        true
+    }
+
+    /// One piece of the region being written; false when none is.
+    fn save_step(&mut self, dir: &Path) -> bool {
+        let Some(job) = &mut self.saving else {
+            let Some(key) = self.flush_queue.pop_front() else {
+                return false;
+            };
+            if let Some(region) = self.regions.get_mut(&key)
+                && region.dirty
+            {
+                region.dirty = false;
+                self.saving = Some(SaveJob::new(key, region));
+            }
+            return true;
+        };
+        if job.step(&self.palettes) {
+            job.write(dir);
+            self.saving = None;
+        }
+        true
+    }
+
+    fn queue_dirty(&mut self) {
+        for (key, region) in &self.regions {
+            if region.dirty && !self.flush_queue.contains(key) {
+                self.flush_queue.push_back(*key);
+            }
+        }
+    }
+
+    fn last_modified(&mut self, dir: &Path, key: RegionKey) -> Option<i64> {
+        if let Some(region) = self.regions.get(&key) {
+            return Some(region.modified);
+        }
+        if let Some(modified) = self.stamps.get(&key) {
+            return Some(*modified);
+        }
+        let modified = stored_modified(dir, key)?;
+        self.stamps.insert(key, modified);
+        Some(modified)
+    }
 }
 
 /// Walks the LOD cache's columns region by region and renders each one into the map.
@@ -840,6 +1239,8 @@ struct Backfill {
     in_flight: Vec<(Dim, i32, i32, u64)>,
     columns: usize,
     done: usize,
+    /// Every column is rendered and only the last regions still have to be written.
+    storing: bool,
     finished: bool,
 }
 
@@ -848,7 +1249,7 @@ pub struct Xaero {
     dir: PathBuf,
     inner: Mutex<Inner>,
     backfill: Mutex<Backfill>,
-    last_tick: Mutex<Option<std::time::Instant>>,
+    last_tick: Mutex<Option<Instant>>,
 }
 
 static INSTANCE: OnceLock<Arc<Xaero>> = OnceLock::new();
@@ -857,6 +1258,13 @@ static INSTANCE: OnceLock<Arc<Xaero>> = OnceLock::new();
 pub fn capture_hook(dimension: &str, chunk_x: i32, chunk_z: i32, chunk: &Chunk) {
     if let (Some(xaero), Some(dim)) = (INSTANCE.get(), Dim::from_dimension(dimension)) {
         xaero.capture(dim, chunk_x, chunk_z, chunk);
+    }
+}
+
+/// Writes every changed region, for when the plugin stops.
+pub fn flush() {
+    if let Some(xaero) = INSTANCE.get() {
+        xaero.flush();
     }
 }
 
@@ -874,59 +1282,46 @@ impl Xaero {
             return;
         };
         let key = (dim, chunk_x.div_euclid(32), chunk_z.div_euclid(32));
-        Self::ensure_region(&self.dir, inner, key);
-        let tick = inner.tick;
-        let now = now_seconds();
-        if let Some(region) = inner.regions.get_mut(&key) {
-            region.tiles[chunk_x.rem_euclid(32) as usize * REGION_CHUNKS
-                + chunk_z.rem_euclid(32) as usize] = Some(tile);
-            region.modified = now;
-            region.zip = None;
-            region.dirty = true;
-            region.used = tick;
+        let index = tile_index(chunk_x, chunk_z);
+        if inner.ready(key) {
+            inner.put_tile(key, index, tile);
+        } else {
+            inner.waiting.entry(key).or_default().push((index, tile));
         }
-        inner.last_generation = now;
-        inner.captured.insert((dim, chunk_x, chunk_z), tick);
-    }
-
-    fn ensure_region(dir: &Path, inner: &mut Inner, key: RegionKey) {
-        if inner.regions.contains_key(&key) {
-            return;
-        }
-        let region = load_region(dir, key, &mut inner.palettes).unwrap_or_else(Region::empty);
-        inner.regions.insert(key, region);
+        inner.captured.insert((dim, chunk_x, chunk_z), inner.tick);
     }
 
     fn evict(&self, inner: &mut Inner) {
+        let saving = inner.saving.as_ref().map(|job| job.key);
         while inner.regions.len() > MAX_LOADED_REGIONS {
             let oldest = inner
                 .regions
                 .iter()
-                .filter(|(_, region)| !region.dirty)
+                // Until it is written, the file of a region being saved is out of date.
+                .filter(|(key, region)| !region.dirty && saving != Some(**key))
                 .min_by_key(|(_, region)| region.used)
                 .map(|(key, _)| *key);
             let Some(key) = oldest else { return };
-            inner.regions.remove(&key);
+            if let Some(region) = inner.regions.remove(&key) {
+                inner.stamps.insert(key, region.modified);
+            }
         }
     }
 
-    pub fn flush(&self, limit: usize) {
+    /// Reads and writes regions for as long as this tick has time for it.
+    fn store_tick(&self) {
+        let deadline = Instant::now() + STORE_BUDGET;
         let mut inner = self.inner();
-        let inner = &mut *inner;
-        let dirty: Vec<RegionKey> = inner
-            .regions
-            .iter()
-            .filter(|(_, region)| region.dirty)
-            .map(|(key, _)| *key)
-            .take(limit)
-            .collect();
-        for key in dirty {
-            if let Some(region) = inner.regions.get_mut(&key) {
-                save_region(&self.dir, key, region, &inner.palettes);
-                region.dirty = false;
-            }
-        }
-        inner.flush_queue.clear();
+        while (inner.load_step(&self.dir) || inner.save_step(&self.dir))
+            && Instant::now() < deadline
+        {}
+    }
+
+    fn flush(&self) {
+        let mut inner = self.inner();
+        while inner.load_step(&self.dir) {}
+        inner.queue_dirty();
+        while inner.save_step(&self.dir) {}
     }
 
     async fn on_join(&self, player: &Player) {
@@ -1034,6 +1429,7 @@ impl Xaero {
             name,
             Job {
                 candidates: candidates.into(),
+                zipping: None,
                 meta: request.meta,
                 out: VecDeque::new(),
                 total,
@@ -1058,17 +1454,18 @@ impl Xaero {
                 .last_tick
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             let busy = last.is_some_and(|before| now.duration_since(before) > BUSY_TICK);
             *last = Some(now);
             busy
         };
         self.capture_near_players(server, tick);
         self.backfill_tick(server, tick, busy);
-        self.advance_jobs(server).await;
+        self.advance_jobs(server, tick).await;
         if flush_due {
-            self.flush(8);
+            self.inner().queue_dirty();
         }
+        self.store_tick();
         let mut inner = self.inner();
         let inner = &mut *inner;
         self.evict(inner);
@@ -1081,19 +1478,17 @@ impl Xaero {
         }
     }
 
-    /// Whether the map still lacks the chunk, loading the region file if needed.
-    fn lacks_tile(&self, dim: Dim, chunk_x: i32, chunk_z: i32) -> bool {
+    /// Whether the map still lacks the chunk; `None` until its region file is read.
+    fn lacks_tile(&self, dim: Dim, chunk_x: i32, chunk_z: i32) -> Option<bool> {
         let mut inner = self.inner();
-        let inner = &mut *inner;
         let key = (dim, chunk_x.div_euclid(32), chunk_z.div_euclid(32));
-        Self::ensure_region(&self.dir, inner, key);
+        if !inner.ready(key) {
+            return None;
+        }
         let tick = inner.tick;
-        inner.regions.get_mut(&key).is_none_or(|region| {
-            region.used = tick;
-            region.tiles
-                [chunk_x.rem_euclid(32) as usize * REGION_CHUNKS + chunk_z.rem_euclid(32) as usize]
-                .is_none()
-        })
+        let region = inner.regions.get_mut(&key)?;
+        region.used = tick;
+        Some(region.tiles[tile_index(chunk_x, chunk_z)].is_none())
     }
 
     fn backfill_tick(&self, server: &Server, tick: u64, busy: bool) {
@@ -1110,26 +1505,20 @@ impl Xaero {
             return;
         }
 
-        let find_world = |dim: Dim| {
-            let dimension = match dim {
-                Dim::Overworld => "minecraft:overworld",
-                Dim::End => "minecraft:the_end",
-            };
-            server
-                .get_all_worlds()
-                .into_iter()
-                .find(|world| world.get_dimension() == dimension)
-        };
+        let mut worlds = HashMap::new();
+        for world in server.get_all_worlds() {
+            if let Some(dim) = Dim::from_dimension(&world.get_dimension()) {
+                worlds.entry(dim).or_insert(world);
+            }
+        }
 
         let mut polled = 0;
         let mut index = 0;
         while index < state.in_flight.len() && polled < BACKFILL_POLL_PER_TICK {
             let (dim, chunk_x, chunk_z, since) = state.in_flight[index];
             polled += 1;
-            let world = find_world(dim);
-            let chunk = world
-                .as_ref()
-                .and_then(|world| world.get_chunk(chunk_x, chunk_z));
+            let world = worlds.get(&dim);
+            let chunk = world.and_then(|world| world.get_chunk(chunk_x, chunk_z));
             if let Some(chunk) = chunk {
                 self.capture(dim, chunk_x, chunk_z, &chunk);
                 state.done += 1;
@@ -1167,11 +1556,18 @@ impl Xaero {
                     *region_x * 32 + i32::from(packed / 32),
                     *region_z * 32 + i32::from(packed % 32),
                 );
-                if !self.lacks_tile(dim, chunk_x, chunk_z) {
-                    state.done += 1;
-                    continue;
+                match self.lacks_tile(dim, chunk_x, chunk_z) {
+                    Some(true) => {}
+                    Some(false) => {
+                        state.done += 1;
+                        continue;
+                    }
+                    None => {
+                        list.push(packed);
+                        break;
+                    }
                 }
-                let Some(world) = find_world(dim) else {
+                let Some(world) = worlds.get(&dim) else {
                     continue;
                 };
                 if let Some(chunk) = world.get_chunk(chunk_x, chunk_z) {
@@ -1193,8 +1589,19 @@ impl Xaero {
             );
         }
         if state.current.is_none() && state.queue.is_empty() && state.in_flight.is_empty() {
+            let mut inner = self.inner();
+            if inner.loading.is_some() || !inner.load_queue.is_empty() {
+                return;
+            }
+            if !state.storing {
+                state.storing = true;
+                inner.queue_dirty();
+                return;
+            }
+            if inner.saving.is_some() || !inner.flush_queue.is_empty() {
+                return;
+            }
             state.finished = true;
-            self.flush(usize::MAX);
             if let Err(error) =
                 fs::write(self.dir.join(BACKFILL_DONE_FILE), state.columns.to_string())
             {
@@ -1262,7 +1669,18 @@ impl Xaero {
         let side = usize::try_from(radius * 2 + 1).unwrap_or(1);
         let area = side * side;
         let recapture = self.config.recapture_seconds * TICKS_PER_SECOND;
-        for player in server.get_all_players() {
+        let deadline = Instant::now() + CAPTURE_BUDGET;
+        let mut players = server.get_all_players();
+        if players.is_empty() {
+            return;
+        }
+        // Someone else goes first every tick, so running out of time hits everyone equally.
+        let first = tick as usize % players.len();
+        players.rotate_left(first);
+        for player in players {
+            if Instant::now() >= deadline {
+                return;
+            }
             let world = player.get_world();
             if !super::is_main_world(server, &world) {
                 continue;
@@ -1278,6 +1696,7 @@ impl Xaero {
             let mut looked = 0;
             while rendered < self.config.capture_chunks_per_tick
                 && looked < self.config.capture_chunks_per_tick * 16
+                && (rendered == 0 || Instant::now() < deadline)
             {
                 let offset = cursor % area;
                 cursor += 1;
@@ -1303,26 +1722,33 @@ impl Xaero {
         }
     }
 
-    async fn advance_jobs(&self, server: &Server) {
-        let names: Vec<String> = self.inner().jobs.keys().cloned().collect();
+    async fn advance_jobs(&self, server: &Server, tick: u64) {
+        let mut names: Vec<String> = self.inner().jobs.keys().cloned().collect();
+        if names.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + SYNC_BUDGET;
+        names.sort_unstable();
+        let first = tick as usize % names.len();
+        names.rotate_left(first);
         for name in names {
-            let Some(player) = server
-                .get_all_players()
-                .into_iter()
-                .find(|p| p.get_name() == name)
-            else {
+            let java = server
+                .get_player_by_name(&name)
+                .and_then(|player| player.as_java());
+            let Some(java) = java else {
                 self.inner().jobs.remove(&name);
                 continue;
             };
-            let Some(java) = player.as_java() else {
-                self.inner().jobs.remove(&name);
-                continue;
-            };
-            self.advance_job(&name, &java).await;
+            self.advance_job(&name, &java, deadline).await;
         }
     }
 
-    async fn advance_job(&self, name: &str, java: &pumpkin_plugin_api::player::JavaPlayer) {
+    async fn advance_job(
+        &self,
+        name: &str,
+        java: &pumpkin_plugin_api::player::JavaPlayer,
+        deadline: Instant,
+    ) {
         let Some(mut job) = self.take_job(name) else {
             return;
         };
@@ -1335,8 +1761,8 @@ impl Xaero {
             java.send_custom_payload(SYNC_PROGRESS.to_string(), progress)
                 .await;
         }
-        self.queue_regions(&mut job);
-        let finished = job.candidates.is_empty();
+        self.queue_regions(&mut job, deadline);
+        let finished = job.candidates.is_empty() && job.zipping.is_none();
         let mut batch: Vec<Part> = Vec::new();
         let mut bytes = 0;
         while let Some(part) = job.out.front() {
@@ -1380,58 +1806,62 @@ impl Xaero {
         self.inner().jobs.remove(name)
     }
 
-    /// Fills the job's outgoing parts with the regions this tick may look at.
-    fn queue_regions(&self, job: &mut Job) {
+    /// Fills the job's outgoing parts with the regions this tick has time for.
+    fn queue_regions(&self, job: &mut Job, deadline: Instant) {
         let mut guard = self.inner();
         let inner = &mut *guard;
         let tick = inner.tick;
-        for _ in 0..self.config.regions_per_tick {
+        let mut packed = 0;
+        loop {
             if job.out.len() * PART_BYTES >= self.config.max_packet_bytes * 4 {
-                break;
+                return;
             }
-            let Some(key) = job.candidates.pop_front() else {
-                break;
+            if let Some(zip) = &mut job.zipping {
+                while !zip.step(&inner.palettes) {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                }
+                let Some(zip) = job.zipping.take() else {
+                    return;
+                };
+                let (key, modified, version) = (zip.key, zip.modified, zip.version);
+                let (data, hash) = zip.finish();
+                queue_parts(job, key, modified, &data, &hash);
+                if let Some(region) = inner.regions.get_mut(&key)
+                    && region.version == version
+                {
+                    region.zip = Some((data, hash));
+                }
+                packed += 1;
+            }
+            if packed >= self.config.regions_per_tick || Instant::now() >= deadline {
+                return;
+            }
+            let Some(key) = job.candidates.front().copied() else {
+                return;
             };
+            // Most of the map is already on the client: that takes its date, not its tiles.
+            let wanted = inner
+                .last_modified(&self.dir, key)
+                .is_some_and(|modified| !has_newest(job, key, modified));
+            if wanted && !inner.ready(key) {
+                return;
+            }
+            job.candidates.pop_front();
             job.done += 1;
-            Self::ensure_region(&self.dir, inner, key);
-            let Some(region) = inner.regions.get_mut(&key) else {
+            let Some(region) = inner.regions.get_mut(&key).filter(|_| wanted) else {
                 continue;
             };
             region.used = tick;
             if region.tiles.iter().all(Option::is_none) {
                 continue;
             }
-            if region.zip.is_none() {
-                let data = zip_region(&encode_region(&region.tiles, &inner.palettes));
-                let hash = format!("{:08x}", crc32fast::hash(&data));
-                region.zip = Some((data, hash));
-            }
-            let Some((data, hash)) = &region.zip else {
-                continue;
-            };
-            let timestamp = region.modified;
-            let path = format!("{}/{}_{}", key.0.folder(), key.1, key.2);
-            if let Some((client_time, client_hash)) = job.meta.get(&path)
-                && !client_hash.is_empty()
-                && client_hash != DEFAULT_HASH
-                && (client_hash == hash || *client_time >= timestamp)
-            {
-                continue;
-            }
-            let total = data.len().div_ceil(PART_BYTES);
-            if total > MAX_REGION_PARTS {
-                continue;
-            }
-            for (index, piece) in data.chunks(PART_BYTES).enumerate() {
-                job.out.push_back(Part {
-                    x: key.1,
-                    z: key.2,
-                    dimension: key.0.folder(),
-                    data: piece.to_vec(),
-                    timestamp,
-                    index,
-                    total,
-                });
+            if let Some((data, hash)) = &region.zip {
+                queue_parts(job, key, region.modified, data, hash);
+                packed += 1;
+            } else {
+                job.zipping = Some(ZipJob::new(key, region));
             }
         }
     }
@@ -1441,6 +1871,40 @@ impl Xaero {
         inner.jobs.remove(name);
         inner.cursors.remove(name);
         inner.pending.retain(|(player, _), _| player != name);
+    }
+}
+
+/// What the client said it has of a region, unless that is nothing.
+fn client_region(job: &Job, key: RegionKey) -> Option<&(i64, String)> {
+    let path = format!("{}/{}_{}", key.0.folder(), key.1, key.2);
+    job.meta
+        .get(&path)
+        .filter(|(_, hash)| !hash.is_empty() && hash != DEFAULT_HASH)
+}
+
+fn has_newest(job: &Job, key: RegionKey, modified: i64) -> bool {
+    client_region(job, key).is_some_and(|(time, _)| *time >= modified)
+}
+
+/// Splits a zipped region into parts for the client, unless it has exactly that one already.
+fn queue_parts(job: &mut Job, key: RegionKey, timestamp: i64, data: &[u8], hash: &str) {
+    if client_region(job, key).is_some_and(|(_, client_hash)| client_hash == hash) {
+        return;
+    }
+    let total = data.len().div_ceil(PART_BYTES);
+    if total > MAX_REGION_PARTS {
+        return;
+    }
+    for (index, piece) in data.chunks(PART_BYTES).enumerate() {
+        job.out.push_back(Part {
+            x: key.1,
+            z: key.2,
+            dimension: key.0.folder(),
+            data: piece.to_vec(),
+            timestamp,
+            index,
+            total,
+        });
     }
 }
 
@@ -1616,6 +2080,11 @@ pub fn register(
             tick: 0,
             last_generation: now_seconds(),
             flush_queue: VecDeque::new(),
+            saving: None,
+            load_queue: VecDeque::new(),
+            loading: None,
+            waiting: HashMap::new(),
+            stamps: HashMap::new(),
         }),
     });
     let _ = INSTANCE.set(Arc::clone(&xaero));
@@ -1665,6 +2134,7 @@ impl Backfill {
             in_flight: Vec::new(),
             columns: 0,
             done: 0,
+            storing: false,
             finished: !wanted,
         }
     }
@@ -1688,7 +2158,16 @@ mod tests {
     fn region_header_and_empty_tiles() {
         let palettes = Palettes::new();
         let tiles: Vec<Option<Tile>> = vec![None; REGION_CHUNKS * REGION_CHUNKS];
-        let bytes = encode_region(&tiles, &palettes);
+        let mut writer = XaeroWriter {
+            out: region_header(),
+            palettes: &palettes,
+            block_palette: HashMap::new(),
+            biome_palette: HashMap::new(),
+        };
+        for index in 0..TILE_CHUNK_SIDE * TILE_CHUNK_SIDE {
+            encode_tile_chunk(&mut writer, &tiles, index);
+        }
+        let bytes = writer.out;
         assert_eq!(&bytes[..5], &[0xFF, 0x00, 0x06, 0x00, 0x08]);
         // 64 tile chunks of one coordinate byte and sixteen "no tile" markers.
         assert_eq!(bytes.len(), 5 + 64 * (1 + 16 * 4));
@@ -1771,7 +2250,10 @@ mod tests {
     #[test]
     fn zip_is_readable() {
         let data = vec![7_u8; 5000];
-        let zip = zip_region(&data);
+        let mut deflater = Deflater::new(ZIP_LEVEL);
+        deflater.push(&data[..3000], false);
+        deflater.push(&data[3000..], true);
+        let zip = zip_region(crc32fast::hash(&data), data.len(), &deflater.out);
         assert_eq!(&zip[..4], &[0x50, 0x4B, 0x03, 0x04]);
         assert_eq!(
             &zip[zip.len() - 22..zip.len() - 18],
