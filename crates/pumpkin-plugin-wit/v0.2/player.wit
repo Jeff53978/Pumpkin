@@ -1539,6 +1539,16 @@ interface player {
         /// Sends a custom payload packet (plugin message) to the player.
         send-custom-payload: async func(channel: string, data: list<u8>);
 
+        /// Returns the registry id the player's client version has for an item, for use in custom payloads.
+        get-item-id: func(registry-key: string) -> option<u16>;
+
+        /// Encodes an optional item stack in the network format of the player's client version, for use in custom payloads.
+        encode-item-stack: async func(item: option<item-stack>) -> result<list<u8>, string>;
+
+        /// Decodes consecutive optional item stacks written by the player's client. Returns none if the data is malformed,
+        /// has bytes left over or holds more than `max-count` stacks.
+        decode-item-stacks: func(data: list<u8>, max-count: u32) -> option<list<option<item-stack>>>;
+
         /// Shows a dialog to the player.
         show-dialog: async func(dialog: dialog);
 

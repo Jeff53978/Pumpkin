@@ -11,10 +11,12 @@ use wasmtime::component::Resource;
 
 use crate::pumpkin::{
     self,
-    plugin::event::{Event as WasmEvent, TeleportDetails},
+    plugin::event::{Event as WasmEvent, InventoryPickup, TeleportDetails},
 };
 use crate::{plugin::WasmPlugin, state::PluginHostState};
-use pumpkin_core::plugin::events::player::PlayerTeleportEvent;
+use pumpkin_core::plugin::events::{
+    inventory::InventoryInteractEvent, player::PlayerTeleportEvent,
+};
 use pumpkin_core::{
     entity::player::Player,
     plugin::{BoxFuture, DynEventHandler, EventPriority, Payload, QueuedEvent},
@@ -825,6 +827,38 @@ impl pumpkin::plugin::event::HostEvent for PluginHostState {
         get_inventory_interact,
         set_inventory_interact
     );
+    fn inventory_interact_pickup(
+        &mut self,
+        event: Resource<WasmEvent>,
+    ) -> wasmtime::Result<Result<Option<InventoryPickup>, ()>> {
+        let Some(value) = self
+            .get(&event)?
+            .as_ref()
+            .and_then(|handle| handle.read::<InventoryInteractEvent>())
+        else {
+            return Ok(Err(()));
+        };
+        Ok(Ok(value.pickup.map(|pickup| InventoryPickup {
+            sync_id: pickup.sync_id,
+            slot: pickup.slot,
+            secondary: pickup.secondary,
+        })))
+    }
+
+    fn set_inventory_interact_handled(
+        &mut self,
+        event: Resource<WasmEvent>,
+    ) -> wasmtime::Result<Result<(), ()>> {
+        let Some(value) = self
+            .get_mut(&event)?
+            .as_mut()
+            .and_then(|handle| handle.write::<InventoryInteractEvent>())
+        else {
+            return Ok(Err(()));
+        };
+        value.handled = true;
+        Ok(Ok(()))
+    }
     impl_event_getter_setter!(
         pumpkin_core::plugin::events::inventory::InventoryMoveItemEvent,
         get_inventory_move_item,

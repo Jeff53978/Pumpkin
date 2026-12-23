@@ -9,12 +9,14 @@ use crate::pumpkin::plugin::{
     common::Hand as WitHand,
     inventory::{
         Host as InventoryHost, HostInventory, HostPlayerInventory, Inventory as WitInventory,
-        PlayerInventory as WitPlayerInventory,
+        PlayerInventory as WitPlayerInventory, ScreenSlot as WitScreenSlot,
+        StackChange as WitStackChange,
     },
     item_stack::ItemStack as WitHostItemStack,
 };
 use crate::state::{InventoryProvider, PluginHostState};
 use pumpkin_inventory::player::player_inventory::PlayerInventory;
+use pumpkin_inventory::screen_handler::{ScreenHandler, StackChange};
 use pumpkin_inventory::{Clearable, Inventory};
 use pumpkin_protocol::codec::item_stack_seralizer::ItemStackSerializer;
 use pumpkin_protocol::java::client::play::{CSetContainerSlot, CSetPlayerInventory};
@@ -741,6 +743,46 @@ impl HostInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
     }
 }
 
+fn open_screen_handler(
+    player: &pumpkin_core::entity::player::Player,
+) -> Arc<std::sync::Mutex<dyn ScreenHandler>> {
+    player
+        .current_screen_handler
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn add_stack(
+    state: &mut PluginHostState,
+    stack: pumpkin_data::item_stack::ItemStack,
+) -> wasmtime::Result<Option<Resource<WitHostItemStack>>> {
+    if stack.is_empty() {
+        return Ok(None);
+    }
+    state.add(Arc::new(Mutex::new(stack))).map(Some)
+}
+
+async fn take_stack(
+    accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
+    item: Option<Resource<WitHostItemStack>>,
+) -> wasmtime::Result<pumpkin_data::item_stack::ItemStack> {
+    match item {
+        Some(item) => Ok(accessor.take_res(item)?.lock().await.clone()),
+        None => Ok(pumpkin_data::item_stack::ItemStack::EMPTY.clone()),
+    }
+}
+
+async fn take_change(
+    accessor: &Accessor<PluginHostState, HasSelf<PluginHostState>>,
+    change: WitStackChange,
+) -> wasmtime::Result<StackChange> {
+    Ok(StackChange {
+        expected: take_stack(accessor, change.expected).await?,
+        item: take_stack(accessor, change.item).await?,
+    })
+}
+
 impl HostPlayerInventory for PluginHostState {
     fn as_inventory(
         &mut self,
@@ -775,6 +817,51 @@ impl HostPlayerInventory for PluginHostState {
         } else {
             Ok(Some(self.add(Arc::new(Mutex::new(cursor)))?))
         }
+    }
+
+    fn get_screen_slot(
+        &mut self,
+        res: Resource<WitPlayerInventory>,
+        sync_id: u8,
+        slot: u32,
+    ) -> wasmtime::Result<Option<WitScreenSlot>> {
+        let player = self.get(&res)?.clone();
+        let screen_handler = open_screen_handler(&player);
+        let (item, cursor, can_take, allow_modification, ender_chest_slot) = {
+            let handler = screen_handler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let behaviour = handler.get_behaviour();
+            let Some(slot_ref) = behaviour.slots.get(slot as usize) else {
+                return Ok(None);
+            };
+            if handler.sync_id() != sync_id {
+                return Ok(None);
+            }
+            let can_grab = behaviour.can_grab_from_slot(slot as usize);
+            let is_ender_chest = std::ptr::addr_eq(
+                Arc::as_ptr(&slot_ref.get_inventory()),
+                Arc::as_ptr(player.ender_chest_inventory()),
+            );
+            (
+                slot_ref.get_cloned_stack(),
+                behaviour
+                    .cursor_stack
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+                can_grab && slot_ref.can_take_items(player.as_ref()),
+                can_grab && slot_ref.allow_modification(player.as_ref()),
+                is_ender_chest.then(|| slot_ref.get_index() as u32),
+            )
+        };
+        Ok(Some(WitScreenSlot {
+            item: add_stack(self, item)?,
+            cursor: add_stack(self, cursor)?,
+            can_take,
+            allow_modification,
+            ender_chest_slot,
+        }))
     }
 
     fn sync(&mut self, res: Resource<WitPlayerInventory>) -> wasmtime::Result<()> {
@@ -963,6 +1050,59 @@ fn update_cursor_stack(
 }
 
 impl HostPlayerInventoryWithStore<PluginHostState> for HasSelf<PluginHostState> {
+    async fn get_screen_slot_space(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<WitPlayerInventory>,
+        sync_id: u8,
+        slot: u32,
+        item: Resource<WitHostItemStack>,
+    ) -> wasmtime::Result<u8> {
+        let stack = take_stack(accessor, Some(item)).await?;
+        let player = accessor.get_res(&res)?;
+        let screen_handler = open_screen_handler(&player);
+        let handler = screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if handler.sync_id() != sync_id {
+            return Ok(0);
+        }
+        Ok(handler.slot_space(slot as usize, &stack))
+    }
+
+    async fn change_screen_slot(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<WitPlayerInventory>,
+        sync_id: u8,
+        slot: u32,
+        slot_change: WitStackChange,
+        cursor_change: WitStackChange,
+        ender_chest: Option<Vec<WitStackChange>>,
+    ) -> wasmtime::Result<bool> {
+        let slot_change = take_change(accessor, slot_change).await?;
+        let cursor_change = take_change(accessor, cursor_change).await?;
+        let mut ender_changes = Vec::new();
+        let changes_ender_chest = ender_chest.is_some();
+        for change in ender_chest.into_iter().flatten() {
+            ender_changes.push(take_change(accessor, change).await?);
+        }
+        let player = accessor.get_res(&res)?;
+        let screen_handler = open_screen_handler(&player);
+        let handler = screen_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if handler.sync_id() != sync_id || !handler.can_use(player.as_ref()) {
+            return Ok(false);
+        }
+        let ender_chest: &dyn Inventory = player.ender_chest_inventory().as_ref();
+        Ok(handler.change_slot_and_cursor(
+            player.as_ref(),
+            slot as usize,
+            &slot_change,
+            &cursor_change,
+            changes_ender_chest.then_some((ender_chest, ender_changes.as_slice())),
+        ))
+    }
+
     async fn give_item(
         accessor: &Accessor<PluginHostState, Self>,
         res: Resource<WitPlayerInventory>,

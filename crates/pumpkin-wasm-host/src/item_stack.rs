@@ -25,7 +25,8 @@ use pumpkin_data::attributes::Attributes;
 use pumpkin_data::data_component::DataComponent;
 use pumpkin_data::data_component_impl::combat::{Modifier, Operation};
 use pumpkin_data::data_component_impl::{
-    AttributeModifiersImpl, CustomNameImpl, EnchantmentsImpl, LoreImpl, MAX_ENCHANTMENT_LEVEL,
+    AttributeModifiersImpl, ContainerImpl, CustomNameImpl, EnchantmentsImpl, LoreImpl,
+    MAX_ENCHANTMENT_LEVEL,
 };
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_protocol::codec::data_component::{deserialize, serialize};
@@ -971,6 +972,67 @@ impl HostItemStackWithStore<PluginHostState> for HasSelf<PluginHostState> {
         let id = from_wit_data_component(component);
         stack.patch.retain(|(pid, _)| *pid != id);
         Ok(())
+    }
+
+    async fn get_container_contents(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<ItemStackHandle>,
+    ) -> wasmtime::Result<Option<Vec<Option<Resource<ItemStackHandle>>>>> {
+        let stack = accessor.get_res(&res)?;
+        let items = {
+            let stack = stack.lock().await;
+            let Some(container) = stack.get_data_component::<ContainerImpl>() else {
+                return Ok(None);
+            };
+            container.items.clone()
+        };
+        let size = items
+            .iter()
+            .map(|(slot, _)| usize::from(*slot) + 1)
+            .max()
+            .unwrap_or(0);
+        let mut contents: Vec<_> = std::iter::repeat_with(|| None).take(size).collect();
+        for (slot, item) in items {
+            contents[usize::from(slot)] = Some(accessor.add_res(Arc::new(Mutex::new(item)))?);
+        }
+        Ok(Some(contents))
+    }
+
+    async fn set_container_contents(
+        accessor: &Accessor<PluginHostState, Self>,
+        res: Resource<ItemStackHandle>,
+        contents: Vec<Option<Resource<ItemStackHandle>>>,
+    ) -> wasmtime::Result<bool> {
+        let fits = contents.len() <= usize::from(u8::MAX) + 1;
+        let mut items = Vec::new();
+        for (slot, item) in contents.into_iter().enumerate() {
+            let Some(item) = item else {
+                continue;
+            };
+            let item = accessor.take_res(item)?.lock().await.clone();
+            if !item.is_empty() {
+                items.push((slot as u8, item));
+            }
+        }
+        let stack = accessor.get_res(&res)?;
+        let mut stack = stack.lock().await;
+        if !fits || stack.get_data_component::<ContainerImpl>().is_none() {
+            return Ok(false);
+        }
+        let empty_by_default = stack
+            .item
+            .components
+            .iter()
+            .any(|(id, _)| *id == DataComponent::Container);
+        if items.is_empty() && empty_by_default {
+            // Back to the item's own empty container, so it stays the same as a new one
+            stack
+                .patch
+                .retain(|(id, _)| *id != DataComponent::Container);
+        } else {
+            stack.set_data_component(ContainerImpl { items });
+        }
+        Ok(true)
     }
 
     async fn to_nbt(

@@ -151,6 +151,13 @@ interface item-stack {
         /// Removes a data component from this item stack.
         remove-component: async func(component: data-component);
 
+        /// Returns the items in the `minecraft:container` component by slot, up to the last filled slot, or none
+        /// if this item stack has no such component.
+        get-container-contents: async func() -> option<list<option<item-stack>>>;
+        /// Replaces the items in the `minecraft:container` component. Returns false without changing anything if this
+        /// item stack has no such component or there are more than 256 slots.
+        set-container-contents: async func(contents: list<option<item-stack>>) -> bool;
+
         /// Serializes this item stack into an NBT compound tree, returning none if the stack is empty.
         to-nbt: async func() -> result<option<nbt-tree>, string>;
 

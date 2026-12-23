@@ -1916,6 +1916,14 @@ interface event {
         cancelled: bool
     }
 
+    /// A plain left or right click on a slot of an open screen.
+    record inventory-pickup {
+        sync-id: u8,
+        slot: u32,
+        /// Whether it is a right click.
+        secondary: bool
+    }
+
     record inventory-move-item-event {
         target-world: %world,
         source-pos: block-pos,
@@ -2744,6 +2752,12 @@ interface event {
 
         get-inventory-interact: func() -> result<inventory-interact-event>;
         set-inventory-interact: func(data: inventory-interact-event) -> result;
+        /// The plain click an inventory interaction is, or none for any other kind of click.
+        /// A drag over a single slot is a plain click too.
+        inventory-interact-pickup: func() -> result<option<inventory-pickup>>;
+        /// Tells the server that this plugin did the click of an inventory interaction itself.
+        /// The server skips its own handling and only corrects what the client predicted differently.
+        set-inventory-interact-handled: func() -> result;
 
         get-inventory-move-item: func() -> result<inventory-move-item-event>;
         set-inventory-move-item: func(data: inventory-move-item-event) -> result;

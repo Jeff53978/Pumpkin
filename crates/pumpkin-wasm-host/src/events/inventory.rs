@@ -309,10 +309,14 @@ impl ToFromWasmEvent for InventoryInteractEvent {
     }
 
     fn from_wasm_event(data: Self::Wit, state: &mut PluginHostState) -> Self {
-        Self {
-            player: consume_player(state, &data.player),
-            cancelled: data.cancelled,
-        }
+        let mut event = Self::new(consume_player(state, &data.player));
+        event.cancelled = data.cancelled;
+        event
+    }
+
+    fn apply_wasm_event(&mut self, data: Self::Wit, state: &mut PluginHostState) {
+        self.player = consume_player(state, &data.player);
+        self.cancelled = data.cancelled;
     }
 }
 

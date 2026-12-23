@@ -4027,6 +4027,54 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
 }
 
 impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
+    fn get_item_id(
+        &mut self,
+        player: Resource<pumpkin::plugin::player::JavaPlayer>,
+        registry_key: String,
+    ) -> wasmtime::Result<Option<u16>> {
+        let player = self.get(&player)?;
+        let key = registry_key
+            .strip_prefix("minecraft:")
+            .unwrap_or(&registry_key);
+        Ok(player
+            .client
+            .java()
+            .zip(pumpkin_data::item::Item::from_registry_key(key))
+            .map(|(client, item)| client.client_item_id(item.id)))
+    }
+
+    fn decode_item_stacks(
+        &mut self,
+        player: Resource<pumpkin::plugin::player::JavaPlayer>,
+        data: Vec<u8>,
+        max_count: u32,
+    ) -> wasmtime::Result<Option<Vec<Option<Resource<WitHostItemStack>>>>> {
+        let player = self.get(&player)?.clone();
+        let Some(client) = player.client.java() else {
+            return Ok(None);
+        };
+        let mut read = data.as_slice();
+        let mut stacks = Vec::new();
+        while !read.is_empty() {
+            if stacks.len() >= max_count as usize {
+                return Ok(None);
+            }
+            let Some(stack) = client.decode_item(&mut read) else {
+                return Ok(None);
+            };
+            stacks.push(stack);
+        }
+        stacks
+            .into_iter()
+            .map(|stack| {
+                (!stack.is_empty())
+                    .then(|| self.add(Arc::new(tokio::sync::Mutex::new(stack))))
+                    .transpose()
+            })
+            .collect::<wasmtime::Result<_>>()
+            .map(Some)
+    }
+
     fn update_tab_entries(
         &mut self,
         player: Resource<pumpkin::plugin::player::JavaPlayer>,
@@ -4342,6 +4390,24 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
                 .await;
         }
         Ok(())
+    }
+
+    async fn encode_item_stack(
+        accessor: &Accessor<PluginHostState, Self>,
+        player: Resource<pumpkin::plugin::player::JavaPlayer>,
+        item: Option<Resource<WitHostItemStack>>,
+    ) -> wasmtime::Result<Result<Vec<u8>, String>> {
+        let stack = match item {
+            Some(item) => accessor.take_res(item)?.lock().await.clone(),
+            None => pumpkin_data::item_stack::ItemStack::EMPTY.clone(),
+        };
+        let player = accessor.get_res(&player)?;
+        let Some(client) = player.client.java() else {
+            return Ok(Err("Not a java player".to_string()));
+        };
+        Ok(client
+            .encode_item(&stack)
+            .map_err(|error| error.to_string()))
     }
 
     async fn send_resource_pack(

@@ -95,6 +95,25 @@ interface inventory {
         has-space-for: async func(item: item-stack) -> bool;
     }
 
+    /// A slot of the screen a player has open.
+    record screen-slot {
+        item: option<item-stack>,
+        /// The item on the screen cursor.
+        cursor: option<item-stack>,
+        /// Whether the player may take the item out.
+        can-take: bool,
+        /// Whether the player may take part of the item or change it in place. Result slots do not allow this.
+        allow-modification: bool,
+        /// The ender chest slot this is, when it shows the player's own ender chest.
+        ender-chest-slot: option<u32>,
+    }
+
+    /// A new item for a place that must still hold the expected one.
+    record stack-change {
+        expected: option<item-stack>,
+        item: option<item-stack>,
+    }
+
     /// Specialized player inventory handle providing access to main inventory, armor, offhand, and hotbar.
     resource player-inventory {
         /// Returns the generic 36-slot inventory handle (hotbar + main storage).
@@ -111,6 +130,18 @@ interface inventory {
 
         /// Sets the item held on the player's screen cursor and syncs it to the client.
         set-cursor-item: async func(item: option<item-stack>);
+
+        /// Returns a slot of the screen the player has open, or none if the screen with `sync-id` is no longer open.
+        get-screen-slot: func(sync-id: u8, slot: u32) -> option<screen-slot>;
+
+        /// Returns how many of `item` the player may still put in a slot of the open screen.
+        get-screen-slot-space: async func(sync-id: u8, slot: u32, item: item-stack) -> u8;
+
+        /// Changes a slot of the open screen and the cursor in one step, and with `ender-chest` also all 27 slots of the
+        /// player's ender chest. The rules for clicks apply. Returns false without changing anything if the screen is no
+        /// longer open, a place no longer holds its expected item or the player may not make this change.
+        /// Does not sync anything to the client.
+        change-screen-slot: async func(sync-id: u8, slot: u32, slot-change: stack-change, cursor-change: stack-change, ender-chest: option<list<stack-change>>) -> bool;
 
         /// Synchronizes the full player inventory and open container slots to the client.
         sync: func();

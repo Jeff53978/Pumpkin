@@ -28,7 +28,9 @@
 
 use std::{fmt, marker::PhantomData, sync::Arc};
 
-pub use crate::host::event::{Event, EventPriority, EventType, TeleportCause, TeleportDetails};
+pub use crate::host::event::{
+    Event, EventPriority, EventType, InventoryPickup, TeleportCause, TeleportDetails,
+};
 use crate::{
     Context, Server,
     registry::{LocalBoxFuture, Registry},
@@ -100,6 +102,28 @@ impl EventRef<'_, PlayerTeleportEvent> {
     pub fn set_teleport_details(&self, details: TeleportDetails) -> Result<(), EventAccessError> {
         self.event
             .set_teleport_details(details)
+            .map_err(|()| EventAccessError)
+    }
+}
+
+impl EventRef<'_, InventoryInteractEvent> {
+    /// Reads the plain click this interaction is, or `None` for any other kind of click.
+    ///
+    /// # Errors
+    /// Returns [`EventAccessError`] if the host rejects the read.
+    pub fn pickup(&self) -> Result<Option<InventoryPickup>, EventAccessError> {
+        self.event
+            .inventory_interact_pickup()
+            .map_err(|()| EventAccessError)
+    }
+
+    /// Tells the server that the plugin did this click itself, so it skips its own handling.
+    ///
+    /// # Errors
+    /// Returns [`EventAccessError`] for a read-only notification.
+    pub fn set_handled(&self) -> Result<(), EventAccessError> {
+        self.event
+            .set_inventory_interact_handled()
             .map_err(|()| EventAccessError)
     }
 }
