@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use pumpkin_data::block_properties::TurtleEggLikeProperties;
-use pumpkin_data::entity::{EntityPose, EntityType};
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::sound::{Sound, SoundCategory};
 use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Block, BlockStateId, tag};
@@ -96,7 +96,7 @@ impl TurtleEggBlock {
 
 impl BlockBehaviour for TurtleEggBlock {
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        if args.player.get_entity().pose.load() != EntityPose::Crouching
+        if !args.player.get_entity().is_sneaking()
             && let BlockIsReplacing::Itself(state_id) = args.replacing
         {
             let mut properties = TurtleEggProperties::from_state_id(state_id);
@@ -112,7 +112,7 @@ impl BlockBehaviour for TurtleEggBlock {
 
     fn can_update_at(&self, args: CanUpdateAtArgs<'_>) -> bool {
         let b = BlockAccessor::get_block(args.world, args.position);
-        args.player.get_entity().pose.load() != EntityPose::Crouching
+        !args.player.get_entity().is_sneaking()
             && TurtleEggProperties::from_state_id(args.state_id).eggs < Self::MAX_EGGS
             && args.block.id == b.id
     }

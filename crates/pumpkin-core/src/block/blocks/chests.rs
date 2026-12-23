@@ -8,7 +8,6 @@ use crate::block::entities::jukebox::JukeboxBlockEntity;
 use pumpkin_data::BlockStateId;
 use pumpkin_data::block_properties::{ChestLikeProperties, ChestType, HorizontalFacing};
 use pumpkin_data::block_transformer::{get_unwaxed, get_waxed};
-use pumpkin_data::entity::EntityPose;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
 use pumpkin_data::tag::{self, Taggable};
@@ -218,7 +217,7 @@ impl Drop for LootEventDispatch {
 }
 
 /// Vanilla `RandomizableContainer.unpackLootTable`: fills the chest from its pending loot table once.
-fn unpack_loot_table(world: &World, entity: &Arc<dyn BlockEntity>, player: Option<&Player>) {
+pub(crate) fn unpack_loot_table(world: &World, entity: &dyn BlockEntity, player: Option<&Player>) {
     // Fired before the loot lock -> a handler reading this chest would unpack it again.
     // A cancel still clears the key, the chest just stays empty.
     // TODO let `LootGenerateEvent` carry the container, context and generated items so a plugin can edit the loot.
@@ -257,7 +256,7 @@ fn unpack_loot_table(world: &World, entity: &Arc<dyn BlockEntity>, player: Optio
 
 fn generate_chest_loot(
     world: &World,
-    entity: &Arc<dyn BlockEntity>,
+    entity: &dyn BlockEntity,
     player: Option<&Player>,
     loot_key: &str,
     seed: i64,
@@ -292,13 +291,13 @@ pub fn chest_container(
     state_id: BlockStateId,
     entity: &Arc<dyn BlockEntity>,
 ) -> Option<Arc<dyn Inventory>> {
-    unpack_loot_table(world, entity, None);
+    unpack_loot_table(world, entity.as_ref(), None);
     let this = entity.clone().get_container()?;
     let props = ChestLikeProperties::from_state_id(state_id);
     let other = connected_half(world, block, position, props)
         .and_then(|other_pos| world.get_block_entity(&other_pos))
         .and_then(|other| {
-            unpack_loot_table(world, &other, None);
+            unpack_loot_table(world, other.as_ref(), None);
             other.get_container()
         });
     Some(match other {
@@ -325,7 +324,7 @@ fn get_chest_comparator_output(args: &GetComparatorOutputArgs<'_>) -> Option<u8>
     // Vanilla reads every slot through `getItem`, which unpacks pending loot first.
     let second_chest = other_pos.and_then(|other_pos| args.world.get_block_entity(&other_pos));
     for entity in std::iter::once(&first_chest).chain(&second_chest) {
-        unpack_loot_table(args.world, entity, None);
+        unpack_loot_table(args.world, entity.as_ref(), None);
     }
 
     let first_inventory = first_chest.get_inventory()?;
@@ -364,7 +363,7 @@ fn get_chest_screen_handler_factory(
     // Both halves of a double chest are unpacked at once, like vanilla's CompoundContainer.
     if args.player.gamemode.load() != GameMode::Spectator {
         for entity in first_chest.iter().chain(&second) {
-            unpack_loot_table(args.world, entity, Some(args.player));
+            unpack_loot_table(args.world, entity.as_ref(), Some(args.player));
         }
     }
 
@@ -394,6 +393,8 @@ fn get_chest_screen_handler_factory(
 }
 
 fn normal_use_chest_impl(args: &NormalUseArgs<'_>) -> BlockActionResult {
+    let props = ChestLikeProperties::from_state_id(args.world.get_block_state_id(args.position));
+    let other_half = connected_half(args.world, args.block, args.position, props);
     // Vanilla awards the stat only when there is a menu, so a blocked chest doesn't count.
     if let Some(factory) = get_chest_screen_handler_factory(GetScreenHandlerFactoryArgs {
         server: args.server,
@@ -406,6 +407,13 @@ fn normal_use_chest_impl(args: &NormalUseArgs<'_>) -> BlockActionResult {
         .open_handled_screen(factory.as_ref(), Some(*args.position))
         .is_some()
     {
+        // Vanilla `startOpen` queues the lid event during the click. A chest's tick only checks
+        // its viewers, and by then this tick's block events have already gone out.
+        for position in std::iter::once(*args.position).chain(other_half) {
+            if let Some(chest) = args.world.get_block_entity(&position) {
+                chest.tick(args.world);
+            }
+        }
         let stat = if args.block.id == Block::TRAPPED_CHEST.id {
             pumpkin_data::statistic::CustomStatistic::TriggerTrappedChest
         } else {
@@ -835,7 +843,8 @@ fn compute_chest_props(
     let player_facing = player.get_entity().get_horizontal_facing();
     let chest_facing = player_facing.opposite();
 
-    if player.get_entity().pose.load() == EntityPose::Crouching {
+    // Vanilla `isSecondaryUseActive`, which a flying player keeps without the crouching pose.
+    if player.get_entity().is_sneaking() {
         let Some(face) = face.to_horizontal_facing() else {
             return (ChestType::Single, chest_facing);
         };

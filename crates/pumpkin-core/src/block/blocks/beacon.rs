@@ -15,7 +15,10 @@ use crate::block::registry::BlockActionResult;
 use crate::block::{BlockBehaviour, GetScreenHandlerFactoryArgs, NormalUseArgs};
 
 // Create the factory just like ChestScreenFactory
-struct BeaconScreenFactory(Arc<dyn Inventory>);
+struct BeaconScreenFactory(
+    Arc<dyn Inventory>,
+    Option<Arc<dyn crate::block::entities::PropertyDelegate>>,
+);
 
 impl ScreenHandlerFactory for BeaconScreenFactory {
     fn create_screen_handler(
@@ -24,7 +27,8 @@ impl ScreenHandlerFactory for BeaconScreenFactory {
         player_inventory: &Arc<PlayerInventory>,
         _player: &dyn InventoryPlayer,
     ) -> Option<SharedScreenHandler> {
-        let concrete_handler = create_beacon_handler(sync_id, player_inventory, self.0.clone());
+        let concrete_handler =
+            create_beacon_handler(sync_id, player_inventory, self.0.clone(), self.1.clone());
         let concrete_arc = Arc::new(Mutex::new(concrete_handler));
 
         Some(concrete_arc as SharedScreenHandler)
@@ -70,7 +74,8 @@ impl BlockBehaviour for BeaconBlock {
         args: GetScreenHandlerFactoryArgs<'_>,
     ) -> Option<Box<dyn ScreenHandlerFactory>> {
         let block_entity = args.world.get_block_entity(args.position)?;
-        let inventory = block_entity.get_inventory()?;
-        Some(Box::new(BeaconScreenFactory(inventory)))
+        let inventory = block_entity.clone().get_inventory()?;
+        let data = block_entity.to_property_delegate();
+        Some(Box::new(BeaconScreenFactory(inventory, data)))
     }
 }

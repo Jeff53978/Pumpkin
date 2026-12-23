@@ -175,7 +175,7 @@ use crate::block::fluid::water::FlowingWater;
 use crate::block::{
     BlockBehaviour, BlockHitResult, BlockMetadata, BonemealArgs, BounceOnArgs, FluidMetadata,
     GetInsideCollisionShapeArgs, GetScreenHandlerFactoryArgs, OnEntityCollisionArgs,
-    OnEntityStepArgs, OnLandedUponArgs, OnProjectileHitArgs, PathComputationType,
+    OnEntityStepArgs, OnLandedUponArgs, OnProjectileHitArgs, PathComputationType, block_item,
 };
 use crate::entity::EntityBase;
 use crate::entity::player::Player;
@@ -773,11 +773,39 @@ impl BlockRegistry {
             return Err(BlockPlacingError::BlockOutOfWorld);
         }
 
-        let Some((final_block_pos, final_face, replacing, expected)) = self
+        let Some((mut final_block_pos, mut final_face, mut replacing, mut expected)) = self
             .placement_target_with_state(&world, player, placed_block, use_item_on, location, face)
         else {
             return Ok(None);
         };
+
+        let is_scaffolding = placed_block == &Block::SCAFFOLDING;
+        if is_scaffolding {
+            let Some((position, clicked_face)) = ScaffoldingBlock::placement_position(
+                &world,
+                player,
+                final_block_pos,
+                final_face.opposite(),
+                use_item_on.inside_block,
+            ) else {
+                return Ok(None);
+            };
+            if position != final_block_pos {
+                final_block_pos = position;
+                final_face = clicked_face.opposite();
+                expected = world.get_block_state_id(&position);
+                replacing = if Block::from_state_id(expected) == &Block::WATER {
+                    BlockIsReplacing::Water(
+                        pumpkin_data::block_properties::WaterLikeProperties::from_state_id(
+                            expected,
+                        )
+                        .level,
+                    )
+                } else {
+                    BlockIsReplacing::Other
+                };
+            }
+        }
 
         if world.is_in_spawn_protection(player, &final_block_pos) {
             player.send_system_message(&pumpkin_util::text::TextComponent::translate_cross(
@@ -790,17 +818,20 @@ impl BlockRegistry {
             return Ok(None);
         }
 
-        if !self.can_place_at(
-            Some(server),
-            Some(&*world),
-            &*world,
-            Some(player),
-            placed_block,
-            placed_block.default_state,
-            &final_block_pos,
-            Some(final_face),
-            Some(use_item_on),
-        ) {
+        // Vanilla `ScaffoldingBlockItem.mustSurvive` is false: too long a row falls down afterwards.
+        if !is_scaffolding
+            && !self.can_place_at(
+                Some(server),
+                Some(&*world),
+                &*world,
+                Some(player),
+                placed_block,
+                placed_block.default_state,
+                &final_block_pos,
+                Some(final_face),
+                Some(use_item_on),
+            )
+        {
             return Ok(None);
         }
 
@@ -849,7 +880,8 @@ impl BlockRegistry {
         for shape in state.get_block_collision_shapes_at(&final_block_pos) {
             let placed_box = shape.at_pos(final_block_pos);
 
-            if Self::has_blocking_entity_in_box(world.as_ref(), &placed_box) {
+            // Scaffolding has no collision shape while it is being placed.
+            if !is_scaffolding && Self::has_blocking_entity_in_box(world.as_ref(), &placed_box) {
                 buildable = false;
                 break;
             }
@@ -1107,6 +1139,14 @@ impl BlockRegistry {
             });
         }
         BlockActionResult::Pass
+    }
+
+    #[must_use]
+    pub fn get_clone_item(&self, block: &Block) -> Option<&'static Item> {
+        self.get_pumpkin_block(block.id).map_or_else(
+            || block_item(block),
+            |pumpkin_block| pumpkin_block.get_clone_item(block),
+        )
     }
 
     pub fn get_screen_handler_factory(

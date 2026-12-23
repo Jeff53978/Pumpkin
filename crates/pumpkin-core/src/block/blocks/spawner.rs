@@ -2,13 +2,25 @@ use std::sync::Arc;
 
 use crate::block::entities::mob_spawner::MobSpawnerBlockEntity;
 use crate::entity::experience_orb::ExperienceOrbEntity;
+use crate::world::World;
+use pumpkin_data::Block;
 use pumpkin_macros::pumpkin_block;
 use pumpkin_util::GameMode;
+use pumpkin_util::math::position::BlockPos;
 
-use crate::block::{BlockBehaviour, BrokenArgs, OnSyncedBlockEventArgs, PlacedArgs};
+use crate::block::{BlockBehaviour, BrokenArgs, ExplodeArgs, OnSyncedBlockEventArgs, PlacedArgs};
 
 #[pumpkin_block("minecraft:spawner")]
 pub struct SpawnerBlock;
+
+impl SpawnerBlock {
+    fn pop_experience(world: &Arc<World>, position: &BlockPos) {
+        if world.level_info.load().game_rules.block_drops {
+            let xp_count = 15 + rand::random_range(0..15) + rand::random_range(0..15);
+            ExperienceOrbEntity::spawn(world, position.to_centered_f64(), xp_count);
+        }
+    }
+}
 
 impl BlockBehaviour for SpawnerBlock {
     fn on_synced_block_event(&self, _args: OnSyncedBlockEventArgs<'_>) -> bool {
@@ -24,10 +36,17 @@ impl BlockBehaviour for SpawnerBlock {
 
     fn broken(&self, args: BrokenArgs<'_>) {
         if args.player.gamemode.load() != GameMode::Creative
-            && args.world.level_info.load().game_rules.block_drops
+            && args
+                .player
+                .can_harvest(args.state, Block::from_state_id(args.state.id))
         {
-            let xp_count = 15 + rand::random_range(0..15) + rand::random_range(0..15);
-            ExperienceOrbEntity::spawn(args.world, args.position.to_centered_f64(), xp_count);
+            Self::pop_experience(args.world, args.position);
+        }
+    }
+
+    fn explode(&self, args: ExplodeArgs<'_>) {
+        if args.explosion.destroys_blocks() && args.explosion.drops_experience() {
+            Self::pop_experience(args.world, args.position);
         }
     }
 }

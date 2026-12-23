@@ -68,6 +68,38 @@ pub mod vault;
 pub use furnace_like_block_entity::ExperienceContainer;
 pub use pumpkin_inventory::PropertyDelegate;
 
+/// The block entities with a `getUpdateTag` of their own in vanilla. The client is only told that
+/// the others exist, so the contents of a container stay on the server until it is opened.
+const SYNCED_BLOCK_ENTITIES: [&str; 21] = [
+    "banner",
+    "beacon",
+    "brushable_block",
+    "campfire",
+    "conduit",
+    "copper_golem_statue",
+    "creaking_heart",
+    "decorated_pot",
+    "end_gateway",
+    "hanging_sign",
+    "jigsaw",
+    "mob_spawner",
+    "piston",
+    "shelf",
+    "sign",
+    "skull",
+    "structure_block",
+    "test_block",
+    "test_instance_block",
+    "trial_spawner",
+    "vault",
+];
+
+/// Whether the data of the block entity type `id` goes to the client.
+#[must_use]
+pub fn sends_update_tag(id: &str) -> bool {
+    SYNCED_BLOCK_ENTITIES.contains(&id.strip_prefix("minecraft:").unwrap_or(id))
+}
+
 pub trait BlockEntity: Any + Send + Sync {
     fn write_nbt(&self, nbt: &mut NbtCompound);
     fn from_nbt(nbt: &NbtCompound, position: BlockPos) -> Self
@@ -84,8 +116,8 @@ pub trait BlockEntity: Any + Send + Sync {
     /// Clears the pending loot-table key and runs `generate` with it and the seed.
     /// Implementations reserve the one-time unpack under the loot lock, release both chest locks
     /// before generation, then place into still-empty slots.
-    // TODO vanilla `RandomizableContainerBlockEntity`: barrels, shulker boxes, dispensers, droppers, hoppers,
-    // crafters and decorated pots hold loot tables too. Only chests implement this.
+    // TODO vanilla `RandomizableContainerBlockEntity`: shulker boxes, dispensers, droppers, hoppers,
+    // crafters and decorated pots hold loot tables too. Chests and barrels implement this.
     fn unpack_loot_table_with(&self, _generate: &mut dyn FnMut(String, i64) -> Vec<ItemStack>) {}
 
     /// Returns `true` if this block entity has a pending deferred loot table that has
@@ -127,7 +159,9 @@ pub trait BlockEntity: Any + Send + Sync {
     /// NBT for the block entity update packet. `None` sends no packet, like a vanilla block
     /// entity without `getUpdatePacket`.
     fn update_packet_nbt(&self) -> Option<NbtCompound> {
-        self.chunk_data_nbt()
+        sends_update_tag(self.resource_location())
+            .then(|| self.chunk_data_nbt())
+            .flatten()
     }
 
     /// Obtain block actor NBT for fields Bedrock does not include in its block state.
@@ -245,6 +279,9 @@ pub(crate) fn has_unsaved_changes(entity: &dyn BlockEntity, saved: &NbtCompound)
         || entity
             .downcast_ref::<piston::PistonBlockEntity>()
             .is_some_and(|moving| moving.progress_changed(saved))
+        || entity
+            .downcast_ref::<end_gateway::EndGatewayBlockEntity>()
+            .is_some_and(|gateway| gateway.age_changed(saved))
 }
 
 /// Shared `BaseContainerBlockEntity` / `BeaconBlockEntity` `CustomName` + `lock` state (`26.3`).

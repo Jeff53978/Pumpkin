@@ -833,21 +833,15 @@ impl DispenserBlock {
 
     fn dispense_fire_charge(ctx: &DispenseContext<'_>, item: &mut ItemStack) {
         let config = Self::shoot_config(item);
-        let _ = item.split(1);
+        let projectile = item.split(1);
         let entity = Entity::new(
             ctx.world.clone(),
             Self::dispense_position(ctx, config),
             &EntityType::SMALL_FIREBALL,
         );
         let fireball = SmallFireballEntity::new(entity);
-        let facing = to_normal(ctx.facing);
-        let dir = Vector3::new(
-            triangle(&mut rng(), facing.x, 0.114_850_000_000_000_01),
-            triangle(&mut rng(), facing.y, 0.114_850_000_000_000_01),
-            triangle(&mut rng(), facing.z, 0.114_850_000_000_000_01),
-        )
-        .normalize();
-        fireball.thrown.assign_directional_movement(dir);
+        fireball.item.set_item(&fireball.thrown.entity, &projectile);
+        Self::launch_thrown(ctx, &fireball.thrown, config);
         ctx.world.spawn_entity(Arc::new(fireball));
     }
 

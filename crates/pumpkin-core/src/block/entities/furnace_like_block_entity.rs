@@ -125,15 +125,20 @@ macro_rules! impl_cooking_block_entity_base {
                     .recipes_used
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut total_xp: f32 = 0.0;
+                let mut total_xp = 0;
                 for (recipe_id, count) in recipes.iter() {
                     // Look up the recipe's XP value
                     if let Some(xp) = pumpkin_data::recipes::get_recipe_experience(recipe_id) {
-                        total_xp += xp * (*count as f32);
+                        // Vanilla `createExperience`: the fraction is the chance of one more.
+                        let xp = xp * (*count as f32);
+                        total_xp += xp.floor() as i32;
+                        if rand::random::<f32>() < xp.fract() {
+                            total_xp += 1;
+                        }
                     }
                 }
                 recipes.clear();
-                total_xp.floor() as i32
+                total_xp
             }
 
             fn can_accept_recipe_output(
@@ -190,7 +195,7 @@ macro_rules! impl_cooking_block_entity_base {
                         if items[2].are_equal(ItemStack::EMPTY) {
                             items[2] = output_item_stack;
                         } else if items[2].are_items_and_components_equal(&output_item_stack) {
-                            items[2].increment(1);
+                            items[2].increment(output_item_stack.item_count);
                         }
 
                         // Track recipe usage for XP calculation (vanilla RecipesUsed format)
@@ -416,6 +421,17 @@ macro_rules! impl_inventory_for_cooking {
         }
 
         impl $struct_name {
+            /// Vanilla `AbstractFurnaceBlockEntity.getTotalCookTime`: a blast furnace and a smoker
+            /// are only faster because of the multiplier their fuel gives.
+            fn total_cook_time(&self, recipe: &pumpkin_data::recipes::CookingRecipe) -> u16 {
+                let multiplier = self.speed_multiplier.load();
+                if multiplier > 0.0 {
+                    (recipe.cookingtime as f32 / multiplier).ceil() as u16
+                } else {
+                    recipe.cookingtime as u16
+                }
+            }
+
             /// Vanilla `AbstractFurnaceBlockEntity.setItem`: a different input item restarts cooking.
             fn on_stack_set(&self, slot: usize, is_same_item: bool, stack: &ItemStack) {
                 if slot == 0 && !is_same_item {
@@ -423,7 +439,7 @@ macro_rules! impl_inventory_for_cooking {
                         stack.item,
                         $recipe_kind,
                     ) {
-                        self.set_cooking_total_time(recipe.cookingtime as u16);
+                        self.set_cooking_total_time(self.total_cook_time(recipe));
                     } else {
                         self.set_cooking_total_time(0);
                     }
@@ -458,6 +474,21 @@ macro_rules! impl_block_entity_for_cooking {
         }
 
         impl $crate::block::entities::BlockEntity for $struct_name {
+            fn pre_remove_side_effects(
+                &self,
+                world: &Arc<$crate::world::World>,
+                _state: pumpkin_data::BlockStateId,
+            ) {
+                let experience = self.extract_experience_from_recipes();
+                if experience > 0 {
+                    $crate::entity::experience_orb::ExperienceOrbEntity::spawn(
+                        world,
+                        self.position.to_centered_f64(),
+                        experience as u32,
+                    );
+                }
+            }
+
             #[expect(clippy::too_many_lines)]
             fn tick(
                 &self,
@@ -515,6 +546,21 @@ macro_rules! impl_block_entity_for_cooking {
                         if !burn_cancelled {
                             self.set_lit_time_remaining(burn_ticks);
                             self.set_lit_total_time(burn_ticks);
+                            self.speed_multiplier.store(
+                                fuel_component.map_or(1.0, |fuel| fuel.get_speed_multiplier(is_fast)),
+                            );
+                            let total_time = self.get_cooking_total_time();
+                            let time_spent = self.get_cooking_time_spent();
+                            if let Some(recipe) = furnace_recipe
+                                && time_spent < total_time
+                            {
+                                let completion = f32::from(time_spent) / f32::from(total_time);
+                                let total_time = self.total_cook_time(recipe);
+                                self.set_cooking_total_time(total_time);
+                                self.set_cooking_time_spent(
+                                    (completion * f32::from(total_time)).ceil() as u16,
+                                );
+                            }
 
                             if self.is_burning() {
                                 is_dirty = true;
@@ -568,11 +614,12 @@ macro_rules! impl_block_entity_for_cooking {
                         if !start_cancelled {
                             self.cooking_time_spent.fetch_add(1, Ordering::Relaxed);
 
-                            if self.get_cooking_time_spent() == self.get_cooking_total_time() {
+                            if self.get_cooking_time_spent() >= self.get_cooking_total_time() {
                                 self.set_cooking_time_spent(0);
                                 if let Some(cooking_recipe) = furnace_recipe {
-                                    let cooking_total_time = cooking_recipe.cookingtime;
-                                    self.set_cooking_total_time(cooking_total_time as u16);
+                                    self.set_cooking_total_time(
+                                        self.total_cook_time(cooking_recipe),
+                                    );
 
                                     let mut smelt_cancelled = false;
                                     if let Some(server) = world.server.upgrade() {
@@ -678,6 +725,19 @@ macro_rules! impl_block_entity_for_cooking {
                     dirty: AtomicBool::new(false),
                     comparator_dirty: AtomicBool::new(false),
                     items: std::sync::RwLock::new(from_fn(|_| ItemStack::EMPTY.clone())),
+                    // Older Pumpkin saves lack it, all vanilla fuels give these values.
+                    speed_multiplier: crossbeam::atomic::AtomicCell::new(
+                        nbt.get_float("speed_multiplier").unwrap_or(
+                            if matches!(
+                                $recipe_kind,
+                                CookingRecipeKind::Blasting | CookingRecipeKind::Smoking
+                            ) {
+                                2.0
+                            } else {
+                                1.0
+                            },
+                        ),
+                    ),
                     cooking_total_time,
                     cooking_time_spent,
                     lit_total_time,
@@ -694,6 +754,7 @@ macro_rules! impl_block_entity_for_cooking {
                 for (name, value) in self.cooking_timers() {
                     nbt.put_short(name, value);
                 }
+                nbt.put_float("speed_multiplier", self.speed_multiplier.load());
 
                 // Save RecipesUsed in vanilla format (map of recipe ID -> craft count)
                 {

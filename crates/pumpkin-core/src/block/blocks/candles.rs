@@ -1,7 +1,6 @@
 use pumpkin_data::{
     BlockDirection, BlockStateId,
     block_properties::CandleLikeProperties,
-    entity::EntityPose,
     fluid::Fluid,
     game_event::GameEvent,
     sound::{Sound, SoundCategory},
@@ -111,7 +110,7 @@ impl BlockBehaviour for CandleBlock {
 
     fn can_update_at(&self, args: CanUpdateAtArgs<'_>) -> bool {
         let b = BlockAccessor::get_block(args.world, args.position);
-        args.player.get_entity().pose.load() != EntityPose::Crouching
+        !args.player.get_entity().is_sneaking()
             && CandleLikeProperties::from_state_id(args.state_id).candles < 4
             && args.block.id == b.id
     }

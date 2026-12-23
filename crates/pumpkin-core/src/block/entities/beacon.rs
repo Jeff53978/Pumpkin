@@ -74,45 +74,49 @@ impl BeaconBlockEntity {
         self.mark_dirty();
     }
 
-    #[must_use]
-    pub const fn is_valid_primary_effect(effect_id: i32, levels: i32) -> bool {
-        match effect_id {
-            // Speed (1), Haste (3)
-            1 | 3 => levels >= 1,
-            // Resistance (11), Jump Boost (8)
-            11 | 8 => levels >= 2,
-            // Strength (5)
-            5 => levels >= 3,
-            _ => false,
-        }
+    /// Vanilla `BeaconBlockEntity.BEACON_EFFECTS`: the tier an effect unlocks at, by registry id.
+    fn effect_tier(effect_id: i32) -> Option<i32> {
+        let tiers = [
+            (&StatusEffect::SPEED, 1),
+            (&StatusEffect::HASTE, 1),
+            (&StatusEffect::RESISTANCE, 2),
+            (&StatusEffect::JUMP_BOOST, 2),
+            (&StatusEffect::STRENGTH, 3),
+            (&StatusEffect::REGENERATION, 4),
+        ];
+        tiers
+            .iter()
+            .find(|(effect, _)| i32::from(effect.id) == effect_id)
+            .map(|&(_, tier)| tier)
     }
 
     #[must_use]
-    pub const fn is_valid_secondary_effect(
-        primary_id: i32,
-        secondary_id: i32,
-        levels: i32,
-    ) -> bool {
-        if secondary_id <= 0 {
+    pub fn is_valid_primary_effect(effect_id: i32, levels: i32) -> bool {
+        Self::effect_tier(effect_id).is_some_and(|tier| tier <= 3 && tier <= levels)
+    }
+
+    #[must_use]
+    pub fn is_valid_secondary_effect(primary_id: i32, secondary_id: i32, levels: i32) -> bool {
+        if secondary_id < 0 {
             return true;
         }
         if levels < 4 {
             return false;
         }
-        // Regeneration (10) or identical to primary
-        secondary_id == 10 || secondary_id == primary_id
+        secondary_id == i32::from(StatusEffect::REGENERATION.id) || secondary_id == primary_id
     }
 
+    /// Ids are registry ids, `None` for no effect.
     #[must_use]
     pub fn validate_effects(primary: Option<i32>, secondary: Option<i32>, levels: i32) -> bool {
-        let primary_id = primary.unwrap_or(0);
-        let secondary_id = secondary.unwrap_or(0);
+        let primary_id = primary.unwrap_or(-1);
+        let secondary_id = secondary.unwrap_or(-1);
 
-        if primary_id > 0 && !Self::is_valid_primary_effect(primary_id, levels) {
+        if primary_id >= 0 && !Self::is_valid_primary_effect(primary_id, levels) {
             return false;
         }
 
-        if secondary_id > 0 && !Self::is_valid_secondary_effect(primary_id, secondary_id, levels) {
+        if secondary_id >= 0 && !Self::is_valid_secondary_effect(primary_id, secondary_id, levels) {
             return false;
         }
 
@@ -179,12 +183,14 @@ impl BeaconBlockEntity {
         let primary_id = self.primary_effect.load(Ordering::Relaxed);
         let secondary_id = self.secondary_effect.load(Ordering::Relaxed);
 
-        if primary_id <= 0 {
+        if primary_id < 0 {
             return;
         }
 
         let primary_effect = StatusEffect::from_id(primary_id as u16);
-        let secondary_effect = StatusEffect::from_id(secondary_id as u16);
+        let secondary_effect = u16::try_from(secondary_id)
+            .ok()
+            .and_then(StatusEffect::from_id);
 
         // Vanilla duration: (9 + levels * 2) * 20 ticks
         let duration_ticks = (9 + levels * 2) * 20;
@@ -421,6 +427,12 @@ impl BlockEntity for BeaconBlockEntity {
         ))
     }
 
+    fn to_property_delegate(
+        self: Arc<Self>,
+    ) -> Option<Arc<dyn crate::block::entities::PropertyDelegate>> {
+        Some(self)
+    }
+
     fn get_inventory(self: Arc<Self>) -> Option<Arc<dyn Inventory>> {
         Some(self)
     }
@@ -540,5 +552,23 @@ mod tests {
         assert_eq!(nbt.get_int("primary"), Some(1));
         assert_eq!(nbt.get_int("secondary"), Some(1));
         assert_eq!(nbt.get_bool("isMovable"), Some(false));
+    }
+}
+
+/// Vanilla `BeaconMenu` data: levels, then each effect as registry id + 1 with 0 for none.
+impl crate::block::entities::PropertyDelegate for BeaconBlockEntity {
+    fn get_property(&self, index: i32) -> i32 {
+        match index as usize {
+            Self::DATA_LEVELS => self.levels.load(Ordering::Relaxed),
+            Self::DATA_PRIMARY => self.primary_effect.load(Ordering::Relaxed).max(-1) + 1,
+            Self::DATA_SECONDARY => self.secondary_effect.load(Ordering::Relaxed).max(-1) + 1,
+            _ => 0,
+        }
+    }
+
+    fn set_property(&self, _index: i32, _value: i32) {}
+
+    fn get_properties_size(&self) -> i32 {
+        Self::NUM_DATA_VALUES as i32
     }
 }

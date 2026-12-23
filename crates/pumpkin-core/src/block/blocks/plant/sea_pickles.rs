@@ -5,7 +5,6 @@ use crate::block::{
     OnPlaceArgs, PathComputationType,
 };
 use crate::entity::EntityBase;
-use pumpkin_data::entity::EntityPose;
 use pumpkin_data::fluid::Fluid;
 use pumpkin_data::tag::Taggable;
 use pumpkin_data::{Block, BlockDirection, BlockState, BlockStateId, tag};
@@ -88,7 +87,7 @@ impl BlockBehaviour for SeaPickleBlock {
     }
 
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
-        if args.player.get_entity().pose.load() != EntityPose::Crouching
+        if !args.player.get_entity().is_sneaking()
             && let BlockIsReplacing::Itself(state_id) = args.replacing
         {
             let mut sea_pickle_prop = SeaPickleProperties::from_state_id(state_id);
@@ -108,7 +107,7 @@ impl BlockBehaviour for SeaPickleBlock {
     }
 
     fn can_update_at(&self, args: CanUpdateAtArgs<'_>) -> bool {
-        args.player.get_entity().pose.load() != EntityPose::Crouching
+        !args.player.get_entity().is_sneaking()
             && SeaPickleProperties::from_state_id(args.state_id).pickles < Self::MAX_PICKLES
     }
 
@@ -137,8 +136,10 @@ impl BlockBehaviour for SeaPickleBlock {
 
 impl PlantBlockBase for SeaPickleBlock {
     fn can_plant_on_top(&self, block_accessor: &dyn BlockAccessor, pos: &BlockPos) -> bool {
-        block_accessor
-            .get_block_state(pos)
-            .is_center_solid(BlockDirection::Up)
+        let support = block_accessor.get_block_state(pos);
+        support.is_side_solid(BlockDirection::Up)
+            || support
+                .get_block_collision_shapes()
+                .any(|shape| shape.min.y < 1.0 && shape.max.y >= 1.0)
     }
 }

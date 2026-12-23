@@ -103,6 +103,10 @@ impl BlockBehaviour for EnderChestBlock {
             .open_handled_screen(factory.as_ref(), Some(*args.position))
             .is_some()
         {
+            // Queues the lid event for this tick, like vanilla `startOpen`.
+            if let Some(chest) = args.world.get_block_entity(args.position) {
+                chest.tick(args.world);
+            }
             args.player.increment_stat(
                 pumpkin_data::statistic::StatisticCategory::Custom,
                 pumpkin_data::statistic::CustomStatistic::OpenEnderchest as i32,

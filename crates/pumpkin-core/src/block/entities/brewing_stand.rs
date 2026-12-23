@@ -6,17 +6,16 @@ use std::sync::{
 
 use crate::block::entities::PropertyDelegate;
 use pumpkin_data::block_properties::BlockProperties;
-use pumpkin_data::data_component_impl::BrewingFuelImpl;
+use pumpkin_data::data_component_impl::{BrewingFuelImpl, PotionContentsImpl};
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::potion::Potion;
 use pumpkin_data::potion_brewing::BREWING_RECIPES;
-use pumpkin_data::sound::{Sound, SoundCategory};
+use pumpkin_data::world::WorldEvent;
 use pumpkin_inventory::{Inventory, sync_read_items_from_nbt, sync_write_items_to_nbt};
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_protocol::codec::recipe::DynamicRecipe;
 use pumpkin_util::math::position::BlockPos;
-use pumpkin_util::math::vector3::Vector3;
 
 pub struct BrewingStandBlockEntity {
     pub position: BlockPos,
@@ -32,6 +31,16 @@ pub struct BrewingStandBlockEntity {
     pub last_potion_count: StdMutex<Option<[bool; 3]>>,
     pub ingredient_item: StdMutex<Option<&'static pumpkin_data::item::Item>>,
     pub metadata: super::ContainerMetadata,
+}
+
+/// Recipe outputs carry nothing but their potion (vanilla `BrewingRecipe.assemble`).
+const fn potion_contents(potion: &Potion) -> PotionContentsImpl {
+    PotionContentsImpl {
+        potion_id: Some(potion.id as i32),
+        custom_color: None,
+        custom_effects: Vec::new(),
+        custom_name: None,
+    }
 }
 
 impl BrewingStandBlockEntity {
@@ -58,6 +67,12 @@ impl BrewingStandBlockEntity {
             ingredient_item: StdMutex::new(None),
             metadata: super::ContainerMetadata::default(),
         }
+    }
+
+    /// Vanilla `Containers.dropItemStack` at the block's corner.
+    fn drop_remainder(&self, world: &Arc<crate::world::World>, remainder: ItemStack) {
+        let pos = self.position.0;
+        world.scatter_stack(pos.x.into(), pos.y.into(), pos.z.into(), remainder);
     }
 
     fn effective_brew_ticks(&self) -> i32 {
@@ -129,7 +144,7 @@ impl BrewingStandBlockEntity {
 
             let slot_item_id = slot.get_item().id;
             let potion_id = slot
-                .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
+                .get_data_component::<PotionContentsImpl>()
                 .and_then(|pc| pc.potion_id);
 
             // 1. Check data-driven BREWING_RECIPES from datapack
@@ -206,7 +221,7 @@ impl BrewingStandBlockEntity {
 
                 let slot_item_id = slot.get_item().id;
                 let potion_id = slot
-                    .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
+                    .get_data_component::<PotionContentsImpl>()
                     .and_then(|pc| pc.potion_id);
 
                 // 1. Try data-driven BREWING_RECIPES
@@ -217,17 +232,7 @@ impl BrewingStandBlockEntity {
                         && potion_id == Some(recipe.from_potion().id as i32)
                     {
                         let mut new_slot = ItemStack::new(1, recipe.to_item());
-                        let mut pc = slot
-                            .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
-                            .cloned()
-                            .unwrap_or_else(|| pumpkin_data::data_component_impl::PotionContentsImpl {
-                                potion_id: None,
-                                custom_color: None,
-                                custom_effects: Vec::new(),
-                                custom_name: None,
-                            });
-                        pc.potion_id = Some(recipe.to_potion().id as i32);
-                        new_slot.set_data_component(pc);
+                        new_slot.set_data_component(potion_contents(recipe.to_potion()));
                         *slot = new_slot;
                         item_brewed = true;
                         ingredient_used = true;
@@ -263,15 +268,6 @@ impl BrewingStandBlockEntity {
                                     .unwrap_or(&r.output_item),
                             ) {
                                 let mut new_slot = ItemStack::new(1, target_item);
-                                let mut pc = slot
-                                    .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
-                                    .cloned()
-                                    .unwrap_or_else(|| pumpkin_data::data_component_impl::PotionContentsImpl {
-                                        potion_id: None,
-                                        custom_color: None,
-                                        custom_effects: Vec::new(),
-                                        custom_name: None,
-                                    });
                                 if let Some(out_pot_name) = &r.output_potion
                                     && let Some(out_pot) = Potion::from_name(
                                         out_pot_name
@@ -279,9 +275,8 @@ impl BrewingStandBlockEntity {
                                             .unwrap_or(out_pot_name),
                                     )
                                 {
-                                    pc.potion_id = Some(out_pot.id as i32);
+                                    new_slot.set_data_component(potion_contents(out_pot));
                                 }
-                                new_slot.set_data_component(pc);
                                 *slot = new_slot;
                                 ingredient_used = true;
                                 break;
@@ -306,59 +301,54 @@ impl BrewingStandBlockEntity {
         }
 
         if let Some(remainder) = dropped_remainder {
-            world.drop_stack(&self.position, remainder);
+            self.drop_remainder(world, remainder);
         }
 
         if !ingredient_used {
             return;
         }
 
-        // Check if remaining ingredient matches or clear it
-        if let Ok(items) = self.items.read() {
-            let remaining = &items[3];
-            if remaining.is_empty()
-                || !self
-                    .ingredient_item
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_some_and(|stored| remaining.get_item().id == stored.id)
-            {
-                *self
-                    .ingredient_item
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            }
-        }
-
-        // Check if we can immediately start the next brew
-        if let Ok(items) = self.items.read() {
-            let ingredient = items[3].clone();
-            drop(items);
-            if self.fuel.load(Ordering::Relaxed) > 0 && self.is_brewable(&ingredient, world) {
-                let next_ticks = self.effective_brew_ticks();
-                self.fuel.fetch_sub(1, Ordering::Relaxed);
-                self.brew_time.store(next_ticks, Ordering::Relaxed);
-                self.total_brew_time.store(next_ticks, Ordering::Relaxed);
-                *self
-                    .ingredient_item
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(ingredient.get_item());
-            } else {
-                self.brew_time.store(0, Ordering::Relaxed);
-            }
-        }
-
-        // Play sound at the center of the block
-        let pos = Vector3::new(
-            self.position.0.x as f64 + 0.5,
-            self.position.0.y as f64 + 0.5,
-            self.position.0.z as f64 + 0.5,
-        );
-        world.play_sound(Sound::BlockBrewingStandBrew, SoundCategory::Blocks, &pos);
+        world.sync_world_event(WorldEvent::SoundBrewingStandBrew, self.position, 0);
 
         // Mark dirty to trigger update
         self.mark_dirty();
+    }
+
+    fn start_brewing(&self, world: &Arc<crate::world::World>, ingredient: &ItemStack) {
+        let default_ticks = self.effective_brew_ticks();
+        let brew_time = if let Some(server) = world.server.upgrade() {
+            let mut start_event =
+                crate::plugin::api::events::block::brewing_start::BrewingStartEvent::new(
+                    self.position,
+                    world.clone(),
+                    default_ticks,
+                );
+            start_event = server.plugin_manager.fire_blocking(&server, start_event);
+            if start_event.cancelled {
+                return;
+            }
+            start_event.brewing_time
+        } else {
+            default_ticks
+        };
+
+        self.fuel.fetch_sub(1, Ordering::Relaxed);
+        self.brew_time.store(brew_time, Ordering::Relaxed);
+        self.total_brew_time.store(brew_time, Ordering::Relaxed);
+        *self
+            .ingredient_item
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ingredient.get_item());
+        self.mark_timer_dirty();
+    }
+
+    /// Which bottle slots hold an item (vanilla `getPotionBits`).
+    fn get_potion_bits(&self) -> [bool; 3] {
+        let items = self
+            .items
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::array::from_fn(|slot| !items[slot].is_empty())
     }
 
     fn try_refill_fuel(&self, world: &Arc<crate::world::World>) -> bool {
@@ -425,7 +415,7 @@ impl BrewingStandBlockEntity {
         };
 
         if let Some(remainder) = dropped_remainder {
-            world.drop_stack(&self.position, remainder);
+            self.drop_remainder(world, remainder);
         }
 
         refilled
@@ -628,18 +618,9 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         sync_read_items_from_nbt(nbt, items);
 
-        // If there's an ingredient in slot 3, remember its base item for matching
-        let ingredient_item = (!items[3].is_empty()).then(|| items[3].get_item());
-
-        // Recompute last_potion_count so visuals are correct after load
-        let mut current: [bool; 3] = [false; 3];
-        for (i, slot) in items.iter().take(3).enumerate() {
-            current[i] = !slot.is_empty()
-                && (slot
-                    .get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>()
-                    .is_some()
-                    || slot.get_item().id == pumpkin_data::item::Item::GLASS_BOTTLE.id);
-        }
+        let ingredient_item = (entity.brew_time.load(Ordering::Relaxed) > 0
+            && !items[3].is_empty())
+        .then(|| items[3].get_item());
 
         if let Some(item) = ingredient_item {
             *entity
@@ -647,11 +628,6 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(item);
         }
-
-        *entity
-            .last_potion_count
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(current);
 
         entity
     }
@@ -768,12 +744,7 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
         // Refill fuel counter from fuel item if needed
         let fuel_refilled = self.try_refill_fuel(world);
 
-        // Get current ingredient and check brewing state
-        let Ok(items) = self.items.try_read() else {
-            return;
-        };
-        let ingredient = items[3].clone();
-        drop(items);
+        let ingredient = pumpkin_inventory::Inventory::get_stack(self, 3);
         let brewable = self.is_brewable(&ingredient, world);
         let is_brewing = self.brew_time.load(Ordering::Relaxed) > 0;
 
@@ -795,46 +766,13 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
                 self.mark_timer_dirty();
             }
         } else if brewable && self.fuel.load(Ordering::Relaxed) > 0 {
-            let default_ticks = self.effective_brew_ticks();
-            let brew_time = if let Some(server) = world.server.upgrade() {
-                let mut start_event =
-                    crate::plugin::api::events::block::brewing_start::BrewingStartEvent::new(
-                        self.position,
-                        world.clone(),
-                        default_ticks,
-                    );
-                start_event = server.plugin_manager.fire_blocking(&server, start_event);
-                if start_event.cancelled {
-                    return;
-                }
-                start_event.brewing_time
-            } else {
-                default_ticks
-            };
-
-            // Start new brewing cycle
-            self.fuel.fetch_sub(1, Ordering::Relaxed);
-            self.brew_time.store(brew_time, Ordering::Relaxed);
-            self.total_brew_time.store(brew_time, Ordering::Relaxed);
-            *self
-                .ingredient_item
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ingredient.get_item());
-            self.mark_timer_dirty();
+            self.start_brewing(world, &ingredient);
         } else if fuel_refilled {
             // Mark dirty if fuel was refilled to update fuel indicator
             self.mark_timer_dirty();
         }
 
-        // Ensure clients are notified when potion slot contents (and their data) change.
-        // Compute current presence bits for the three bottle slots
-        let mut current: [bool; 3] = [false; 3];
-        if let Ok(items_guard) = self.items.try_read() {
-            for (i, slot) in items_guard.iter().take(3).enumerate() {
-                // Consider a potion slot "present" when it has an item and a PotionContents component or is a glass bottle
-                current[i] = !slot.is_empty() && (slot.get_data_component::<pumpkin_data::data_component_impl::PotionContentsImpl>().is_some() || slot.get_item().id == Item::GLASS_BOTTLE.id);
-            }
-        }
+        let current = self.get_potion_bits();
 
         // If potion presence changed, update block state so clients see the new bottles.
         // `last_potion_count` is only recorded once the state is actually written below, so a
@@ -867,7 +805,7 @@ impl crate::block::entities::BlockEntity for BrewingStandBlockEntity {
                 world.set_block_state(
                     &self.position,
                     props.to_state_id(block),
-                    crate::world::BlockFlags::NOTIFY_ALL,
+                    crate::world::BlockFlags::NOTIFY_LISTENERS,
                 );
 
                 *self

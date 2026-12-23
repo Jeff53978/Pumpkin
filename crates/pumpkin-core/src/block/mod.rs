@@ -23,6 +23,7 @@ use crate::server::Server;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::block_rotation::{Mirror, Rotation};
 use pumpkin_data::data_component_impl::EquipmentSlot;
+use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_inventory::screen_handler::ScreenHandlerFactory;
 use pumpkin_protocol::java::server::play::SUseItemOn;
@@ -43,6 +44,14 @@ pub trait BlockMetadata {
 
 pub trait FluidMetadata {
     fn ids() -> Box<[u16]>;
+}
+
+/// Vanilla `Block.asItem`, or `None` for blocks without an item.
+#[must_use]
+pub fn block_item(block: &Block) -> Option<&'static Item> {
+    (block.item_id != 0)
+        .then(|| Item::from_id(block.item_id))
+        .flatten()
 }
 
 pub trait BlockBehaviour: Send + Sync {
@@ -104,6 +113,11 @@ pub trait BlockBehaviour: Send + Sync {
     /// getPlacementState in source code
     fn on_place(&self, args: OnPlaceArgs<'_>) -> BlockStateId {
         args.block.default_state.id
+    }
+
+    /// Vanilla `getCloneItemStack`: the item pick block gives for this block.
+    fn get_clone_item(&self, block: &Block) -> Option<&'static Item> {
+        block_item(block)
     }
 
     fn random_tick(&self, _args: RandomTickArgs<'_>) {}
@@ -623,24 +637,32 @@ pub(crate) fn drop_rolled_loot(
             .is_some_and(|e| tool.get_enchantment_level(e) > 0)
     });
 
-    if experience
-        && !has_silk_touch
-        && let Some(experience) = &block.experience
-    {
-        let mut random = RandomGenerator::Xoroshiro(Xoroshiro::from_seed(get_seed()));
-        let amount = experience.experience.get(&mut random);
-        if amount > 0 {
-            let mut event = crate::plugin::block::block_exp::BlockExpEvent {
-                block_pos: *pos,
-                world: world.clone(),
-                exp: amount,
-            };
-            if let Some(server) = world.server.upgrade() {
-                event = server.plugin_manager.fire_blocking(&server, event);
-            }
-            if event.exp > 0 {
-                ExperienceOrbEntity::spawn(world, pos.to_f64(), event.exp as u32);
-            }
+    if experience && !has_silk_touch {
+        try_drop_experience(world, block, pos);
+    }
+}
+
+/// Vanilla `Block.tryDropExperience`, for a tool that doesn't change the amount.
+pub(crate) fn try_drop_experience(world: &Arc<World>, block: &Block, pos: &BlockPos) {
+    let Some(experience) = &block.experience else {
+        return;
+    };
+    if !world.level_info.load().game_rules.block_drops {
+        return;
+    }
+    let mut random = RandomGenerator::Xoroshiro(Xoroshiro::from_seed(get_seed()));
+    let amount = experience.experience.get(&mut random);
+    if amount > 0 {
+        let mut event = crate::plugin::block::block_exp::BlockExpEvent {
+            block_pos: *pos,
+            world: world.clone(),
+            exp: amount,
+        };
+        if let Some(server) = world.server.upgrade() {
+            event = server.plugin_manager.fire_blocking(&server, event);
+        }
+        if event.exp > 0 {
+            ExperienceOrbEntity::spawn(world, pos.to_centered_f64(), event.exp as u32);
         }
     }
 }
