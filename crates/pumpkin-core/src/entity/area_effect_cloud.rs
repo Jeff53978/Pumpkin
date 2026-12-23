@@ -363,7 +363,7 @@ impl EntityBase for AreaEffectCloudEntity {
                 .unwrap_or(1.0),
         );
         let mut stack = ItemStack::new(
-            0,
+            1,
             if dragon.is_some() {
                 &Item::DRAGON_BREATH
             } else {

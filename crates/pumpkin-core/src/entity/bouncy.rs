@@ -125,7 +125,7 @@ pub fn restitute_movement_after_collisions(
             base.fall_distance.load(),
         );
         base.emit_own_game_event(entity, GameEvent::Bounce);
-        base.velocity_dirty.store(true, Ordering::Relaxed);
+        base.sync_position.store(true, Ordering::Relaxed);
     }
 
     // Vanilla `setDeltaMovement` drops a non-finite vector. A piston pushing a bouncy entity

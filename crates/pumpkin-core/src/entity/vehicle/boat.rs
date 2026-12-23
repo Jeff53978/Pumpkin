@@ -651,6 +651,11 @@ impl EntityBase for BoatEntity {
         self.vehicle.entity.is_alive()
     }
 
+    fn get_pick_result(&self) -> Option<ItemStack> {
+        Item::from_registry_key(self.vehicle.entity.entity_type.resource_name)
+            .map(|item| ItemStack::new(1, item))
+    }
+
     fn is_collidable(&self, _entity: Option<&dyn EntityBase>) -> bool {
         true
     }

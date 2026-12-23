@@ -172,7 +172,7 @@ impl BreedGoal {
             && let Ok(experience) = u32::try_from(experience)
             && experience > 0
         {
-            ExperienceOrbEntity::spawn(&world_full, parent_pos, experience);
+            ExperienceOrbEntity::spawn_single(&world_full, parent_pos, experience);
         }
     }
 }

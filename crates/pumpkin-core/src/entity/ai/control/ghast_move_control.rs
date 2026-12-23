@@ -135,7 +135,12 @@ impl GhastMoveControl {
     }
 }
 
-fn box_collided_along_vector(bb: &BoundingBox, vector: Vector3<f64>, shape: &BoundingBox) -> bool {
+/// Vanilla `AABB.collidedAlongVector` for one shape.
+pub(crate) fn box_collided_along_vector(
+    bb: &BoundingBox,
+    vector: Vector3<f64>,
+    shape: &BoundingBox,
+) -> bool {
     let from = bb.get_center();
     let to = from + vector;
     let size_x = bb.max.x - bb.min.x;

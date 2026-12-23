@@ -670,6 +670,8 @@ pub struct EntityPredicate {
     pub looking_at: Option<TagOrIdMatcher>,
     pub feet_item: Option<TagOrIdMatcher>,
     pub safe_armor_disallowed: Option<bool>,
+    /// The variant component the entity must have, like `minecraft:wolf/variant`, and its value.
+    pub variant: Option<(String, String)>,
     /// The terms of a condition list, all of which must match as well.
     pub all_of: Vec<Self>,
     /// The terms of an `any_of` condition, at least one of which must match as well.
@@ -735,6 +737,23 @@ impl EntityPredicate {
     pub fn disallows_safe_armor(&self) -> bool {
         self.safe_armor_disallowed == Some(true)
             || self.all_of.iter().any(Self::disallows_safe_armor)
+    }
+
+    /// Whether an entity of this type and variant has the variant asked for, if any.
+    #[must_use]
+    pub fn matches_variant(&self, entity_type: &str, variant: Option<&str>) -> bool {
+        self.variant.as_ref().is_none_or(|(component, value)| {
+            component.strip_suffix("/variant") == Some(entity_type)
+                && variant == Some(value.as_str())
+        }) && self
+            .all_of
+            .iter()
+            .all(|term| term.matches_variant(entity_type, variant))
+            && self.any_of.as_ref().is_none_or(|terms| {
+                terms
+                    .iter()
+                    .any(|term| term.matches_variant(entity_type, variant))
+            })
     }
 
     /// The vehicle and passenger conditions of `started_riding`, including every term in `all_of`.
@@ -1037,6 +1056,17 @@ impl EntityPredicate {
             .and_then(|f| f.get("items"))
             .and_then(TagOrIdMatcher::from_value);
 
+        let variant = map
+            .get("minecraft:components")
+            .or_else(|| map.get("components"))
+            .and_then(Value::as_object)
+            .and_then(|components| {
+                components
+                    .iter()
+                    .find(|(component, _)| component.ends_with("/variant"))
+            })
+            .and_then(|(component, value)| Some((component.clone(), value.as_str()?.to_string())));
+
         let val_str = val.to_string();
         let safe_armor_disallowed = (val_str.contains("piglin_safe_armor")
             && (val_str.contains("inverted") || val_str.contains("minecraft:inverted")))
@@ -1054,6 +1084,7 @@ impl EntityPredicate {
             looking_at,
             feet_item,
             safe_armor_disallowed,
+            variant,
             all_of: Vec::new(),
             any_of: None,
         }
@@ -2335,6 +2366,9 @@ fn from_entity_condition(e: &pumpkin_data::advancement_data::EntityCondition) ->
         looking_at,
         feet_item,
         safe_armor_disallowed: e.safe_armor_disallowed,
+        variant: e
+            .variant
+            .map(|(component, value)| (component.to_string(), value.to_string())),
         all_of: Vec::new(),
         any_of: None,
     }

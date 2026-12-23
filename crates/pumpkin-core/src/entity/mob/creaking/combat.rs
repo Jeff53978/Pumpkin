@@ -3,7 +3,6 @@ use std::sync::{Arc, atomic::Ordering::Relaxed};
 use pumpkin_data::Block;
 use pumpkin_data::block_properties::{CreakingHeartLikeProperties, CreakingHeartState};
 use pumpkin_data::damage::DamageType;
-use pumpkin_data::entity::EntityType;
 use pumpkin_data::entity_status::EntityStatus;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::sound::Sound;
@@ -16,7 +15,6 @@ use pumpkin_protocol::{
     codec::var_int::VarInt,
 };
 use pumpkin_util::math::vector3::Vector3;
-use uuid::Uuid;
 
 use super::{
     ATTACK_ANIMATION_DURATION, CreakingEntity, INVULNERABILITY_ANIMATION_DURATION,
@@ -24,35 +22,17 @@ use super::{
 };
 use crate::block::entities::creaking_heart::CreakingHeartBlockEntity;
 use crate::entity::custom_sound::CustomSound;
-use crate::entity::{EntityBase, living::LivingEntity, mob::Mob};
+use crate::entity::{
+    EntityBase,
+    living::{LivingEntity, PlayerDamageCredit},
+    mob::Mob,
+};
 use crate::world::{BlockEntityLookup, World};
 
 // Reserve the hit during plugin callbacks without starting the animation timer.
 const DAMAGE_IN_PROGRESS: i32 = -1;
 
-#[derive(Clone, Copy)]
-enum PlayerDamageCredit {
-    Retain,
-    Replace(Option<Uuid>),
-}
-
 impl PlayerDamageCredit {
-    fn from_attacker(attacker: Option<&dyn EntityBase>) -> Self {
-        let Some(attacker) = attacker else {
-            return Self::Retain;
-        };
-        if let Some(player) = attacker.get_player() {
-            return Self::Replace(Some(player.gameprofile.id));
-        }
-        if attacker.get_entity().entity_type == &EntityType::WOLF
-            && let Some(wolf) = attacker.get_mob().and_then(Mob::as_tamable)
-            && wolf.is_tame()
-        {
-            return Self::Replace(wolf.get_owner());
-        }
-        Self::Retain
-    }
-
     fn resolves_to_player(&self, living: &LivingEntity) -> bool {
         let player = match *self {
             Self::Retain => living.last_hurt_by_player.load(),
@@ -196,9 +176,7 @@ impl CreakingEntity {
     ) {
         let living = &self.mob_entity.living_entity;
         living.resolve_mob_responsible_for_damage(damage_type, attacker);
-        if let PlayerDamageCredit::Replace(player) = credit {
-            living.set_last_hurt_by_player(player);
-        }
+        living.credit_player_damage(credit);
     }
 
     pub fn start_teardown(
@@ -281,6 +259,7 @@ impl CustomSound for CreakingEntity {
 
 #[cfg(test)]
 mod tests {
+    use pumpkin_data::entity::EntityType;
     use pumpkin_nbt::compound::NbtCompound;
     use pumpkin_util::math::position::BlockPos;
 

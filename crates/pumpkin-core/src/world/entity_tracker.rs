@@ -27,9 +27,10 @@ use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::codec::var_long::VarLong;
 use pumpkin_protocol::codec::{var_uint::VarUInt, var_ulong::VarULong};
 use pumpkin_protocol::java::client::play::{
-    CEntityPositionSync, CEntityVelocity, CHeadRot, CMoveMinecartAlongTrack, CProjectilePower,
+    CEntityPositionSync, CEntityPositionSyncSteps, CEntityVelocity, CHeadRot,
+    CMoveEntityPosRotSteps, CMoveEntityPosSteps, CMoveMinecartAlongTrack, CProjectilePower,
     CRemoveEntities, CSetEntityMetadata, CSetEquipment, CSetPassengers, CUpdateEntityPos,
-    CUpdateEntityPosRot, CUpdateEntityRot, Metadata, MinecartStep,
+    CUpdateEntityPosRot, CUpdateEntityRot, DeltaStep, Metadata, MinecartStep, PositionStep,
 };
 use pumpkin_protocol::ser::NetworkReadExt;
 use pumpkin_protocol::serial::{PacketRead, PacketWrite};
@@ -43,6 +44,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use uuid::Uuid;
 
+use crate::entity::attributes::pairing_attribute_packets;
 use crate::entity::decoration::item_frame::ItemFrameEntity;
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase};
@@ -57,6 +59,77 @@ const ITEM_FRAME_MAP_UPDATE_INTERVAL: u32 = 10;
 /// Vanilla `VecDeltaCodec.encode`: Java `Math.round` on the 1/4096
 fn encode_pos(value: f64) -> i64 {
     (value * 4096.0 + 0.5).floor() as i64
+}
+
+/// Vanilla `VecDeltaCodec.tryEncode`: `None` when a delta does not fit in a short.
+fn encode_delta(base: Vector3<f64>, pos: Vector3<f64>) -> Option<Vector3<i16>> {
+    Some(Vector3::new(
+        i16::try_from(encode_pos(pos.x) - encode_pos(base.x)).ok()?,
+        i16::try_from(encode_pos(pos.y) - encode_pos(base.y)).ok()?,
+        i16::try_from(encode_pos(pos.z) - encode_pos(base.z)).ok()?,
+    ))
+}
+
+/// Vanilla `VecDelta.Stepped.tryEncode`: each delta starts at the previous step.
+fn encode_steps(mut base: Vector3<f64>, path: &[PositionStep]) -> Option<Vec<DeltaStep>> {
+    path.iter()
+        .map(|&PositionStep(pos, ticks)| {
+            let delta = encode_delta(base, pos)?;
+            base = pos;
+            Some(DeltaStep(delta, ticks))
+        })
+        .collect()
+}
+
+/// Vanilla `SteppedInterpolationTracker`: where a living entity was since its last update.
+/// Clients play a move back over the ticks given here. Without them they count every update as
+/// a full update interval, so early updates pile up and play late.
+struct StepTracker {
+    steps: Vec<PositionStep>,
+    ticks_since_last_step: i32,
+}
+
+impl StepTracker {
+    const fn new() -> Self {
+        Self {
+            steps: Vec::new(),
+            ticks_since_last_step: -1,
+        }
+    }
+
+    /// Vanilla `updateTracking`, every tracker tick.
+    fn update(&mut self, entity: &Entity, pos: Vector3<f64>) {
+        let predicted = entity.predicted_delta.swap(Vector3::default());
+        if predicted.length_squared() > f64::from(1.0e-5f32) {
+            for step in &mut self.steps {
+                step.0 += predicted;
+            }
+        }
+        self.ticks_since_last_step += 1;
+        if entity.sync_position.swap(false, Relaxed) {
+            self.add_step(pos);
+        }
+    }
+
+    fn add_step(&mut self, pos: Vector3<f64>) {
+        if self.ticks_since_last_step > 0 {
+            self.steps
+                .push(PositionStep(pos, VarInt(self.ticks_since_last_step)));
+            self.ticks_since_last_step = 0;
+        }
+    }
+
+    /// Vanilla `getPositionPath` and `clear`. No steps is a linear path.
+    fn take_path(&mut self, pos: Vector3<f64>) -> Vec<PositionStep> {
+        self.add_step(pos);
+        self.ticks_since_last_step = 0;
+        std::mem::take(&mut self.steps)
+    }
+
+    fn clear(&mut self) {
+        self.steps.clear();
+        self.ticks_since_last_step = 0;
+    }
 }
 
 /// Vanilla `ServerEntity.sendChanges` packet choice.
@@ -282,6 +355,8 @@ pub struct TrackedEntity {
     teleport_delay: AtomicU32,
     was_on_ground: AtomicBool,
     was_riding: AtomicBool,
+    /// Only for living entities, the others move linearly.
+    step_tracker: Option<Mutex<StepTracker>>,
     bedrock_pos: AtomicCell<Vector3<f64>>,
     /// Packed pitch, yaw, head yaw.
     bedrock_rot: AtomicCell<[u8; 3]>,
@@ -312,6 +387,10 @@ impl TrackedEntity {
         base.last_sent_yaw.store(rot[1], Relaxed);
         base.last_sent_head_yaw.store(rot[2], Relaxed);
         let last_section_pos = chunk_section_from_pos(&base.block_pos.load());
+        let step_tracker = entity
+            .get_living_entity()
+            .is_some()
+            .then(|| Mutex::new(StepTracker::new()));
         Self {
             entity,
             entity_id,
@@ -327,6 +406,7 @@ impl TrackedEntity {
             teleport_delay: AtomicU32::new(0),
             was_on_ground: AtomicBool::new(on_ground),
             was_riding: AtomicBool::new(false),
+            step_tracker,
             bedrock_pos: AtomicCell::new(bedrock_pos),
             bedrock_rot: AtomicCell::new(rot),
         }
@@ -354,22 +434,33 @@ impl TrackedEntity {
             .contains_key(uuid)
     }
 
+    fn lock_steps(&self) -> Option<std::sync::MutexGuard<'_, StepTracker>> {
+        self.step_tracker
+            .as_ref()
+            .map(|steps| steps.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Vanilla `ServerEntity.sendChanges`. Non-player entities only.
     pub fn send_changes(&self, world: &World) {
         let entity = self.entity.get_entity();
         self.send_bedrock_move(entity, world);
-        let tick = self.tick_count.fetch_add(1, Relaxed);
+        let mut tick = self.tick_count.load(Relaxed);
         if tick.is_multiple_of(ITEM_FRAME_MAP_UPDATE_INTERVAL)
             && let Some(frame) = self.entity.cast_any().downcast_ref::<ItemFrameEntity>()
         {
             frame.send_map_data(world);
         }
+        let interval = self.update_interval.max(1);
+        let pos = self.entity.tracking_position();
+        if let Some(mut steps) = self.lock_steps() {
+            steps.update(entity, pos);
+        }
+        // Vanilla `UpdateInterval.nextInterval`. Living entities recorded a step instead.
+        if entity.sync_position.swap(false, Relaxed) {
+            tick = (tick / interval).saturating_add(1).saturating_mul(interval);
+        }
         let needs_sync = entity.velocity_dirty.swap(false, Ordering::SeqCst);
-        // Head yaw stays live every tick, only position/rotation sync is throttled.
-        if tick.is_multiple_of(self.update_interval.max(1))
-            || needs_sync
-            || entity.synched_data.is_dirty()
-        {
+        if tick.is_multiple_of(interval) || needs_sync || entity.synched_data.is_dirty() {
             let yaw = pack_degrees(entity.yaw.load());
             let pitch = pack_degrees(entity.pitch.load());
             let rot_changed = yaw != entity.last_sent_yaw.load(Relaxed)
@@ -377,11 +468,14 @@ impl TrackedEntity {
 
             if self.entity.is_passenger() {
                 if rot_changed {
-                    self.send_move(entity, MoveSync::Rot, yaw, pitch, world);
+                    self.send_move(entity, MoveSync::Rot, &[], false, yaw, pitch, world);
                     entity.last_sent_yaw.store(yaw, Relaxed);
                     entity.last_sent_pitch.store(pitch, Relaxed);
                 }
-                entity.last_sent_pos.store(self.entity.tracking_position());
+                if let Some(mut steps) = self.lock_steps() {
+                    steps.clear();
+                }
+                entity.last_sent_pos.store(pos);
                 entity.send_dirty_entity_data();
                 self.was_riding.store(true, Relaxed);
             } else if let Some(steps) = self.entity.minecart_lerp_steps() {
@@ -389,13 +483,16 @@ impl TrackedEntity {
                 entity.last_sent_yaw.store(yaw, Relaxed);
                 entity.last_sent_pitch.store(pitch, Relaxed);
             } else {
-                let pos = self.entity.tracking_position();
+                let path = self
+                    .lock_steps()
+                    .map(|mut steps| steps.take_path(pos))
+                    .unwrap_or_default();
                 let sync = self.pick_move(entity, pos, tick, rot_changed);
                 if needs_sync || self.track_deltas || entity.is_fall_flying() {
                     self.send_motion(entity, world, self.entity.projectile_acceleration_power());
                 }
                 if let Some(sync) = sync {
-                    self.send_move(entity, sync, yaw, pitch, world);
+                    self.send_move(entity, sync, &path, needs_sync, yaw, pitch, world);
                 }
                 entity.send_dirty_entity_data();
                 if let Some(sync) = sync {
@@ -409,20 +506,24 @@ impl TrackedEntity {
                 }
                 self.was_riding.store(false, Relaxed);
             }
+
+            // Bedrock watchers of this entity get head yaw from `send_bedrock_move`
+            // (`MoveActorDelta` HAS_HEAD_YAW), not from this packet.
+            let head_yaw = pack_degrees(entity.head_yaw.load());
+            if head_yaw != entity.last_sent_head_yaw.load(Relaxed) {
+                self.send_to_tracking_players(
+                    &CHeadRot::new(VarInt(self.entity_id), head_yaw),
+                    world,
+                );
+                entity.last_sent_head_yaw.store(head_yaw, Relaxed);
+            }
         }
+        self.tick_count.store(tick.wrapping_add(1), Relaxed);
 
         // Vanilla `ServerEntity.sendChanges`: after the needsSync block, `syncVelocity`
         // (`hurtMarked`) sends motion to tracking players (and self, for players).
         if entity.sync_velocity.swap(false, Ordering::SeqCst) {
             self.send_motion(entity, world, None);
-        }
-
-        // Java `CHeadRot` is per-tick. Bedrock watchers of this entity get head yaw from
-        // `send_bedrock_move` (`MoveActorDelta` HAS_HEAD_YAW), not from this packet.
-        let head_yaw = pack_degrees(entity.head_yaw.load());
-        if head_yaw != entity.last_sent_head_yaw.load(Relaxed) {
-            self.send_to_tracking_players(&CHeadRot::new(VarInt(self.entity_id), head_yaw), world);
-            entity.last_sent_head_yaw.store(head_yaw, Relaxed);
         }
     }
 
@@ -437,14 +538,7 @@ impl TrackedEntity {
         let base = entity.last_sent_pos.load();
         let send_pos = (pos - base).length_squared() >= f64::from(7.629_394_5e-6f32)
             || tick.is_multiple_of(60);
-        let delta = match (
-            i16::try_from(encode_pos(pos.x) - encode_pos(base.x)),
-            i16::try_from(encode_pos(pos.y) - encode_pos(base.y)),
-            i16::try_from(encode_pos(pos.z) - encode_pos(base.z)),
-        ) {
-            (Ok(x), Ok(y), Ok(z)) => Some(Vector3::new(x, y, z)),
-            _ => None,
-        };
+        let delta = encode_delta(base, pos);
         let on_ground = entity.on_ground.load(Relaxed);
         let is_arrow = [
             &EntityType::ARROW,
@@ -573,11 +667,36 @@ impl TrackedEntity {
         );
     }
 
-    /// Java only -> Bedrock uses [`Self::send_bedrock_move`].
-    fn send_move(&self, entity: &Entity, sync: MoveSync, yaw: u8, pitch: u8, world: &World) {
+    /// Java only -> Bedrock uses [`Self::send_bedrock_move`]. An empty `path` is linear.
+    #[expect(clippy::too_many_arguments)]
+    fn send_move(
+        &self,
+        entity: &Entity,
+        sync: MoveSync,
+        path: &[PositionStep],
+        start_immediately: bool,
+        yaw: u8,
+        pitch: u8,
+        world: &World,
+    ) {
         let on_ground = entity.on_ground.load(Relaxed);
         let id = VarInt(self.entity_id);
+        let steps = encode_steps(entity.last_sent_pos.load(), path);
+        let sync = if steps.is_none() && sync.sends_position() {
+            MoveSync::Absolute
+        } else {
+            sync
+        };
+        let steps = steps.unwrap_or_default();
         match sync {
+            MoveSync::Pos(_) if !steps.is_empty() => self.send_to_tracking_players(
+                &CMoveEntityPosSteps(id, &steps, start_immediately, on_ground),
+                world,
+            ),
+            MoveSync::PosRot(_) if !steps.is_empty() => self.send_to_tracking_players(
+                &CMoveEntityPosRotSteps(id, &steps, start_immediately, yaw, pitch, on_ground),
+                world,
+            ),
             MoveSync::Pos(delta) => {
                 self.send_to_tracking_players(&CUpdateEntityPos::new(id, delta, on_ground), world);
             }
@@ -593,21 +712,35 @@ impl TrackedEntity {
             ),
             MoveSync::Absolute => {
                 let head_yaw = entity.head_yaw.load();
-                self.send_to_tracking_players(
-                    &CEntityPositionSync::new(
-                        id,
-                        self.entity.tracking_position(),
-                        entity.velocity.load(),
-                        entity.yaw.load(),
-                        entity.pitch.load(),
-                        head_yaw,
-                        on_ground,
-                    ),
-                    world,
-                );
-                entity
-                    .last_sent_head_yaw
-                    .store(pack_degrees(head_yaw), Relaxed);
+                if path.is_empty() {
+                    self.send_to_tracking_players(
+                        &CEntityPositionSync::new(
+                            id,
+                            self.entity.tracking_position(),
+                            entity.velocity.load(),
+                            entity.yaw.load(),
+                            entity.pitch.load(),
+                            head_yaw,
+                            on_ground,
+                        ),
+                        world,
+                    );
+                } else {
+                    self.send_to_tracking_players(
+                        &CEntityPositionSyncSteps(
+                            id,
+                            path,
+                            start_immediately,
+                            entity.yaw.load(),
+                            entity.pitch.load(),
+                            head_yaw,
+                            on_ground,
+                        ),
+                        world,
+                    );
+                }
+                // 26.3 clients get no head yaw from this packet, so `last_sent_head_yaw` stays
+                // and `CHeadRot` still goes out.
             }
         }
     }
@@ -1084,6 +1217,11 @@ impl TrackedEntity {
                     let Some(_viewer) = lock_if_current() else {
                         return;
                     };
+                    if let (Some(attributes), _) = pairing_attribute_packets(living)
+                        && let Ok(data) = client.serialize_packet(&attributes)
+                    {
+                        self.enqueue_java_pairing(client, viewer, data, None);
+                    }
                     if let Ok(gear) = living.entity_equipment.try_lock() {
                         let equipment: Vec<_> = gear
                             .equipment
@@ -1120,6 +1258,11 @@ impl TrackedEntity {
                     }
                 }
                 ClientPlatform::Bedrock(client) => {
+                    if let (_, Some(attributes)) = pairing_attribute_packets(living)
+                        && let Ok(data) = client.serialize_packet(&attributes)
+                    {
+                        enqueue(data);
+                    }
                     self.send_bedrock_equipment(viewer, client, living);
                     self.send_bedrock_effects(viewer, client, living);
                 }

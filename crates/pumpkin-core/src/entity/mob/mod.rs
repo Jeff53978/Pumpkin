@@ -3641,6 +3641,10 @@ pub trait Mob: EntityBase + Send + Sync {
     }
 
     fn mob_set_variant_name(&self, _name: &str) {}
+    /// The id of the variant component, for the species whose variant is a registry entry.
+    fn mob_variant_name(&self) -> Option<String> {
+        None
+    }
     fn mob_apply_implicit_component(
         &self,
         _component: pumpkin_data::data_component::DataComponent,

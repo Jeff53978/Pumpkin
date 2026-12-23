@@ -5,9 +5,10 @@ use crate::block::entities::piston::PistonBlockEntity;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::translation;
 use pumpkin_protocol::bedrock::client::CMovePlayer;
+use pumpkin_protocol::codec::var_int::VarInt;
 use pumpkin_protocol::java::client::play::{
-    CEntityPositionSync, CHeadRot, CPlayerPosition, CSetCamera, CUpdateEntityPos,
-    CUpdateEntityPosRot, CUpdateEntityRot,
+    CEntityPositionSync, CHeadRot, CMoveEntityPosRotSteps, CMoveEntityPosSteps, CPlayerPosition,
+    CSetCamera, CUpdateEntityRot, DeltaStep,
 };
 use pumpkin_protocol::java::server::play::SPlayerInput;
 use pumpkin_util::GameMode;
@@ -241,7 +242,7 @@ impl Player {
             return ClientMoveOutcome::Applied;
         }
 
-        if self.sleeping_since.load().is_some()
+        if self.is_sleeping()
             && let Some(pos) = target
             && (pos - last_pos).length_squared() > 1.0
         {
@@ -494,6 +495,9 @@ impl Player {
         let pitch = Self::packed_rot(entity.pitch.load());
         let head = Self::packed_rot(entity.head_yaw.load());
         let delta = pos - last_pos;
+        // A client sends one move per tick. Without the step, watchers count each as a full
+        // update interval and fall behind.
+        let steps = [DeltaStep(packed_delta(last_pos, pos), VarInt(1))];
 
         // Beds, vehicles and teleports move the player without a step the others can follow
         let out_of_sync = pos_changed && self.watched_pos.swap(pos) != last_pos;
@@ -520,19 +524,13 @@ impl Player {
         } else if pos_changed && rot_changed {
             world.send_to_tracking_players_editioned(
                 entity,
-                &CUpdateEntityPosRot::new(
-                    entity_id.into(),
-                    packed_delta(last_pos, pos),
-                    yaw,
-                    pitch,
-                    on_ground,
-                ),
+                &CMoveEntityPosRotSteps(entity_id.into(), &steps, false, yaw, pitch, on_ground),
                 &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
             );
         } else if pos_changed {
             world.send_to_tracking_players_editioned(
                 entity,
-                &CUpdateEntityPos::new(entity_id.into(), packed_delta(last_pos, pos), on_ground),
+                &CMoveEntityPosSteps(entity_id.into(), &steps, false, on_ground),
                 &self.bedrock_move_packet(CMovePlayer::MODE_NORMAL, on_ground, 0),
             );
         } else if rot_changed {

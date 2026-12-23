@@ -627,6 +627,13 @@ impl EntityBase for AbstractMinecart {
         &self.vehicle.entity
     }
 
+    fn get_pick_result(&self) -> Option<ItemStack> {
+        // Vanilla has no spawner minecart item and gives the empty cart.
+        let item = Item::from_registry_key(self.vehicle.entity.entity_type.resource_name)
+            .unwrap_or(&Item::MINECART);
+        Some(ItemStack::new(1, item))
+    }
+
     fn get_living_entity(&self) -> Option<&LivingEntity> {
         None
     }

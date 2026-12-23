@@ -9,6 +9,7 @@ use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::sound::Sound;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
+use rand::RngExt;
 
 use crate::entity::ai::goal::revenge::RevengeGoal;
 use crate::entity::ai::goal::spear_use::SpearUseGoal;
@@ -210,17 +211,13 @@ impl Mob for ZombifiedPiglinEntity {
         _world: &Arc<World>,
         _difficulty: &RegionalDifficulty,
     ) {
-        let weapon = if rand::random_range(0..GOLDEN_SPEAR_ODDS) == 0 {
+        let weapon = if self.get_random().random_range(0..GOLDEN_SPEAR_ODDS) == 0 {
             &Item::GOLDEN_SPEAR
         } else {
             &Item::GOLDEN_SWORD
         };
         self.get_mob_entity()
-            .living_entity
-            .entity_equipment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .put(&EquipmentSlot::MAIN_HAND, ItemStack::new(1, weapon));
+            .set_item_slot(&EquipmentSlot::MAIN_HAND, ItemStack::new(1, weapon));
     }
 
     fn apply_mob_target(&self, target: Option<Arc<dyn EntityBase>>) {

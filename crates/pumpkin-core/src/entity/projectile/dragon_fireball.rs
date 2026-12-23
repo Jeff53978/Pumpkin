@@ -1,5 +1,6 @@
 use pumpkin_data::{entity::EntityType, world::WorldEvent};
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_protocol::VarInt;
 use pumpkin_util::math::vector3::Vector3;
 
 use crate::{
@@ -36,12 +37,9 @@ impl DragonFireballEntity {
     /// Mirrors `new DragonFireball(level, mob, direction)` followed by positioning by the caller.
     #[must_use]
     pub fn new_shot(entity: Entity, shooter: &Entity, direction: Vector3<f64>) -> Self {
-        let thrown = HurtingProjectile::new(
-            ThrownItemEntity::owned(entity, shooter, 0.0),
-            HurtingProjectile::DEFAULT_ACCELERATION_POWER,
-        );
-        thrown.assign_directional_movement(direction);
-        Self { thrown }
+        Self {
+            thrown: HurtingProjectile::new_shot(entity, shooter, direction),
+        }
     }
 }
 
@@ -52,6 +50,10 @@ impl EntityBase for DragonFireballEntity {
 
     fn get_projectile_owner(&self) -> Option<&ProjectileOwner> {
         Some(&self.thrown.owner)
+    }
+
+    fn java_spawn_data(&self) -> VarInt {
+        self.thrown.java_spawn_data()
     }
 
     fn on_deflection(&self, by_attack: bool) {

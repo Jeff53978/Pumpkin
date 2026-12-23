@@ -1,12 +1,14 @@
 use core::f32;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase, living::LivingEntity};
 use crate::plugin::api::events::player::player_teleport::TeleportCause;
+use crate::server::Server;
 use crate::world::World;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::damage::DamageType;
+use pumpkin_data::entity::EntityType;
 use pumpkin_data::item::Item;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::painting_variant::PaintingVariant;
@@ -52,6 +54,7 @@ pub struct PaintingEntity {
     pub(crate) last_damage: std::sync::OnceLock<super::LastDamage>,
     pub entity: Entity,
     variant_id: AtomicU32,
+    ticks_since_check: AtomicU8,
 }
 
 impl PaintingEntity {
@@ -66,6 +69,7 @@ impl PaintingEntity {
             last_damage: std::sync::OnceLock::new(),
             entity,
             variant_id: AtomicU32::new(variant.id()),
+            ticks_since_check: AtomicU8::new(0),
         }
     }
 
@@ -108,7 +112,7 @@ impl PaintingEntity {
     }
 
     /// The direction the painting faces, from the spawn packet's data field.
-    fn facing(&self) -> BlockDirection {
+    pub(super) fn facing(&self) -> BlockDirection {
         BlockDirection::from_index(self.entity.data.load(Ordering::Relaxed) as u8)
             .unwrap_or(BlockDirection::South)
     }
@@ -119,45 +123,60 @@ impl PaintingEntity {
         super::hanging_block(position, self.facing(), variant.width(), variant.height())
     }
 
-    /// Checks if a painting of the specified variant fits on the wall at `location` facing `face`.
-    /// The wall blocks behind the painting must be solid, and the blocks in front must not be solid.
+    /// The blocks of the wall at `location` that a painting of `variant` covers.
+    fn wall_blocks(
+        location: BlockPos,
+        face: BlockDirection,
+        variant: PaintingVariant,
+    ) -> impl Iterator<Item = BlockPos> {
+        let (width, height) = (variant.width() as i32, variant.height() as i32);
+        let left = face.rotate_counter_clockwise().to_offset();
+        let (first_x, first_y) = (-((width - 1) / 2), -((height - 1) / 2));
+        (first_x..first_x + width).flat_map(move |x| {
+            (first_y..first_y + height)
+                .map(move |y| location.offset(Vector3::new(left.x * x, y, left.z * x)))
+        })
+    }
+
+    /// Vanilla `HangingEntity.survives` for a painting on the wall at `location` facing `face`.
+    /// `id` is the painting itself once it is in the world.
     #[must_use]
     pub fn painting_fits(
-        world: &crate::world::World,
+        world: &World,
+        id: Option<i32>,
         location: BlockPos,
         face: BlockDirection,
         variant: PaintingVariant,
     ) -> bool {
-        let width = variant.width();
-        let height = variant.height();
-        let face_ccw = face.rotate_counter_clockwise();
-        let ccw_offset = face_ccw.to_offset();
-        let face_offset = face.to_offset();
+        let (width, height) = (variant.width(), variant.height());
+        let pop_box = super::hanging_box(
+            Self::calculate_center_pos(location, face, width, height),
+            face,
+            f64::from(width),
+            f64::from(height),
+        );
+        world.no_block_collision(pop_box)
+            && Self::wall_blocks(location, face, variant)
+                .all(|pos| super::is_supporting_block(world, &pos, true))
+            && super::can_coexist(world, id, &EntityType::PAINTING, face, &pop_box, false)
+    }
 
-        let k = -((width as i32 - 1) / 2);
-        let l = -((height as i32 - 1) / 2);
-
-        for x_idx in 0..width {
-            for y_idx in 0..height {
-                let wall_pos = BlockPos(Vector3::new(
-                    location.0.x + ccw_offset.x * (x_idx as i32 + k),
-                    location.0.y + (y_idx as i32 + l),
-                    location.0.z + ccw_offset.z * (x_idx as i32 + k),
-                ));
-                let front_pos = wall_pos.offset(face_offset);
-
-                let wall_state = world.get_block_state(&wall_pos);
-                if !wall_state.is_solid() {
-                    return false;
-                }
-
-                let front_state = world.get_block_state(&front_pos);
-                if front_state.is_solid() {
-                    return false;
-                }
-            }
-        }
-        true
+    fn survives(&self, world: &World) -> bool {
+        let facing = self.facing();
+        let variant = self.variant();
+        let location = self
+            .hanging_block(self.entity.pos.load())
+            .offset(facing.opposite().to_offset());
+        // An unloaded block reads as air.
+        Self::wall_blocks(location, facing, variant)
+            .any(|pos| !world.is_loaded(&pos) || !world.is_loaded(&pos.offset(facing.to_offset())))
+            || Self::painting_fits(
+                world,
+                Some(self.entity.entity_id),
+                location,
+                facing,
+                variant,
+            )
     }
 
     /// Chooses a placeable painting variant that fits the wall at `location` facing `face`.
@@ -175,7 +194,7 @@ impl PaintingEntity {
         let mut max_area = 0;
 
         for &variant in PaintingVariant::all_placeable() {
-            if Self::painting_fits(world, location, face, variant) {
+            if Self::painting_fits(world, None, location, face, variant) {
                 let area = variant.width() * variant.height();
                 if area > max_area {
                     max_area = area;
@@ -213,6 +232,21 @@ impl PaintingEntity {
 }
 
 impl EntityBase for PaintingEntity {
+    fn tick(&self, caller: &dyn EntityBase, server: &Server) {
+        self.entity.tick(caller, server);
+        if !super::is_survival_check_due(&self.ticks_since_check) || self.entity.is_removed() {
+            return;
+        }
+        let world = self.entity.world.load_full();
+        if !self.survives(&world) && world.discard_entity(self) {
+            self.drop_painting(None);
+        }
+    }
+
+    fn get_pick_result(&self) -> Option<ItemStack> {
+        Some(ItemStack::new(1, &Item::PAINTING))
+    }
+
     fn ignore_explosion(
         &self,
         explosion: &crate::world::Explosion<'_>,

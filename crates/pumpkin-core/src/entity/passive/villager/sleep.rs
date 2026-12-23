@@ -39,6 +39,9 @@ impl VillagerEntity {
         self.get_entity()
             .set_synced_data(tracked_data::villager::SLEEPING_POS_ID, Some(bed_pos));
         self.get_entity().set_velocity(Vector3::default());
+        self.get_entity()
+            .velocity_dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         *self
             .sleeping_pos
             .lock()

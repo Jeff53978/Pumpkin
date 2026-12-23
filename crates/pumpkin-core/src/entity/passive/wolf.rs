@@ -659,6 +659,10 @@ impl Mob for WolfEntity {
         Some(self)
     }
 
+    fn mob_variant_name(&self) -> Option<String> {
+        Some(self.variant_name())
+    }
+
     fn mob_set_variant_name(&self, name: &str) {
         if let Some(id) = self.resolve_dynamic_raw_id("minecraft:wolf_variant", name, |n| {
             WolfVariant::from_name(n).map(|v| u32::from(v.id()))

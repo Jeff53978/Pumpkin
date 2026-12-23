@@ -825,7 +825,7 @@ impl VillagerEntity {
         }
 
         if reward_exp {
-            ExperienceOrbEntity::spawn(
+            ExperienceOrbEntity::spawn_single(
                 world,
                 self.get_entity().pos.load().add_raw(0.0, 0.5, 0.0),
                 pop_xp as u32,

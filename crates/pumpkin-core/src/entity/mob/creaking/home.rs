@@ -1,13 +1,12 @@
 use std::sync::{Arc, PoisonError};
 
-use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
-use pumpkin_world::{chunk_system::ChunkLoading, level::Level};
+use pumpkin_util::math::position::BlockPos;
 
 use super::CreakingEntity;
 use crate::{
     block::entities::creaking_heart::CreakingHeartBlockEntity,
     entity::{EntityBase, mob::Mob},
-    world::{BlockEntityLookup, World},
+    world::{BlockEntityLookup, ChunkTicket, World},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,36 +20,6 @@ impl HeartHome {
         match self {
             Self::Current(pos) | Self::Legacy(pos) => pos,
         }
-    }
-}
-
-pub(super) struct HeartChunkTicket {
-    level: Arc<Level>,
-    chunk: Vector2<i32>,
-}
-
-impl HeartChunkTicket {
-    fn new(level: Arc<Level>, chunk: Vector2<i32>) -> Self {
-        let mut loading = level
-            .chunk_loading
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        loading.add_ticket(chunk, ChunkLoading::FULL_CHUNK_LEVEL);
-        loading.send_change();
-        drop(loading);
-        Self { level, chunk }
-    }
-}
-
-impl Drop for HeartChunkTicket {
-    fn drop(&mut self) {
-        let mut loading = self
-            .level
-            .chunk_loading
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        loading.remove_ticket(self.chunk, ChunkLoading::FULL_CHUNK_LEVEL);
-        loading.send_change();
     }
 }
 
@@ -68,7 +37,7 @@ impl CreakingEntity {
             .as_ref()
             .is_none_or(|ticket| ticket.chunk != chunk || !Arc::ptr_eq(&ticket.level, &world.level))
         {
-            *ticket = Some(HeartChunkTicket::new(world.level.clone(), chunk));
+            *ticket = Some(ChunkTicket::new(world.level.clone(), chunk));
         }
     }
 
@@ -156,8 +125,8 @@ mod tests {
         entity::EntityType,
     };
     use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
-    use pumpkin_util::math::vector3::Vector3;
-    use pumpkin_world::{chunk::ChunkData, world::BlockFlags};
+    use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
+    use pumpkin_world::{chunk::ChunkData, chunk_system::ChunkLoading, world::BlockFlags};
 
     use super::*;
     use crate::{

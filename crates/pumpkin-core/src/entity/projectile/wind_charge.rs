@@ -162,10 +162,7 @@ impl EntityBase for WindChargeEntity {
     }
 
     fn java_spawn_data(&self) -> VarInt {
-        VarInt(
-            self.get_owner_entity()
-                .map_or(0, |owner| owner.get_entity().entity_id),
-        )
+        self.thrown_item_entity.java_spawn_data()
     }
 
     fn on_deflection(&self, by_attack: bool) {

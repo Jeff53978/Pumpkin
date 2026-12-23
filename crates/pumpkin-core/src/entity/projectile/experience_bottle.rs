@@ -96,7 +96,11 @@ impl EntityBase for ExperienceBottleEntity {
 
         let mut rng = rand::rng();
         let xp_count = 3 + rng.random_range(0..5) + rng.random_range(0..5);
-        ExperienceOrbEntity::spawn(&world, hit_pos, xp_count);
+        let direction = match &hit {
+            ProjectileHit::Block { face, .. } => face.to_offset().to_f64(),
+            ProjectileHit::Entity { .. } => entity.velocity.load() * -1.0,
+        };
+        ExperienceOrbEntity::spawn_with_direction(&world, hit_pos, direction, xp_count);
     }
 
     fn cast_any(&self) -> &dyn std::any::Any {

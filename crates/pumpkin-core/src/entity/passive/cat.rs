@@ -456,16 +456,22 @@ impl Mob for CatEntity {
         Some(meta)
     }
 
-    fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
+    fn mob_variant_name(&self) -> Option<String> {
         let variant_id = u32::from(self.variant.load(Ordering::Relaxed));
-        let variant_str =
+        Some(
             self.resolve_dynamic_entry_id("minecraft:cat_variant", variant_id, |id| {
                 CatVariant::all()
                     .get(id as usize)
                     .map_or("minecraft:tabby", CatVariant::asset_id)
                     .to_string()
-            });
-        nbt.put_string("variant", variant_str);
+            }),
+        )
+    }
+
+    fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
+        if let Some(variant) = self.mob_variant_name() {
+            nbt.put_string("variant", variant);
+        }
         let sound_variant = CatSoundVariant::from_id(self.sound_variant.load(Ordering::Relaxed))
             .unwrap_or_default();
         nbt.put_string(

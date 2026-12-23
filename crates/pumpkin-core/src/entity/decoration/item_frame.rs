@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::entity::player::Player;
 use crate::entity::{Entity, EntityBase, living::LivingEntity};
 use crate::plugin::api::events::player::player_teleport::TeleportCause;
+use crate::server::Server;
 use crate::world::World;
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::BlockDirection;
@@ -39,6 +40,7 @@ pub struct ItemFrameEntity {
     item_drop_chance: AtomicCell<f32>,
     invisible: AtomicBool,
     fixed: AtomicBool,
+    ticks_since_check: AtomicU8,
 }
 
 impl ItemFrameEntity {
@@ -59,6 +61,7 @@ impl ItemFrameEntity {
             item_drop_chance: AtomicCell::new(1.0),
             invisible: AtomicBool::new(false),
             fixed: AtomicBool::new(false),
+            ticks_since_check: AtomicU8::new(0),
         }
     }
 
@@ -210,7 +213,7 @@ impl ItemFrameEntity {
         stack
     }
 
-    pub fn get_pick_result(&self) -> ItemStack {
+    fn pick_stack(&self) -> ItemStack {
         let framed_stack = self.get_item();
         if framed_stack.is_empty() {
             self.get_frame_item_stack_with_data()
@@ -341,7 +344,47 @@ impl ItemFrameEntity {
     }
 }
 
+impl ItemFrameEntity {
+    fn survives(&self, world: &World) -> bool {
+        let facing = self.get_facing();
+        let block = super::hanging_block(self.entity.pos.load(), facing, 1, 1);
+        let support = block.offset(facing.opposite().to_offset());
+        self.is_fixed()
+            // An unloaded block reads as air.
+            || !world.is_loaded(&block)
+            || !world.is_loaded(&support)
+            || super::item_frame_survives(
+                world,
+                Some(self.entity.entity_id),
+                self.entity.entity_type,
+                block,
+                facing,
+            )
+    }
+}
+
 impl EntityBase for ItemFrameEntity {
+    fn tick(&self, caller: &dyn EntityBase, server: &Server) {
+        self.entity.tick(caller, server);
+        if !super::is_survival_check_due(&self.ticks_since_check) || self.entity.is_removed() {
+            return;
+        }
+        let world = self.entity.world.load_full();
+        if self.survives(&world) || !world.discard_entity(self) {
+            return;
+        }
+        self.entity.play_sound(self.get_break_sound());
+        self.drop_item(None, true);
+        world.emit_game_event(
+            pumpkin_data::game_event::GameEvent::BlockChange.name(),
+            self.entity.pos.load(),
+        );
+    }
+
+    fn get_pick_result(&self) -> Option<ItemStack> {
+        Some(self.pick_stack())
+    }
+
     fn ignore_explosion(
         &self,
         explosion: &crate::world::Explosion<'_>,

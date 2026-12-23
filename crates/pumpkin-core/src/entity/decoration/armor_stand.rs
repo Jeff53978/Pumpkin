@@ -1,13 +1,16 @@
 use pumpkin_data::block_state::PistonBehavior;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU8, Ordering};
 
-use crate::entity::{Entity, EntityBase, living::LivingEntity};
+use crate::entity::mob::equipment::get_equipment_slot_for_item;
+use crate::entity::{Entity, EntityBase, living::LivingEntity, player::Player};
 use crossbeam::atomic::AtomicCell;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::{
     Block,
+    attributes::Attributes,
     damage::DamageType,
-    data_component_impl::{EquipmentSlot, EquipmentType},
+    data_component_impl::{EquipmentSlot, EquipmentType, EquippableImpl},
     entity::{EntityStatus, EntityType},
     item::Item,
     sound::{Sound, SoundCategory},
@@ -18,6 +21,11 @@ use pumpkin_protocol::bedrock::server::actor_event::ActorEventID;
 use pumpkin_util::math::{
     boundingbox::EntityDimensions, euler_angle::EulerAngle, vector3::Vector3,
 };
+
+/// `ArmorStand.DISABLE_TAKING_OFFSET`
+const DISABLE_TAKING_OFFSET: i32 = 8;
+/// `ArmorStand.DISABLE_PUTTING_OFFSET`
+const DISABLE_PUTTING_OFFSET: i32 = 16;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PackedRotation {
@@ -175,14 +183,14 @@ impl ArmorStandEntity {
 
     pub fn is_slot_disabled(&self, slot: &EquipmentSlot) -> bool {
         let disabled_slots = self.disabled_slots.load(Ordering::Relaxed);
-        let slot_bit = 1 << slot.get_offset_entity_slot_id(0);
+        let slot_bit = 1 << slot.get_slot_index();
 
         (disabled_slots & slot_bit) != 0
             || (slot.slot_type() == EquipmentType::Hand && !self.should_show_arms())
     }
 
     pub fn set_slot_disabled(&self, slot: &EquipmentSlot, disabled: bool) {
-        let slot_bit = 1 << slot.get_offset_entity_slot_id(0);
+        let slot_bit = 1 << slot.get_slot_index();
         let current = self.disabled_slots.load(Ordering::Relaxed);
 
         let new_val = if disabled {
@@ -204,6 +212,95 @@ impl ArmorStandEntity {
 
     pub fn unpack_rotation(&self, packed: &PackedRotation) {
         self.rotation.store(packed.to_owned());
+    }
+
+    fn item_in_slot(&self, slot: &EquipmentSlot) -> ItemStack {
+        self.living_entity
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(slot)
+    }
+
+    /// Vanilla `ArmorStand.getClickedSlot`: the filled slot at the clicked height.
+    fn clicked_slot(&self, location: Vector3<f64>) -> EquipmentSlot {
+        let small = self.is_small();
+        let height = location.y
+            / (self.living_entity.get_attribute_value(&Attributes::SCALE)
+                * if small { 0.5 } else { 1.0 });
+        let has = |slot: &EquipmentSlot| !self.item_in_slot(slot).is_empty();
+        if (0.1..0.1 + if small { 0.8 } else { 0.45 }).contains(&height)
+            && has(&EquipmentSlot::FEET)
+        {
+            EquipmentSlot::FEET
+        } else if (0.9 + if small { 0.3 } else { 0.0 }..0.9 + if small { 1.0 } else { 0.7 })
+            .contains(&height)
+            && has(&EquipmentSlot::CHEST)
+        {
+            EquipmentSlot::CHEST
+        } else if (0.4..0.4 + if small { 1.0 } else { 0.8 }).contains(&height)
+            && has(&EquipmentSlot::LEGS)
+        {
+            EquipmentSlot::LEGS
+        } else if height >= 1.6 && has(&EquipmentSlot::HEAD) {
+            EquipmentSlot::HEAD
+        } else if !has(&EquipmentSlot::MAIN_HAND) && has(&EquipmentSlot::OFF_HAND) {
+            EquipmentSlot::OFF_HAND
+        } else {
+            EquipmentSlot::MAIN_HAND
+        }
+    }
+
+    fn equip(&self, slot: &EquipmentSlot, stack: ItemStack) {
+        let equip_sound = stack
+            .get_data_component::<EquippableImpl>()
+            .filter(|equippable| equippable.slot == slot)
+            .and_then(|equippable| equippable.equip_sound.clone());
+        self.living_entity
+            .entity_equipment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(slot, stack.clone());
+        self.living_entity
+            .send_equipment_changes(&[(slot.clone(), stack)]);
+        let entity = self.get_entity();
+        if let Some(sound) = equip_sound
+            && !entity.is_silent()
+        {
+            entity.world.load().play_sound_event(
+                &sound,
+                SoundCategory::Neutral,
+                &entity.pos.load(),
+            );
+        }
+    }
+
+    /// Vanilla `ArmorStand.swapItem`.
+    fn swap_item(&self, player: &Player, slot: &EquipmentSlot, held: &mut ItemStack) -> bool {
+        let worn = self.item_in_slot(slot);
+        let disabled_slots = self.disabled_slots.load(Ordering::Relaxed);
+        let lock_offset = if worn.is_empty() {
+            DISABLE_PUTTING_OFFSET
+        } else {
+            DISABLE_TAKING_OFFSET
+        };
+        if disabled_slots & (1 << (slot.get_slot_index() + lock_offset)) != 0 {
+            return false;
+        }
+
+        if player.is_creative() && worn.is_empty() && !held.is_empty() {
+            self.equip(slot, held.copy_with_count(1));
+            return true;
+        }
+        if held.is_empty() || held.item_count <= 1 {
+            self.equip(slot, std::mem::replace(held, worn));
+            return true;
+        }
+        if !worn.is_empty() {
+            return false;
+        }
+        self.equip(slot, held.split(1));
+        true
     }
 
     fn break_and_drop_items(&self) {
@@ -316,11 +413,7 @@ impl EntityBase for ArmorStandEntity {
             self.disabled_slots.store(disabled_slots, Ordering::Relaxed);
         }
 
-        if let Some(no_base_plate) = nbt.get_bool("NoBasePlate") {
-            if !no_base_plate {
-                flags |= ArmorStandFlags::HideBasePlate as u8;
-            }
-        } else {
+        if nbt.get_bool("NoBasePlate").unwrap_or(false) {
             flags |= ArmorStandFlags::HideBasePlate as u8;
         }
 
@@ -345,6 +438,38 @@ impl EntityBase for ArmorStandEntity {
 
     fn get_living_entity(&self) -> Option<&LivingEntity> {
         Some(&self.living_entity)
+    }
+
+    fn get_pick_result(&self) -> Option<ItemStack> {
+        Some(ItemStack::new(1, &Item::ARMOR_STAND))
+    }
+
+    /// Vanilla `ArmorStand.interact`.
+    fn interact_at(
+        &self,
+        player: &Arc<Player>,
+        item_stack: &mut ItemStack,
+        location: Vector3<f64>,
+    ) -> Option<bool> {
+        if self.is_marker() || item_stack.item == &Item::NAME_TAG {
+            return None;
+        }
+        let held_slot = Some(get_equipment_slot_for_item(item_stack))
+            .filter(|slot| self.can_use_slot(slot))
+            .unwrap_or(EquipmentSlot::MAIN_HAND);
+        let swapped = if item_stack.is_empty() {
+            let clicked_slot = self.clicked_slot(location);
+            let slot = if self.is_slot_disabled(&clicked_slot) {
+                held_slot
+            } else {
+                clicked_slot
+            };
+            !self.item_in_slot(&slot).is_empty() && self.swap_item(player, &slot, item_stack)
+        } else {
+            // This covers the hands of a stand without arms too.
+            !self.is_slot_disabled(&held_slot) && self.swap_item(player, &held_slot, item_stack)
+        };
+        Some(swapped)
     }
 
     fn kill(&self, _caller: &dyn EntityBase) {

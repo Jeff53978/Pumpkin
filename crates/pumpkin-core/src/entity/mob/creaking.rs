@@ -47,7 +47,7 @@ use crate::{
             entity_damage_by_entity::EntityDamageByEntityEvent,
         },
     },
-    world::{World, entity_islands::PassiveBlockWrites},
+    world::{ChunkTicket, World, entity_islands::PassiveBlockWrites},
 };
 
 const ATTACK_ANIMATION_DURATION: i32 = 15;
@@ -62,7 +62,7 @@ pub struct CreakingEntity {
     is_active: AtomicBool,
     is_tearing_down: AtomicBool,
     home_pos: AtomicCell<Option<HeartHome>>,
-    home_chunk_ticket: Mutex<Option<home::HeartChunkTicket>>,
+    home_chunk_ticket: Mutex<Option<ChunkTicket>>,
     pending_home_feedback: AtomicCell<Option<(BlockPos, bool)>>,
     attack_animation_remaining_ticks: AtomicI32,
     invulnerability_animation_remaining_ticks: AtomicI32,

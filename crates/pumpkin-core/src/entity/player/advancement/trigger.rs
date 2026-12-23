@@ -1,4 +1,5 @@
-use crate::entity::Entity;
+use crate::entity::EntityBase;
+use crate::entity::mob::Mob;
 use crate::entity::mob::piglin_ai::PiglinAi;
 use crate::entity::player::Player;
 use crate::entity::player::advancement::PlayerAdvancement;
@@ -74,6 +75,7 @@ pub enum AdvancementTrigger {
     },
     TameAnimal {
         entity_type: String,
+        variant: Option<String>,
     },
     FilledBucket {
         item_id: String,
@@ -145,6 +147,7 @@ pub enum AdvancementTrigger {
     HeroOfTheVillage,
     PlayerInteractedWithEntity {
         entity_type: String,
+        variant: Option<String>,
         item_id: String,
         is_baby: bool,
         player_wearing_safe_armor: bool,
@@ -357,9 +360,15 @@ impl Player {
         }
     }
 
-    pub(crate) fn trigger_interacted_with_entity(&self, entity: &Entity, stack: &ItemStack) {
+    pub(crate) fn trigger_interacted_with_entity(
+        &self,
+        target: &dyn EntityBase,
+        stack: &ItemStack,
+    ) {
+        let entity = target.get_entity();
         self.trigger_advancement(AdvancementTrigger::PlayerInteractedWithEntity {
             entity_type: format!("minecraft:{}", entity.entity_type.resource_name),
+            variant: target.get_mob().and_then(Mob::mob_variant_name),
             item_id: stack.item.registry_key.to_string(),
             is_baby: entity.age.load(Ordering::Relaxed) < 0,
             player_wearing_safe_armor: PiglinAi::is_wearing_safe_armor(&self.living_entity),
@@ -644,9 +653,15 @@ impl Player {
                 });
             }
 
-            AdvancementTrigger::TameAnimal { entity_type } => {
+            AdvancementTrigger::TameAnimal {
+                entity_type,
+                variant,
+            } => {
                 self.trigger_criterion_event("minecraft:tame_animal", |cond| match cond {
-                    CriterionConditions::TameAnimal(pred) => pred.matches(&entity_type, None, None),
+                    CriterionConditions::TameAnimal(pred) => {
+                        pred.matches(&entity_type, None, None)
+                            && pred.matches_variant(&entity_type, variant.as_deref())
+                    }
                     CriterionConditions::Custom { .. } => true,
                     _ => false,
                 });
@@ -958,6 +973,7 @@ impl Player {
 
             AdvancementTrigger::PlayerInteractedWithEntity {
                 entity_type,
+                variant,
                 item_id,
                 is_baby,
                 player_wearing_safe_armor,
@@ -970,7 +986,8 @@ impl Player {
                             player,
                         } => {
                             if let Some(e) = entity
-                                && !e.matches(&entity_type, None, Some(is_baby))
+                                && !(e.matches(&entity_type, None, Some(is_baby))
+                                    && e.matches_variant(&entity_type, variant.as_deref()))
                             {
                                 return false;
                             }

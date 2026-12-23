@@ -7,6 +7,7 @@ use pumpkin_data::damage::DamageType;
 use crate::entity::EntityBase;
 use crate::entity::decoration::armor_stand::ArmorStandEntity;
 use crate::entity::living::LivingEntity;
+use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::item_stack::ItemStack;
 use pumpkin_data::tag::Taggable;
 use pumpkin_data::world::WorldEvent;
@@ -35,7 +36,7 @@ pub enum AttackType {
 }
 
 impl AttackType {
-    pub fn new(player: &Player, attack_cooldown_progress: f32) -> Self {
+    pub fn new(player: &Player, target: &dyn EntityBase, attack_cooldown_progress: f32) -> Self {
         let entity = &player.get_entity();
 
         let sprinting = entity.is_sprinting();
@@ -51,7 +52,16 @@ impl AttackType {
             return Self::Knockback;
         }
 
-        if is_strong && !on_ground && fall_distance > 0.0 {
+        // Vanilla `Player.canCriticalAttack`
+        if is_strong
+            && !on_ground
+            && fall_distance > 0.0
+            && !player.on_climbable()
+            && !player.living_entity.is_in_water()
+            && !player.living_entity.has_effect(&StatusEffect::BLINDNESS)
+            && !entity.has_vehicle()
+            && target.get_living_entity().is_some()
+        {
             return Self::Critical;
         }
 

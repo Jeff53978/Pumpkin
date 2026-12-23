@@ -295,13 +295,19 @@ impl Mob for FrogEntity {
         Some(self)
     }
 
-    fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
+    fn mob_variant_name(&self) -> Option<String> {
         let variant_id = self.variant.load(Ordering::Relaxed) as u32;
-        let variant_str =
+        Some(
             self.resolve_dynamic_entry_id("minecraft:frog_variant", variant_id, |_id| {
                 self.get_variant().asset_id().to_string()
-            });
-        nbt.put_string("variant", variant_str);
+            }),
+        )
+    }
+
+    fn mob_write_nbt(&self, nbt: &mut NbtCompound) {
+        if let Some(variant) = self.mob_variant_name() {
+            nbt.put_string("variant", variant);
+        }
     }
 
     fn mob_read_nbt(&self, nbt: &NbtCompound) {

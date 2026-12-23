@@ -3,6 +3,14 @@ use pumpkin_data::attributes::Attributes;
 use pumpkin_data::entity::EntityType;
 use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
+use pumpkin_protocol::bedrock::client::update_attributes::{
+    AttributeData as BeAttribute, CUpdateAttributes as BePacket,
+};
+use pumpkin_protocol::codec::var_int::VarInt;
+use pumpkin_protocol::codec::var_ulong::VarULong;
+use pumpkin_protocol::java::client::play::AttributeModifier as JeAttrMod;
+use pumpkin_protocol::java::client::play::CUpdateAttributes as JePacket;
+use pumpkin_protocol::java::client::play::Property as JeProperty;
 use rustc_hash::FxHashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -235,20 +243,12 @@ pub fn apply_attributes(living: &LivingEntity, packed: &[NbtTag]) {
     }
 }
 
-/// Send updates for multiple attributes in a single packet for the given living entity.
-pub fn send_attribute_updates_for_living(
-    living: &crate::entity::living::LivingEntity,
+/// Builds the Java packet when any attribute is client-syncable and the Bedrock packet when
+/// any has a Bedrock name.
+fn build_attribute_packets(
+    living: &LivingEntity,
     attributes: Vec<Attributes>,
-) {
-    use pumpkin_protocol::bedrock::client::update_attributes::{
-        AttributeData as BeAttribute, CUpdateAttributes as BePacket,
-    };
-    use pumpkin_protocol::codec::var_int::VarInt;
-    use pumpkin_protocol::codec::var_ulong::VarULong;
-    use pumpkin_protocol::java::client::play::AttributeModifier as JeAttrMod;
-    use pumpkin_protocol::java::client::play::CUpdateAttributes as JePacket;
-    use pumpkin_protocol::java::client::play::Property as JeProperty;
-
+) -> (Option<JePacket>, Option<BePacket>) {
     let mut je_properties: Vec<JeProperty> = Vec::with_capacity(attributes.len());
     let mut be_attributes: Vec<BeAttribute> = Vec::with_capacity(attributes.len());
 
@@ -297,13 +297,33 @@ pub fn send_attribute_updates_for_living(
             _ => continue,
         };
 
+        // Bedrock's `minecraft:health` holds the current health and its ceiling, like the
+        // packet `Player::send_health` sends, not the max health attribute. Health is only
+        // clamped to a lowered maximum after this packet, so cap it here.
+        let (min_value, current_value, max_value, default_value) =
+            if attribute.id == Attributes::MAX_HEALTH.id {
+                let max_health = living.get_max_health();
+                (
+                    0.0,
+                    living.health.load().min(max_health),
+                    max_health,
+                    max_health,
+                )
+            } else {
+                (
+                    attribute.min_value as f32,
+                    effective_value as f32,
+                    attribute.max_value as f32,
+                    base_value as f32,
+                )
+            };
         let be_attribute = BeAttribute {
-            min_value: attribute.min_value as f32,
-            max_value: attribute.max_value as f32,
-            current_value: effective_value as f32,
-            default_min_value: attribute.min_value as f32,
-            default_max_value: attribute.max_value as f32,
-            default_value: base_value as f32,
+            min_value,
+            max_value,
+            current_value,
+            default_min_value: min_value,
+            default_max_value: max_value,
+            default_value,
             name,
             // Bedrock receives the already-computed effective value above. Do not advertise
             // modifier entries until their payload is encoded as well.
@@ -313,33 +333,38 @@ pub fn send_attribute_updates_for_living(
         be_attributes.push(be_attribute);
     }
 
+    let je_packet = (!je_properties.is_empty())
+        .then(|| JePacket::new(living.entity.entity_id.into(), je_properties));
+    let be_packet = (!be_attributes.is_empty()).then_some(BePacket {
+        target_runtime_id: VarULong(living.entity.entity_id as u64),
+        attribute_list: be_attributes,
+        tick: VarULong(0),
+    });
+    (je_packet, be_packet)
+}
+
+/// Send updates for multiple attributes in a single packet for the given living entity.
+pub fn send_attribute_updates_for_living(living: &LivingEntity, attributes: Vec<Attributes>) {
     let world = living.entity.world.load();
-    match (!je_properties.is_empty(), !be_attributes.is_empty()) {
-        (false, false) => {}
-        (true, false) => {
-            let je_packet = JePacket::new(living.entity.entity_id.into(), je_properties);
-            world.broadcast_packet_all(&je_packet);
-        }
-        (false, true) => {
-            let runtime_id = living.entity.entity_id as u64;
-            let be_packet = BePacket {
-                target_runtime_id: VarULong(runtime_id),
-                attribute_list: be_attributes,
-                tick: VarULong(0),
-            };
-            world.broadcast_bedrock_all(&be_packet);
-        }
-        (true, true) => {
-            let je_packet = JePacket::new(living.entity.entity_id.into(), je_properties);
-            let runtime_id = living.entity.entity_id as u64;
-            let be_packet = BePacket {
-                target_runtime_id: VarULong(runtime_id),
-                attribute_list: be_attributes,
-                tick: VarULong(0),
-            };
-            world.broadcast_editioned(&je_packet, &be_packet);
-        }
+    match build_attribute_packets(living, attributes) {
+        (None, None) => {}
+        (Some(je_packet), None) => world.broadcast_packet_all(&je_packet),
+        (None, Some(be_packet)) => world.broadcast_bedrock_all(&be_packet),
+        (Some(je_packet), Some(be_packet)) => world.broadcast_editioned(&je_packet, &be_packet),
     }
+}
+
+/// Vanilla `ServerEntity.sendPairingData`: a client that starts tracking a living entity
+/// learns its attributes, since earlier updates were broadcast before it saw the entity.
+pub fn pairing_attribute_packets(living: &LivingEntity) -> (Option<JePacket>, Option<BePacket>) {
+    let attributes = living
+        .attributes
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .filter_map(|id| attributes_by_id(*id).cloned())
+        .collect();
+    build_attribute_packets(living, attributes)
 }
 
 impl Clone for AttributeInstance {

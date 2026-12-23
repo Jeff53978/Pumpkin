@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 
 use pumpkin_data::damage::DamageType;
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_protocol::VarInt;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_world::world::BlockFlags;
 
@@ -10,18 +11,19 @@ use crate::{
     block::blocks::fire::{FireBlockBase, fire::FireBlock},
     entity::{
         Entity, EntityBase,
-        projectile::{HurtingProjectile, ProjectileHit, ThrownItemEntity},
+        projectile::{HurtingProjectile, ProjectileHit, ThrownItemEntity, fireball::FireballItem},
     },
     server::Server,
 };
 
 pub struct SmallFireballEntity {
     pub thrown: HurtingProjectile,
+    pub item: FireballItem,
 }
 
 impl SmallFireballEntity {
     #[must_use]
-    pub const fn new(entity: Entity) -> Self {
+    pub fn new(entity: Entity) -> Self {
         let thrown = ThrownItemEntity {
             entity,
             owner: ProjectileOwner::none(),
@@ -29,23 +31,27 @@ impl SmallFireballEntity {
         };
         Self {
             thrown: HurtingProjectile::new(thrown, HurtingProjectile::DEFAULT_ACCELERATION_POWER),
+            item: FireballItem::default(),
         }
     }
 
+    /// Keeps the position of `entity`, the shooter places its fireballs itself.
     #[must_use]
     pub fn new_shot(entity: Entity, shooter: &Entity, direction: Vector3<f64>) -> Self {
-        let thrown = HurtingProjectile::new(
-            ThrownItemEntity::new(entity, shooter, 0.0),
-            HurtingProjectile::DEFAULT_ACCELERATION_POWER,
-        );
-        thrown.assign_directional_movement(direction);
-        Self { thrown }
+        Self {
+            thrown: HurtingProjectile::new_shot(entity, shooter, direction),
+            item: FireballItem::default(),
+        }
     }
 }
 
 impl EntityBase for SmallFireballEntity {
     fn get_projectile_owner(&self) -> Option<&ProjectileOwner> {
         Some(&self.thrown.owner)
+    }
+
+    fn java_spawn_data(&self) -> VarInt {
+        self.thrown.java_spawn_data()
     }
 
     fn on_deflection(&self, by_attack: bool) {
@@ -58,10 +64,16 @@ impl EntityBase for SmallFireballEntity {
 
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
         self.thrown.write_nbt(nbt);
+        self.item.write_nbt(nbt);
     }
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
         self.thrown.read_nbt(nbt);
+        self.item.read_nbt(self.get_entity(), nbt);
+    }
+
+    fn init_data_tracker(&self) {
+        self.item.sync(self.get_entity());
     }
 
     fn tick(&self, caller: &dyn EntityBase, server: &Server) {
@@ -98,7 +110,7 @@ impl EntityBase for SmallFireballEntity {
             } => {
                 let target = entity.get_entity();
                 let fire_ticks = target.fire_ticks.load(Ordering::Relaxed);
-                target.set_on_fire_for(5.0);
+                entity.set_on_fire_for(5.0);
                 let damage_type = if owner.is_some() {
                     DamageType::FIREBALL
                 } else {

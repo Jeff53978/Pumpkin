@@ -268,6 +268,7 @@ impl OminousItemSpawnerEntity {
                 pos,
                 &EntityType::SMALL_FIREBALL,
             ));
+            fireball.item.set_item(&fireball.thrown.entity, item);
             fireball.thrown.projectile.owner = ProjectileOwner::new(Some(&self.entity));
             fireball
                 .thrown

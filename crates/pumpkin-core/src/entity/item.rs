@@ -418,8 +418,6 @@ impl ItemEntity {
             if stack.is_empty() {
                 return;
             }
-            // Claims the item -> a pickup waiting on the lock sees an empty stack.
-            stack.set_count(0);
             let mut contents = Vec::new();
             if let Some(container) = stack.get_data_component::<ContainerImpl>()
                 && !container.items.is_empty()
@@ -433,6 +431,8 @@ impl ItemEntity {
                 contents.extend(bundle.items.iter().cloned());
                 stack.set_data_component(BundleContentsImpl::EMPTY);
             }
+            // Claims the item -> a pickup waiting on the lock sees an empty stack.
+            stack.set_count(0);
             contents
         };
 

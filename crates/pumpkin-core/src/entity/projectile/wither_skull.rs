@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::entity::boss::wither::WitherEntity;
 use pumpkin_data::{Block, damage::DamageType, effect::StatusEffect, potion::Effect, tracked_data};
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_protocol::VarInt;
 use pumpkin_util::{Difficulty, math::vector3::Vector3};
 
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
 };
 
 /// A dangerous skull keeps less of its speed each tick.
-const DANGEROUS_INERTIA: f64 = 0.73;
+const DANGEROUS_INERTIA: f64 = 0.73f32 as f64;
 
 pub struct WitherSkullEntity {
     pub thrown: HurtingProjectile,
@@ -55,13 +56,8 @@ impl WitherSkullEntity {
         dangerous: bool,
         direction: Vector3<f64>,
     ) -> Self {
-        let thrown = HurtingProjectile::new(
-            ThrownItemEntity::owned(entity, shooter, 0.0),
-            HurtingProjectile::DEFAULT_ACCELERATION_POWER,
-        );
-        thrown.assign_directional_movement(direction);
         Self {
-            thrown,
+            thrown: HurtingProjectile::new_shot(entity, shooter, direction),
             dangerous: AtomicBool::new(dangerous),
         }
     }
@@ -96,6 +92,10 @@ impl EntityBase for WitherSkullEntity {
         Some(&self.thrown.owner)
     }
 
+    fn java_spawn_data(&self) -> VarInt {
+        self.thrown.java_spawn_data()
+    }
+
     fn on_deflection(&self, by_attack: bool) {
         self.thrown.on_deflection(by_attack);
     }
@@ -111,9 +111,7 @@ impl EntityBase for WitherSkullEntity {
 
     fn read_custom_nbt(&self, nbt: &NbtCompound) {
         self.thrown.read_nbt(nbt);
-        if let Some(dangerous) = nbt.get_bool("dangerous") {
-            self.dangerous.store(dangerous, Ordering::Relaxed);
-        }
+        self.set_dangerous(nbt.get_bool("dangerous").unwrap_or(false));
     }
 
     fn init_data_tracker(&self) {

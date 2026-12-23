@@ -9,6 +9,7 @@ use pumpkin_data::BlockDirection;
 use pumpkin_data::game_event::GameEvent;
 use pumpkin_data::tag::{self, Taggable};
 use pumpkin_nbt::compound::NbtCompound;
+use pumpkin_protocol::VarInt;
 use pumpkin_protocol::java::client::play::CEntityVelocity;
 use pumpkin_util::GameMode;
 use pumpkin_util::math::boundingbox::BoundingBox;
@@ -107,6 +108,26 @@ impl ThrownItemEntity {
         );
     }
 
+    /// Vanilla `shootFromRotation`: `set_velocity_from` plus the shooter's own movement.
+    pub fn shoot_from_rotation(
+        &self,
+        shooter: &Entity,
+        pitch: f32,
+        yaw: f32,
+        roll: f32,
+        speed: f32,
+        divergence: f32,
+    ) {
+        self.set_velocity_from(pitch, yaw, roll, speed, divergence);
+        let mut movement = shooter.known_movement();
+        if shooter.on_ground.load(Ordering::Relaxed) {
+            movement.y = 0.0;
+        }
+        self.entity
+            .velocity
+            .store(self.entity.velocity.load() + movement);
+    }
+
     pub fn set_velocity(&self, x: f64, y: f64, z: f64, power: f64, uncertainty: f64) {
         fn next_triangular(mode: f64, deviation: f64) -> f64 {
             deviation.mul_add(rand::random::<f64>() - rand::random::<f64>(), mode)
@@ -133,6 +154,23 @@ impl ThrownItemEntity {
     /// Moves the projectile one tick and handles what it hits.
     pub fn process_tick(&self, caller: &dyn EntityBase, server: &Server) {
         let entity = self.get_entity();
+        // While the gateway loads its exit, a pearl must not hit the source bedrock.
+        let in_gateway = |pending: bool| {
+            entity.entity_type == &pumpkin_data::entity::EntityType::ENDER_PEARL
+                && entity
+                    .portal_manager
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|portal| {
+                        portal.portal_type == crate::world::portal::PortalType::EndGateway
+                            && (!pending || portal.portal_time > 0)
+                            && Arc::ptr_eq(&entity.world.load(), &portal.destination_world)
+                    })
+        };
+        if in_gateway(true) {
+            return;
+        }
         let first_tick = entity.first_tick.load(Ordering::Relaxed);
         // The base tick stores the last position, so it has to run before the move.
         entity.tick(caller, server);
@@ -163,12 +201,19 @@ impl ThrownItemEntity {
             |other| self.can_hit_entity(&world, other),
             ClipBlock::Collider,
         );
+        let old_pos = entity.pos.load();
         let new_pos = hit
             .as_ref()
-            .map_or_else(|| entity.pos.load() + velocity, ProjectileHit::hit_pos);
+            .map_or_else(|| old_pos + velocity, ProjectileHit::hit_pos);
         entity.set_pos(new_pos);
         update_rotation(entity, false);
+        entity.apply_effects_from_passed_blocks(caller, old_pos);
         entity.apply_effects_from_blocks(caller);
+
+        if in_gateway(false) {
+            entity.tick_portal(caller);
+            return;
+        }
 
         // Block effects can change the velocity.
         let packet = CEntityVelocity::new(entity.entity_id.into(), entity.velocity.load());
@@ -332,8 +377,8 @@ impl HurtingProjectile {
     /// Removed this far above the world's top.
     const MAX_HEIGHT_ABOVE_WORLD: i32 = 30;
     /// Inertia of fireballs and wither skulls that aren't dangerous.
-    pub const INERTIA: f64 = 0.95;
-    pub const LIQUID_INERTIA: f64 = 0.8;
+    pub const INERTIA: f64 = 0.95f32 as f64;
+    pub const LIQUID_INERTIA: f64 = 0.8f32 as f64;
 
     #[must_use]
     pub const fn new(projectile: ThrownItemEntity, acceleration_power: f64) -> Self {
@@ -341,6 +386,32 @@ impl HurtingProjectile {
             projectile,
             acceleration_power: AtomicCell::new(acceleration_power),
         }
+    }
+
+    /// Vanilla `AbstractHurtingProjectile(type, mob, direction, level)`, but keeps the position
+    /// of `entity`: shooters place their projectile themselves.
+    #[must_use]
+    pub fn new_shot(entity: Entity, shooter: &Entity, direction: Vector3<f64>) -> Self {
+        let projectile = Self::new(
+            ThrownItemEntity::owned(entity, shooter, 0.0),
+            Self::DEFAULT_ACCELERATION_POWER,
+        );
+        projectile.assign_directional_movement(direction);
+        projectile
+            .entity
+            .set_rotation(shooter.yaw.load(), shooter.pitch.load());
+        projectile
+    }
+
+    /// Vanilla `Projectile.getAddEntityPacket`: the owner's id, so the client doesn't let the
+    /// projectile hit its shooter.
+    #[must_use]
+    pub fn java_spawn_data(&self) -> VarInt {
+        VarInt(
+            self.owner
+                .get(&self.entity.world.load())
+                .map_or(0, |owner| owner.get_entity().entity_id),
+        )
     }
 
     /// Points the projectile along `direction` at its acceleration speed.
@@ -445,9 +516,7 @@ impl HurtingProjectile {
             entity.set_on_fire_for(1.0);
         }
 
-        let packet = CEntityVelocity::new(entity.entity_id.into(), entity.velocity.load());
-        world.broadcast_to_chunk(entity.chunk_pos.load(), &packet);
-
+        // The tracker sends the velocity, together with the acceleration power.
         if let Some(hit) = hit
             && entity.is_alive()
             && hit_target_or_deflect_self(caller, hit, server) == HitOutcome::Hit

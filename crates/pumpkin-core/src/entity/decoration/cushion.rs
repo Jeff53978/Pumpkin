@@ -214,6 +214,13 @@ impl EntityBase for CushionEntity {
         }
     }
 
+    fn on_passenger_removed(&self, _passenger: &dyn EntityBase, _is_last_passenger: bool) {
+        // Passengers ejected because the cushion is being removed stay silent.
+        if !self.entity.is_removed() && !self.entity.is_silent() {
+            self.entity.play_sound(Sound::EntityCushionGetUp);
+        }
+    }
+
     fn can_hit(&self) -> bool {
         self.entity.is_alive()
     }

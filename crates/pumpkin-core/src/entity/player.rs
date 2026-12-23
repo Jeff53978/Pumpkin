@@ -2,6 +2,7 @@ use crate::world::portal::TeleportTransition;
 pub mod advancement;
 pub mod client_move;
 pub mod client_push;
+pub mod recipe_book;
 mod shoulders;
 pub mod simulated_player;
 pub mod statistics;
@@ -370,6 +371,7 @@ use crate::log_at_level;
 use crate::net::{ClientPlatform, GameProfile};
 use crate::net::{DeliveryFailure, DisconnectReason, PlayerConfig};
 use crate::plugin::api::events::entity::horse_jump::HorseJumpEvent;
+use crate::plugin::api::events::inventory::inventory_interact::InventoryPickup;
 use crate::plugin::player::exp_change::PlayerExpChangeEvent;
 use crate::plugin::player::inventory_interact::InventoryClickEvent;
 use crate::plugin::player::item_held::PlayerItemHeldEvent;
@@ -580,6 +582,34 @@ const fn bedrock_container_slot(
     }
 }
 
+/// The plain click a packet ends in. Ending a drag over a single slot is one too, like
+/// `AbstractContainerMenu.doClick`.
+fn resolve_pickup(
+    packet: &SClickSlot,
+    behaviour: &ScreenHandlerBehaviour,
+) -> Option<InventoryPickup> {
+    let (slot, button) = match packet.mode {
+        SlotActionType::Pickup => (u32::try_from(packet.slot).ok()?, packet.button),
+        SlotActionType::QuickCraft if packet.button & 3 == 2 => {
+            let &[slot] = behaviour.drag_slots.as_slice() else {
+                return None;
+            };
+            (slot, (packet.button >> 2) & 3)
+        }
+        _ => return None,
+    };
+    let secondary = match button {
+        SClickSlot::BUTTON_LEFT => false,
+        SClickSlot::BUTTON_RIGHT => true,
+        _ => return None,
+    };
+    Some(InventoryPickup {
+        sync_id: behaviour.sync_id,
+        slot,
+        secondary,
+    })
+}
+
 /// Bedrock shows one mount equipment slot, then the chest slots from 1.
 const fn bedrock_mount_slot(
     equip_slot: usize,
@@ -773,6 +803,11 @@ pub struct Player {
     pub watched_pos: AtomicCell<Vector3<f64>>,
     /// The coordinates of the chunk section the player is currently watching.
     pub watched_section: AtomicCell<Cylindrical>,
+    /// The players this client shows on its locator bar, as last sent.
+    pub shown_waypoints: std::sync::Mutex<
+        rustc_hash::FxHashMap<Uuid, pumpkin_protocol::java::client::play::WaypointTarget>,
+    >,
+    pub locator_bar_icon: std::sync::Mutex<crate::world::waypoints::LocatorBarIcon>,
     /// The last time the player performed an action (for idle timeout).
     pub last_action_time: AtomicCell<Instant>,
     /// The ping in millis.
@@ -840,6 +875,7 @@ pub struct Player {
     pending_kills: tokio::sync::RwLock<PendingKills>,
     disconnecting_simulated: AtomicBool,
     pub enchantment_seed: AtomicI32,
+    pub recipe_book: Mutex<recipe_book::RecipeBook>,
     /// Ticks spent gliding, vanilla `fallFlyTicks`
     pub fall_fly_ticks: AtomicI32,
     pub fishing_bobber: AtomicI32,
@@ -850,6 +886,8 @@ pub struct Player {
     pub won_game: AtomicBool,
     pub warden_spawn_tracker: std::sync::Mutex<WardenSpawnTracker>,
     pub score: AtomicI32,
+    /// `tick_counter` at the last level-up sound.
+    last_level_up_time: AtomicI32,
     pub spawn_extra_particles_on_fall: AtomicBool,
     pub post_effects: std::sync::Mutex<Vec<String>>,
     /// Inbound packets waiting to be processed during player tick.
@@ -1092,6 +1130,7 @@ impl Player {
             current_block_destroy_stage: AtomicI32::new(-1),
             current_block_breaking_speed: AtomicU32::new(0),
             enchantment_seed: AtomicI32::new(rand::random()),
+            recipe_book: Mutex::new(recipe_book::RecipeBook::default()),
             fall_fly_ticks: AtomicI32::new(0),
             open_container: AtomicCell::new(None),
             open_container_pos: AtomicCell::new(None),
@@ -1129,6 +1168,8 @@ impl Player {
             // We want this to be an impossible watched section so that `chunker::update_position`
             // will mark chunks as watched for a new join rather than a respawn.
             // (We left shift by one so we can search around that chunk)
+            shown_waypoints: std::sync::Mutex::default(),
+            locator_bar_icon: std::sync::Mutex::default(),
             watched_section: AtomicCell::new(Cylindrical::new(
                 Vector2::new(0, 0),
                 // Since 1 is not possible in vanilla it is used as uninit
@@ -1202,6 +1243,7 @@ impl Player {
             won_game: AtomicBool::new(false),
             warden_spawn_tracker: std::sync::Mutex::new(WardenSpawnTracker::default()),
             score: AtomicI32::new(0),
+            last_level_up_time: AtomicI32::new(0),
             spawn_extra_particles_on_fall: AtomicBool::new(false),
             post_effects: std::sync::Mutex::new(Vec::new()),
             inbound_packets: SegQueue::new(),
@@ -1986,7 +2028,7 @@ impl Player {
         damage = damage.max(0.0);
 
         let pos = victim_entity.pos.load();
-        let attack_type = AttackType::new(self, attack_cooldown_progress as f32);
+        let attack_type = AttackType::new(self, victim.as_ref(), attack_cooldown_progress as f32);
 
         let is_mace_smash = item_stack.item.id == pumpkin_data::item::Item::MACE.id
             && can_smash_attack(&self.living_entity);
@@ -2437,46 +2479,56 @@ impl Player {
                 pumpkin_data::data_component_impl::IdOr::Id(s) => Some(s),
                 pumpkin_data::data_component_impl::IdOr::Value(_) => None,
             });
+        let original = stack.clone();
         let result = self.damage_item_stack(&mut stack, amount);
-        let updated = (result != DamageResult::Untouched).then_some((result, stack.clone()));
-
-        if let Some((result, updated_stack)) = updated {
-            self.inventory.set_slot(slot_index, updated_stack.clone());
-            if result == DamageResult::Broken {
-                self.increment_stat(
-                    statistics::StatisticCategory::Broken,
-                    original_item.id as i32,
-                    1,
-                );
-                if let Some(sound) = break_sound {
-                    self.world().play_sound(
-                        sound,
-                        pumpkin_data::sound::SoundCategory::Players,
-                        &self.living_entity.entity.pos.load(),
-                    );
-                }
-                self.world().send_entity_status(
-                    &self.living_entity.entity,
-                    super::equipment_break_status(slot),
-                    ActorEventID::None,
-                );
-            }
-
-            self.try_send_slot_set_packet(&CSetPlayerInventory::new(
-                (slot_index as i32).into(),
-                &ItemStackSerializer::from(updated_stack.clone()),
-            ));
-            self.sync_inventory_to_client();
-
-            if self.inventory.equipment_slot_index(slot) == Some(slot_index) {
-                self.living_entity
-                    .send_equipment_changes(&[(slot.clone(), updated_stack)]);
-            }
-
-            return true;
+        if result == DamageResult::Untouched {
+            return false;
         }
 
-        false
+        let current = self.inventory.get_slot(slot_index);
+        let committed = current.item_count == original.item_count
+            && current.are_items_and_components_equal(&original);
+        if committed {
+            self.inventory.set_slot(slot_index, stack);
+        }
+
+        if result == DamageResult::Broken {
+            self.increment_stat(
+                statistics::StatisticCategory::Broken,
+                original_item.id as i32,
+                1,
+            );
+            if let Some(sound) = break_sound {
+                self.world().play_sound(
+                    sound,
+                    pumpkin_data::sound::SoundCategory::Players,
+                    &self.living_entity.entity.pos.load(),
+                );
+            }
+            self.world().send_entity_status(
+                &self.living_entity.entity,
+                super::equipment_break_status(slot),
+                ActorEventID::None,
+            );
+        }
+
+        if !committed {
+            return false;
+        }
+
+        let synced = self.inventory.get_slot(slot_index);
+        self.try_send_slot_set_packet(&CSetPlayerInventory::new(
+            (slot_index as i32).into(),
+            &ItemStackSerializer::from(synced.clone()),
+        ));
+        self.sync_inventory_to_client();
+
+        if self.inventory.equipment_slot_index(slot) == Some(slot_index) {
+            self.living_entity
+                .send_equipment_changes(&[(slot.clone(), synced)]);
+        }
+
+        true
     }
 
     /// Convenience wrapper – damages the currently held (main-hand) item.
@@ -2500,7 +2552,15 @@ impl Player {
             return;
         }
 
-        if Block::from_state_id(state.id).hardness <= 0.0 {
+        let block = Block::from_state_id(state.id);
+        // `ShearsItem.mineBlock` skips the zero destroy speed check of `Item.mineBlock` and
+        // exempts only fire.
+        let exempt = if self.inventory().held_item().item == &pumpkin_data::item::Item::SHEARS {
+            block.has_tag(&tag::Block::MINECRAFT_FIRE)
+        } else {
+            block.hardness <= 0.0
+        };
+        if exempt {
             return;
         }
 
@@ -2741,16 +2801,21 @@ impl Player {
 
             // Try positions around the bed based on facing direction
             // Vanilla tries multiple offset patterns; we use a simplified version
-            if let Some(spawn_pos) = Self::find_bed_spawn_position(&world, pos, facing) {
-                return Some(CalculatedRespawnPoint {
-                    position: spawn_pos,
-                    yaw: respawn_point.yaw,
-                    pitch: 0.0,
-                    dimension: respawn_point.dimension.clone(),
-                    world: world.clone(),
-                });
-            }
-            return None;
+            return Some(CalculatedRespawnPoint {
+                position: Self::find_bed_spawn_position(&world, pos, facing),
+                yaw: respawn_point.yaw,
+                pitch: 0.0,
+                dimension: respawn_point.dimension.clone(),
+                world: world.clone(),
+            });
+        }
+        if block != &Block::RESPAWN_ANCHOR {
+            tracing::warn!(
+                "Respawn point of {} at {:?} is {} instead of a bed",
+                self.gameprofile.name,
+                pos,
+                block.name
+            );
         }
 
         // Handle respawn anchor (Nether)
@@ -2797,7 +2862,7 @@ impl Player {
         world: &Arc<crate::world::World>,
         bed_pos: &BlockPos,
         facing: HorizontalFacing,
-    ) -> Option<Vector3<f64>> {
+    ) -> Vector3<f64> {
         // Get offsets based on bed facing direction (vanilla-like order)
         let offsets = Self::get_bed_spawn_offsets(facing);
 
@@ -2809,7 +2874,7 @@ impl Player {
             ));
 
             if let Some(pos) = Self::find_respawn_pos(world, &check_pos) {
-                return Some(pos);
+                return pos;
             }
 
             // Also try one block down (for beds on elevated platforms)
@@ -2819,16 +2884,33 @@ impl Player {
                 bed_pos.0.z + dz,
             ));
             if let Some(pos) = Self::find_respawn_pos(world, &check_pos_down) {
-                return Some(pos);
+                return pos;
             }
         }
 
         // Try on the bed itself as last resort
         if let Some(pos) = Self::find_respawn_pos(world, bed_pos) {
-            return Some(pos);
+            return pos;
         }
 
-        None
+        // Walled in: stand on top of the bed, or the first free spot above it. A bed that
+        // exists always gives its own spot on this server, never the world spawn.
+        let top = Vector3::new(
+            f64::from(bed_pos.0.x) + 0.5,
+            f64::from(bed_pos.0.y) + 0.5625,
+            f64::from(bed_pos.0.z) + 0.5,
+        );
+        for lift in 0..4 {
+            let spot = top.add_raw(0.0, f64::from(lift), 0.0);
+            let player_box = BoundingBox::new(
+                Vector3::new(spot.x - 0.3, spot.y, spot.z - 0.3),
+                Vector3::new(spot.x + 0.3, spot.y + 1.8, spot.z + 0.3),
+            );
+            if world.is_space_empty(player_box) {
+                return spot;
+            }
+        }
+        top
     }
 
     /// Get spawn position offsets around a bed based on facing direction.
@@ -3614,6 +3696,19 @@ impl Player {
         self.living_entity.entity.get_frozen_ticks()
     }
 
+    /// Tells the client whether F3 hides its coordinates.
+    pub fn send_reduced_debug_info(&self, reduced: bool) {
+        let status = if reduced {
+            EntityStatus::ReducedDebugInfo
+        } else {
+            EntityStatus::FullDebugInfo
+        };
+        self.try_send_client_packet(&pumpkin_protocol::java::client::play::CEntityStatus::new(
+            self.entity_id(),
+            status as i8,
+        ));
+    }
+
     pub fn send_game_event(
         &self,
         event: pumpkin_protocol::java::client::play::GameEvent,
@@ -3765,6 +3860,12 @@ impl Player {
             if count >= MAX_PACKETS_PER_TICK {
                 break;
             }
+        }
+
+        // Vanilla suspends flushing after `processQueuedPackets`, so replies such as an opened
+        // screen do not wait for the rest of the tick.
+        if let ClientPlatform::Java(client) = self.client.as_ref() {
+            client.flush_channel();
         }
     }
 
@@ -3936,7 +4037,8 @@ impl Player {
             drop(current_screen_handler_guard);
             let is_invalid = current_screen_handler
                 .try_lock()
-                .is_ok_and(|screen_handler| !screen_handler.can_use(self));
+                .is_ok_and(|screen_handler| !screen_handler.can_use(self))
+                || !self.is_open_container_in_reach();
 
             if is_invalid {
                 if let Some(p) = self.world().get_player_by_uuid(self.gameprofile.id) {
@@ -5865,6 +5967,14 @@ impl Player {
         }
     }
 
+    /// Vanilla `ServerPlayer.onInsideBlock` for an End gateway.
+    pub(crate) fn on_inside_end_gateway(&self, block: &Block) {
+        self.trigger_advancement(advancement::trigger::AdvancementTrigger::EnterBlock {
+            block_id: format!("minecraft:{}", block.name),
+        });
+        self.living_entity.entity.fall_distance.store(0.0);
+    }
+
     /// Vanilla `EndPortalBlock.entityInside` -> `ServerPlayer.showEndCredits`: the first
     /// time a player steps into the End's exit portal (`seenCredits`), the credits roll
     /// instead of the teleport, and the player leaves the level until the client says
@@ -6084,6 +6194,7 @@ impl Player {
                 let Some(player) = current_world.remove_player(self, false).await else {
                     return false;
                 };
+                self.living_entity.entity.cancel_gateway();
                 if missing_respawn_block {
                     self.try_send_client_packet(&CGameEvent::new(GameEvent::NoRespawnBlockAvailable, 0.0));
                 }
@@ -6106,16 +6217,15 @@ impl Player {
                 if confirms_teleport {
                     self.is_changing_dimension.store(true, Ordering::Relaxed);
                 }
+                self.unload_watched_chunks(&current_world).await;
+                self.change_world_chunks(&current_world.level, &new_world);
+                self.living_entity.entity.set_world(new_world.clone());
                 new_world.players.rcu(|current_list| {
                     let mut new_list = (**current_list).clone();
                     new_list.push(player.clone());
                     new_list
                 });
                 new_world.update_sleeping_player_list();
-                self.unload_watched_chunks(&current_world).await;
-
-                self.change_world_chunks(&current_world.level, &new_world);
-                self.living_entity.entity.set_world(new_world.clone());
 
                 if new_world.dimension == pumpkin_data::dimension::Dimension::THE_NETHER {
                     self.trigger_advancement(crate::entity::player::advancement::trigger::AdvancementTrigger::EnterDimension {
@@ -6184,6 +6294,11 @@ impl Player {
                 player.get_entity().set_rotation(yaw, pitch);
                 player.get_entity().last_pos.store(position);
 
+                // The connection can end during the transfer, when neither world listed the player.
+                if player.get_entity().is_removed() {
+                    new_world.remove_player(&player, false).await;
+                    return false;
+                }
                 // Registered after positioning, so spawns carry the new position.
                 new_world.add_arriving_player(&player);
 
@@ -6202,7 +6317,7 @@ impl Player {
 
                 // TODO: a world change fires both `PlayerChangeWorldEvent` and
                 // `PlayerTeleportEvent`, so plugins see two events for one teleport.
-                player.send_teleport(position, event_yaw, event_pitch);
+                player.send_teleport(position, event_yaw, event_pitch, cause);
 
                 if let Some(vehicle_id) = mount_vehicle_id {
                     new_world.queue_pending_mount(vehicle_id, self.gameprofile.id);
@@ -6406,13 +6521,20 @@ impl Player {
         else {
             return false;
         };
-        self.send_teleport(position, yaw, pitch);
+        self.send_teleport(position, yaw, pitch, cause);
         true
     }
 
     /// Moves the player and sends the position packet, without firing an event.
-    fn send_teleport(&self, position: Vector3<f64>, yaw: Option<f32>, pitch: Option<f32>) {
+    fn send_teleport(
+        &self,
+        position: Vector3<f64>,
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+        cause: TeleportCause,
+    ) {
         self.chunk_send_epoch.fetch_add(1, Ordering::Relaxed);
+        self.living_entity.entity.cancel_gateway();
         let teleport_id = self.start_teleport(position);
         self.living_entity.entity.set_pos(position);
         if let Some(player) = self.world().get_player_by_uuid(self.gameprofile.id) {
@@ -6427,16 +6549,18 @@ impl Player {
         match self.client.as_ref() {
             ClientPlatform::Java(client) => {
                 client.reset_flying_ticks();
-                // TODO: vanilla sends the entity's delta movement here, so
-                // portals and similar transitions keep the velocity.
+                // TODO: vanilla also keeps the velocity through other portals.
+                let keep_delta = cause == TeleportCause::EndGateway;
                 let packet = CPlayerPosition::new(
                     teleport_id.into(),
                     position,
                     Vector3::new(0.0, 0.0, 0.0),
                     yaw.unwrap_or(0.0),
                     pitch.unwrap_or(0.0),
-                    // TODO: relative position and delta flags.
                     [
+                        keep_delta.then_some(PositionFlag::DeltaX),
+                        keep_delta.then_some(PositionFlag::DeltaY),
+                        keep_delta.then_some(PositionFlag::DeltaZ),
                         yaw.is_none().then_some(PositionFlag::YRot),
                         pitch.is_none().then_some(PositionFlag::XRot),
                     ]
@@ -6595,6 +6719,14 @@ impl Player {
             y: entity_pos.y + eye_height,
             z: entity_pos.z,
         }) < d * d
+    }
+
+    /// The distance part of vanilla `Container.stillValidBlockEntity`.
+    #[must_use]
+    fn is_open_container_in_reach(&self) -> bool {
+        self.open_container_pos
+            .load()
+            .is_none_or(|pos| self.can_interact_with_block_at(&pos, 4.0))
     }
 
     #[must_use]
@@ -7742,7 +7874,7 @@ impl Player {
             (EquipmentSlot::OFF_HAND, off_hand_item),
         ];
         self.living_entity.send_equipment_changes(equipment);
-        // todo this.player.stopUsingItem();
+        self.living_entity.clear_active_hand();
     }
 
     #[must_use]
@@ -7926,9 +8058,10 @@ impl Player {
                         let icon_x = (fx * 2.0 + 0.5).floor().clamp(-128.0, 127.0) as i8;
                         let icon_z = (fz * 2.0 + 0.5).floor().clamp(-128.0, 127.0) as i8;
 
-                        let yaw = self.living_entity.entity.yaw.load();
-                        let icon_direction =
-                            ((((yaw * 16.0 / 360.0).round() as i32 + 8) % 16 + 16) % 16) as i8;
+                        let icon_direction = crate::world::map::calculate_rotation(
+                            &self.world(),
+                            self.living_entity.entity.yaw.load(),
+                        );
 
                         let decoration_type = if (-63.0..=63.0).contains(&fx)
                             && (-63.0..=63.0).contains(&fz)
@@ -8153,6 +8286,31 @@ impl Player {
         succeeded
     }
 
+    pub fn set_score(&self, score: i32) {
+        self.score.store(score, Ordering::Relaxed);
+        self.living_entity.entity.set_synced_data(
+            pumpkin_data::tracked_data::player::DATA_SCORE_ID,
+            VarInt(score),
+        );
+    }
+
+    /// The sound vanilla `giveExperienceLevels` plays every fifth level.
+    fn play_level_up_sound(&self, level: i32) {
+        let tick = self.tick_counter.load(Ordering::Relaxed);
+        if level % 5 != 0 || self.last_level_up_time.load(Ordering::Relaxed) >= tick - 100 {
+            return;
+        }
+        let volume = if level > 30 { 1.0 } else { level as f32 / 30.0 };
+        self.world().play_sound_fine(
+            Sound::EntityPlayerLevelup,
+            SoundCategory::Players,
+            &self.position(),
+            volume * 0.75,
+            1.0,
+        );
+        self.last_level_up_time.store(tick, Ordering::Relaxed);
+    }
+
     /// Add experience levels to the player.
     pub fn add_experience_levels(&self, added_levels: i32) {
         let current_level = self.experience_level.load(Ordering::Relaxed);
@@ -8162,6 +8320,9 @@ impl Player {
             self.set_experience(0, 0.0, 0);
         } else {
             self.set_experience_level(new_level, true);
+            if added_levels > 0 {
+                self.play_level_up_sound(new_level);
+            }
         }
     }
 
@@ -8193,6 +8354,11 @@ impl Player {
             event = server.plugin_manager.fire_blocking(&server, event);
             added_points = event.amount;
         }
+        self.set_score(
+            self.score
+                .load(Ordering::Relaxed)
+                .wrapping_add(added_points),
+        );
 
         let current_level = self.experience_level.load(Ordering::Relaxed);
         let current_points = self.experience_points.load(Ordering::Relaxed);
@@ -8203,6 +8369,9 @@ impl Player {
 
         // A pending advancement can finish after this player has left the world.
         self.set_experience_for(new_level, progress, new_points, || Some(self.clone()));
+        if let Some(level) = (current_level + 1..=new_level).find(|level| level % 5 == 0) {
+            self.play_level_up_sound(level);
+        }
     }
 
     pub fn apply_mending_from_xp(&self, mut xp: i32) -> i32 {
@@ -8718,6 +8887,7 @@ impl Player {
             clicked_item,
             cursor_item,
             window_type,
+            pickup,
         ) = {
             let screen_handler_arc = self
                 .current_screen_handler
@@ -8754,6 +8924,7 @@ impl Player {
                 clicked_item,
                 cursor_item,
                 window_type,
+                resolve_pickup(&packet, b),
             )
         };
 
@@ -8884,11 +9055,16 @@ impl Player {
             crate::plugin::api::events::inventory::inventory_interact::InventoryInteractEvent::new(
                 self.clone(),
             );
+        interact_event.pickup = pickup;
         if let Some(server) = self.world().server.upgrade() {
             interact_event = server.plugin_manager.fire_blocking(&server, interact_event);
         }
         if interact_event.cancelled {
             cancel_screen();
+            return;
+        }
+        if interact_event.handled {
+            self.finish_slot_click(packet, true);
             return;
         }
 
@@ -9001,6 +9177,11 @@ impl Player {
             }
         }
 
+        self.finish_slot_click(packet, false);
+    }
+
+    /// Runs the click unless a plugin already did, then corrects what the client predicted wrong.
+    fn finish_slot_click(&self, packet: SClickSlot, handled: bool) {
         let screen_handler_arc = self
             .current_screen_handler
             .lock()
@@ -9017,12 +9198,14 @@ impl Player {
                 .load(Ordering::Relaxed) as i32);
 
         screen_handler.disable_sync();
-        screen_handler.on_slot_click(
-            i32::from(slot),
-            i32::from(packet.button),
-            packet.mode.clone(),
-            self.as_ref(),
-        );
+        if !handled {
+            screen_handler.on_slot_click(
+                i32::from(packet.slot),
+                i32::from(packet.button),
+                packet.mode.clone(),
+                self,
+            );
+        }
 
         for (key, value) in packet.array_of_changed_slots {
             screen_handler.set_received_hash(key as usize, value);
@@ -9648,7 +9831,7 @@ impl EntityBase for Player {
             if self.is_sleeping() {
                 self.stop_sleep_in_bed(true, true);
             }
-            self.send_teleport(position, yaw, pitch);
+            self.send_teleport(position, yaw, pitch, cause);
             let entity = self.get_entity();
             let position = entity.pos.load();
             let (yaw, pitch) = (entity.yaw.load(), entity.pitch.load());
@@ -9834,6 +10017,13 @@ impl EntityBase for Player {
 
         nbt.put_bool("seenCredits", self.seen_credits.load(Ordering::Relaxed));
         nbt.put_compound(
+            recipe_book::RECIPE_BOOK_TAG,
+            self.recipe_book
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .to_nbt(),
+        );
+        nbt.put_compound(
             "warden_spawn_tracker",
             self.warden_spawn_tracker
                 .lock()
@@ -9983,7 +10173,7 @@ impl EntityBase for Player {
             self.experience_points.store(points, Ordering::Relaxed);
         } else {
             let (level, points) = experience::total_to_level_and_points(total_exp);
-            let progress = experience::progress_in_level(level, points);
+            let progress = experience::progress_in_level(points, level);
             self.experience_level.store(level, Ordering::Relaxed);
             self.experience_progress.store(progress);
             self.experience_points.store(points, Ordering::Relaxed);
@@ -9994,8 +10184,7 @@ impl EntityBase for Player {
             Ordering::Relaxed,
         );
 
-        self.score
-            .store(nbt.get_int("Score").unwrap_or(0), Ordering::Relaxed);
+        self.set_score(nbt.get_int("Score").unwrap_or(0));
         if let Some(sleep_timer) = nbt.get_short("SleepTimer")
             && sleep_timer > 0
         {
@@ -10006,6 +10195,13 @@ impl EntityBase for Player {
             nbt.get_bool("seenCredits").unwrap_or(false),
             Ordering::Relaxed,
         );
+        *self
+            .recipe_book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = nbt
+            .get_compound(recipe_book::RECIPE_BOOK_TAG)
+            .map(recipe_book::RecipeBook::from_nbt)
+            .unwrap_or_default();
         *self
             .warden_spawn_tracker
             .lock()
@@ -10177,6 +10373,9 @@ impl EntityBase for Player {
     }
 
     fn get_experience_reward(&self, _killer: Option<&dyn EntityBase>) -> u32 {
+        if self.is_spectator() || self.world().level_info.load().game_rules.keep_inventory {
+            return 0;
+        }
         // vanilla: min(level * 7, 100)
         let level = self.experience_level.load(Ordering::Relaxed);
         level.saturating_mul(7).clamp(0, 100) as u32
@@ -11027,13 +11226,12 @@ impl InventoryPlayer for Player {
     }
 
     fn award_experience(&self, amount: i32) {
-        debug!("Player::award_experience called with amount={amount}");
         if amount > 0 {
-            debug!("Player: adding {amount} experience points");
-            let player = self.world().get_player_by_uuid(self.gameprofile.id);
-            if let Some(player) = player {
-                player.add_experience_points(amount);
-            }
+            crate::entity::experience_orb::ExperienceOrbEntity::spawn(
+                &self.world(),
+                self.position(),
+                amount as u32,
+            );
         }
     }
 

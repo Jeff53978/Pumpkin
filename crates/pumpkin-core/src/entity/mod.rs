@@ -1,5 +1,7 @@
 use crate::block::blocks::bubble_column;
+use crate::block::entities::end_gateway::EndGatewayBlockEntity;
 use crate::block::entities::piston;
+use crate::entity::ai::control::ghast_move_control::box_collided_along_vector;
 use crate::plugin::api::events::entity::entity_teleport::EntityTeleportEvent;
 use crate::plugin::api::events::player::player_teleport::TeleportCause;
 use crate::{
@@ -12,7 +14,7 @@ use crate::{
     server::Server,
     world::{
         Explosion, World,
-        portal::{NetherPortal, PortalProcessor, PortalType, SourcePortalInfo},
+        portal::{NetherPortal, PortalDestination, PortalProcessor, PortalType, SourcePortalInfo},
     },
 };
 use arc_swap::ArcSwap;
@@ -473,6 +475,11 @@ pub trait EntityBase: Send + Sync + std::any::Any {
 
     /// Returns the entity-specific data sent when a Java client starts tracking it.
     fn java_spawn_data(&self) -> VarInt {
+        // Vanilla `Projectile.getAddEntityPacket`: the client must know who shot it.
+        if self.get_projectile_owner().is_some() {
+            let owner = self.get_owner_entity();
+            return VarInt(owner.map_or(0, |owner| owner.get_entity().entity_id));
+        }
         self.get_entity().spawn_data()
     }
 
@@ -1231,10 +1238,20 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     }
 
     /// Called when a player right-clicks this entity with an item.
-    /// Called when a player right-clicks this entity with an item.
     /// Returns true if the interaction was handled.
     fn interact(&self, _player: &Arc<Player>, _item_stack: &mut ItemStack) -> bool {
         false
+    }
+
+    /// A right-click that depends on where it hit, `location` being relative to the entity.
+    /// `None` leaves it to the other interactions.
+    fn interact_at(
+        &self,
+        _player: &Arc<Player>,
+        _item_stack: &mut ItemStack,
+        _location: Vector3<f64>,
+    ) -> Option<bool> {
+        None
     }
 
     fn interact_with_hand(
@@ -2009,6 +2026,11 @@ pub struct Entity {
     piston_deltas: AtomicCell<PistonDeltas>,
     /// Vanilla `needsSync`: tracker resyncs position and velocity of entities
     pub velocity_dirty: AtomicBool,
+    /// Vanilla `syncPosition`: the tracker records this tick's position, as after a bounce.
+    pub sync_position: AtomicBool,
+    /// Vanilla `SteppedInterpolationTracker.predictedDelta`: moves by pistons and shulkers,
+    /// which clients simulate too.
+    pub predicted_delta: AtomicCell<Vector3<f64>>,
     /// Vanilla `requiresPrecisePosition`: forces absolute position syncs instead of delta move packets.
     pub requires_precise_position: AtomicBool,
     /// velocity goes to the own client
@@ -2360,6 +2382,8 @@ impl Entity {
             movement_multiplier: AtomicCell::new(Vector3::default()),
             piston_deltas: AtomicCell::new(PistonDeltas::default()),
             velocity_dirty: AtomicBool::new(true),
+            sync_position: AtomicBool::new(false),
+            predicted_delta: AtomicCell::new(Vector3::default()),
             requires_precise_position: AtomicBool::new(false),
             sync_velocity: AtomicBool::new(false),
             push_impulse: AtomicCell::new(Vector3::default()),
@@ -2854,11 +2878,24 @@ impl Entity {
     }
 
     fn default_portal_cooldown(&self) -> u32 {
-        if self.entity_type == &EntityType::PLAYER {
+        // Vanilla `getDimensionChangingDelay`: a vehicle uses the delay of the player riding it.
+        if self.entity_type == &EntityType::PLAYER
+            || self
+                .passengers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .first()
+                .is_some_and(|passenger| passenger.get_player().is_some())
+        {
             10
         } else {
             300
         }
+    }
+
+    pub(crate) fn set_portal_cooldown(&self) {
+        self.portal_cooldown
+            .store(self.default_portal_cooldown(), Ordering::Relaxed);
     }
 
     #[must_use]
@@ -3399,6 +3436,7 @@ impl Entity {
     /// Vanilla `applyEffectsFromBlocks`: `stepOn` for the block under the feet, then the blocks
     /// the entity is inside. Returns whether the eyes are inside a suffocating block.
     // TODO: vanilla checks the blocks along every move of the tick, not only the final box.
+    // Thrown items do that through `apply_effects_from_passed_blocks`.
     pub fn apply_effects_from_blocks(&self, caller: &dyn EntityBase) -> bool {
         if !caller.is_affected_by_blocks() {
             return false;
@@ -3460,32 +3498,83 @@ impl Entity {
                 );
             }
 
-            let collision_shape = if block == &Block::POWDER_SNOW {
-                crate::block::blocks::powder_snow::inside_collision_shape_for_entity(caller, &pos)
-            } else {
-                world
-                    .block_registry
-                    .get_inside_collision_shape(block, &world, state, &pos)
-            };
-
-            if bounding_box.intersects(&collision_shape.at_pos(pos)) {
-                if block == &Block::POWDER_SNOW {
-                    self.is_in_powder_snow.store(true, Relaxed);
-                }
-                if let Some(server_arc) = world.server.upgrade() {
-                    world.block_registry.on_entity_collision(
-                        block,
-                        &world,
-                        caller,
-                        &pos,
-                        state,
-                        &server_arc,
-                    );
-                }
-            }
+            self.apply_inside_block_effects(caller, &world, pos, (block, state), |shape| {
+                bounding_box.intersects(shape)
+            });
         }
 
         suffocating
+    }
+
+    fn apply_inside_block_effects(
+        &self,
+        caller: &dyn EntityBase,
+        world: &Arc<World>,
+        pos: BlockPos,
+        (block, state): (&'static Block, &'static BlockState),
+        touches: impl Fn(&BoundingBox) -> bool,
+    ) {
+        let collision_shape = if block == &Block::POWDER_SNOW {
+            crate::block::blocks::powder_snow::inside_collision_shape_for_entity(caller, &pos)
+        } else {
+            world
+                .block_registry
+                .get_inside_collision_shape(block, world, state, &pos)
+        };
+
+        if touches(&collision_shape.at_pos(pos)) {
+            if block == &Block::POWDER_SNOW {
+                self.is_in_powder_snow.store(true, Relaxed);
+            }
+            if let Some(server_arc) = world.server.upgrade() {
+                world.block_registry.on_entity_collision(
+                    block,
+                    world,
+                    caller,
+                    &pos,
+                    state,
+                    &server_arc,
+                );
+            }
+        }
+    }
+
+    /// The part of vanilla `checkInsideBlocks` before the final position: the blocks passed on
+    /// the way from `from`. A thrown item flies through a whole block within one tick.
+    pub fn apply_effects_from_passed_blocks(&self, caller: &dyn EntityBase, from: Vector3<f64>) {
+        if !caller.is_affected_by_blocks() {
+            return;
+        }
+        let world = self.world.load_full();
+        let travel = self.pos.load() - from;
+        let target = self.bounding_box.load().expand(-1.0e-7, -1.0e-7, -1.0e-7);
+        let start = target.shift(travel * -1.0);
+        let swept = start.stretch(travel);
+        let (min, max) = (target.min_block_pos().0, target.max_block_pos().0);
+
+        let mut passed: Vec<_> = BlockPos::iterate(swept.min_block_pos(), swept.max_block_pos())
+            .filter(|pos| {
+                !((min.x..=max.x).contains(&pos.0.x)
+                    && (min.y..=max.y).contains(&pos.0.y)
+                    && (min.z..=max.z).contains(&pos.0.z))
+            })
+            .collect();
+        passed.sort_by(|a, b| {
+            a.dist_to_center_sqr(from.x, from.y, from.z)
+                .total_cmp(&b.dist_to_center_sqr(from.x, from.y, from.z))
+        });
+        for pos in passed {
+            if self.is_removed() {
+                return;
+            }
+            let (block, state) = world.get_block_and_state(&pos);
+            if state.is_air() {
+                continue;
+            }
+            self.apply_inside_block_effects(caller, &world, pos, (block, state), |shape| {
+                box_collided_along_vector(&start, travel, shape)
+            });
+        }
     }
 
     pub fn update_last_pos(&self) -> Vector3<f64> {
@@ -3803,6 +3892,7 @@ impl Entity {
 
         if self.no_physics.load(Ordering::Relaxed) {
             self.move_pos(motion);
+            self.record_movement(caller, mover, motion);
             self.horizontal_collision.store(false, Ordering::Relaxed);
             self.vertical_collision.store(false, Ordering::Relaxed);
             self.on_ground.store(false, Ordering::Relaxed);
@@ -3852,6 +3942,7 @@ impl Entity {
         let final_move = self.adjust_movement_for_collisions(motion, caller);
 
         self.move_pos(final_move);
+        self.record_movement(caller, mover, final_move);
 
         // Vanilla `Mth.equal`: sideways cuts under 1e-5 are not a collision.
         let x_collision = (motion.x - final_move.x).abs() >= 1.0e-5;
@@ -3888,6 +3979,14 @@ impl Entity {
                 .load()
                 .multiply(speed_factor, 1.0, speed_factor),
         );
+    }
+
+    /// Vanilla `recordMovement` for living entities, the only ones tracked in steps.
+    fn record_movement(&self, caller: &dyn EntityBase, mover: MoverType, movement: Vector3<f64>) {
+        if mover != MoverType::SelfMove && caller.get_living_entity().is_some() {
+            self.predicted_delta
+                .store(self.predicted_delta.load() + movement);
+        }
     }
 
     /// Vanilla `limitPistonMovement`: pistons move an entity at most `TICK_MOVEMENT` per axis
@@ -4199,6 +4298,14 @@ impl Entity {
         self.velocity.store(velo);
     }
 
+    /// Drops a running gateway lookup, so its result can't move an entity that went elsewhere.
+    fn cancel_gateway(&self) {
+        self.portal_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|portal| portal.portal_type == PortalType::EndGateway);
+    }
+
     /// Advances the portal timer and, once it completes, teleports the entity and its passengers.
     fn tick_portal(&self, caller: &dyn EntityBase) {
         if self.portal_cooldown.load(Ordering::Relaxed) > 0 {
@@ -4209,13 +4316,15 @@ impl Entity {
         };
         let mut should_remove = false;
         if let Some(portal_processor) = manager_guard.as_mut() {
+            if portal_processor.gateway_request.is_some() {
+                return;
+            }
             if portal_processor.process_portal_teleportation(
                 &self.world.load(),
                 caller,
                 caller.can_use_portal(),
             ) {
-                self.portal_cooldown
-                    .store(self.default_portal_cooldown(), Ordering::Relaxed);
+                self.set_portal_cooldown();
 
                 let world_clone = self.world.load_full();
                 let portal_type = portal_processor.portal_type;
@@ -4225,6 +4334,21 @@ impl Entity {
                 let entity_id = self.entity_id;
 
                 if let Some(server) = world_clone.server.upgrade() {
+                    if portal_type == PortalType::EndGateway {
+                        let request = Arc::new(());
+                        portal_processor.gateway_request = Some(request.clone());
+                        server.spawn_task(async move {
+                            let exit =
+                                EndGatewayBlockEntity::prepare_exit(&world_clone, entry_pos).await;
+                            // Also without an exit: a pearl waits for the answer.
+                            world_clone.queue_portal_teleport(
+                                entity_id,
+                                TeleportCause::EndGateway,
+                                PortalDestination::Gateway(request, exit),
+                            );
+                        });
+                        return;
+                    }
                     server.spawn_task(async move {
                         let Some(entity_arc) = world_clone.get_entity_by_id(entity_id) else {
                             return;
@@ -4248,8 +4372,13 @@ impl Entity {
                             let cause = match portal_type {
                                 PortalType::Nether => TeleportCause::NetherPortal,
                                 PortalType::End => TeleportCause::EndPortal,
+                                PortalType::EndGateway => TeleportCause::EndGateway,
                             };
-                            world_clone.queue_portal_teleport(entity_id, cause, transition);
+                            world_clone.queue_portal_teleport(
+                                entity_id,
+                                cause,
+                                PortalDestination::Ready(transition),
+                            );
                         }
                     });
                 }
@@ -4392,9 +4521,16 @@ impl Entity {
         }
     }
 
-    pub fn try_use_portal(&self, caller: &dyn EntityBase, portal_world: Arc<World>, pos: BlockPos) {
+    /// Vanilla `Entity.setAsInsidePortal`. Returns whether the entity may use the portal.
+    pub fn try_use_portal(
+        &self,
+        caller: &dyn EntityBase,
+        portal_world: Arc<World>,
+        pos: BlockPos,
+        portal_type: PortalType,
+    ) -> bool {
         if !caller.can_use_portal() {
-            return;
+            return false;
         }
         let mut portal_event =
             crate::plugin::api::events::entity::entity_portal::EntityPortalEvent::new(
@@ -4405,39 +4541,35 @@ impl Entity {
             portal_event = server.plugin_manager.fire_blocking(&server, portal_event);
         }
         if portal_event.cancelled {
-            return;
+            return false;
         }
 
         // Vanilla `EndPortalBlock.entityInside`: the End's exit portal rolls the
         // credits for a player who has not seen them, before any cooldown. A Nether
         // portal in the End does not.
-        // TODO: such a Nether portal also gets `PortalType::End` below; vanilla
-        // `NetherPortalBlock.getPortalDestination` sends it to the Nether.
         let world = self.world.load();
         if world.dimension == Dimension::THE_END
-            && portal_world.dimension != Dimension::THE_END
-            && world.get_block(&pos) == &pumpkin_data::Block::END_PORTAL
+            && portal_type == PortalType::End
             && let Some(player) = caller.get_player()
             && let Some(player) = self.world.load().get_player_by_uuid(player.gameprofile.id)
             && player.start_end_credits()
         {
-            return;
+            return true;
         }
 
         if self.portal_cooldown.load(Ordering::Relaxed) > 0 {
-            self.portal_cooldown
-                .store(self.default_portal_cooldown(), Ordering::Relaxed);
-            return;
+            self.set_portal_cooldown();
+            return true;
         }
 
         let Some(server) = portal_world.server.upgrade() else {
-            return;
+            return false;
         };
 
         if (portal_world.dimension == Dimension::THE_NETHER && !server.basic_config.allow_nether)
             || (portal_world.dimension == Dimension::THE_END && !server.basic_config.allow_end)
         {
-            return;
+            return false;
         }
 
         let mut manager = self
@@ -4445,15 +4577,10 @@ impl Entity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let world = self.world.load();
-        if manager.is_none() {
-            let portal_type = if portal_world.dimension == Dimension::THE_END
-                || self.world.load().dimension == Dimension::THE_END
-            {
-                PortalType::End
-            } else {
-                PortalType::Nether
-            };
-
+        if manager.as_ref().is_none_or(|current| {
+            current.portal_type != portal_type
+                || (current.gateway_request.is_some() && current.entry_position != pos)
+        }) {
             portal_type.prewarm_destination(&world, &portal_world, self.pos.load());
             let mut new_manager = PortalProcessor::new(portal_type, pos, portal_world);
 
@@ -4477,6 +4604,9 @@ impl Entity {
 
             *manager = Some(new_manager);
         } else if let Some(manager) = manager.as_mut() {
+            if manager.inside_portal_this_tick {
+                return true;
+            }
             manager.entry_position = pos;
             manager.inside_portal_this_tick = true;
             if manager.source_portal.is_none() {
@@ -4496,6 +4626,7 @@ impl Entity {
                 }
             }
         }
+        true
     }
 
     /// Extinguishes this entity.
@@ -5582,6 +5713,10 @@ impl Entity {
                 .map(Teleported::ToWorld);
         }
 
+        if cause == TeleportCause::EndGateway && self.entity_type == &EntityType::ENDER_PEARL {
+            self.set_velocity(Vector3::default());
+        }
+        self.cancel_gateway();
         self.apply_teleport_transform(position, yaw, pitch);
         // Vanilla `ClientboundEntityPositionSyncPacket.of`: the tracking position, which
         // for a hanging entity is its block.
