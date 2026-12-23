@@ -51,6 +51,7 @@ use pumpkin_plugin_api::{
         server::CommandSender as ServerCommandSender,
         sounds::{Sound, SoundCategory},
         status_effect::StatusEffectInstance,
+        uuid::Uuid,
     },
     world::World,
 };
@@ -1217,20 +1218,30 @@ struct State {
 
 struct Shared {
     data_dir: PathBuf,
-    config: Mutex<Config>,
+    config: Mutex<Arc<Config>>,
     state: Mutex<State>,
+    /// Whether a snapshot file exists, for the players it was asked about.
+    snapshots: Mutex<HashMap<String, bool>>,
 }
 
 impl Shared {
-    fn config(&self) -> Config {
-        self.config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    fn config(&self) -> Arc<Config> {
+        Arc::clone(
+            &self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn snapshots(&self) -> MutexGuard<'_, HashMap<String, bool>> {
+        self.snapshots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1251,11 +1262,20 @@ impl Shared {
         }
     }
 
+    /// Every tick asks this for every player, so the disk only answers the first time.
     fn has_snapshot(&self, id: &str) -> bool {
-        self.snapshot_path(id).exists()
+        let mut snapshots = self.snapshots();
+        if let Some(exists) = snapshots.get(id) {
+            return *exists;
+        }
+        let exists = self.snapshot_path(id).exists();
+        snapshots.insert(id.to_string(), exists);
+        exists
     }
 
     fn write_snapshot(&self, id: &str, snapshot: &Snapshot) -> Result<(), String> {
+        // Looked up again afterwards, whether or not the write worked.
+        self.snapshots().remove(id);
         let path = self.snapshot_path(id);
         let contents = serde_json::to_string(snapshot).map_err(|error| error.to_string())?;
         let temporary = path.with_extension("tmp");
@@ -1270,6 +1290,7 @@ impl Shared {
     fn retire_snapshot(&self, id: &str) {
         let path = self.snapshot_path(id);
         let last = path.with_extension("last.json");
+        self.snapshots().remove(id);
         if let Err(error) = fs::rename(&path, &last) {
             warn!(path = %path.display(), %error, "Could not retire a hub inventory snapshot");
         }
@@ -1696,7 +1717,8 @@ impl Plugin for HubPlugin {
         };
         let shared = Arc::new(Shared {
             data_dir,
-            config: Mutex::new(config.clone()),
+            config: Mutex::new(Arc::new(config.clone())),
+            snapshots: Mutex::new(HashMap::new()),
             state: Mutex::new(state),
         });
 
@@ -2422,10 +2444,7 @@ fn clear_sidebar(player: &Player, entry: Option<&HubPlayer>) {
 struct TickHandler(Arc<Shared>);
 
 impl EventHandler<ServerTickEndEvent> for TickHandler {
-    async fn handle(&self, server: Server, event_ref: EventRef<'_, ServerTickEndEvent>) {
-        let Ok(event) = event_ref.get() else {
-            return;
-        };
+    async fn handle(&self, server: Server, _event: EventRef<'_, ServerTickEndEvent>) {
         let config = self.0.config();
         let tick = {
             let mut state = self.0.state();
@@ -2443,7 +2462,15 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
             .get_all_worlds()
             .into_iter()
             .find(|world| world.get_name() == config.world);
-        if let Some(world) = &world {
+        let players = server.get_all_players();
+        // Nobody sees the globe, the NPCs or the mobs of an empty lobby, but they are set up.
+        let setting_up = {
+            let state = self.0.state();
+            !state.npcs_spawned
+                || (config.test_globe.enabled && state.globe_loaded_ticks < TEST_GLOBE_DELAY_TICKS)
+        };
+        let lobby_active = setting_up || players.iter().any(|player| in_hub_world(player, &config));
+        if let Some(world) = world.as_ref().filter(|_| lobby_active) {
             let globe_loaded = tick_globe(&config.globe, world, tick).await;
             if globe_loaded && config.test_globe.enabled {
                 tick_globe(&config.test_globe.entities, world, tick).await;
@@ -2462,6 +2489,8 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
             }
             tick_npcs(&self.0, &config, &server).await;
             clear_hostile_mobs(world).await;
+        }
+        if let Some(world) = &world {
             // The seasonal lock: pinned every tick, so the hub clock never moves.
             world.set_time_of_day(config.time_of_day);
             if tick.is_multiple_of(20) && world.is_raining() != config.snowfall {
@@ -2473,11 +2502,13 @@ impl EventHandler<ServerTickEndEvent> for TickHandler {
             refresh_visibility(&self.0, &server);
         }
         tick_announcements(&self.0, &config, &server, tick);
-        let hub_count = players_on(&self.0, &server, true, None).len();
-        for player in &server.get_all_players() {
+        let hub_count = players
+            .iter()
+            .filter(|player| self.0.has_snapshot(&player.get_id().to_string()))
+            .count();
+        for player in &players {
             tick_player(&self.0, &config, &server, player, tick, hub_count).await;
         }
-        let _ = event_ref.set(event);
 }
 }
 
@@ -2727,23 +2758,17 @@ fn tick_announcements(shared: &Shared, config: &Config, server: &Server, tick: u
 
 /// The globe: it bobs and turns, and its labels and click box follow it.
 async fn tick_globe(globe: &GlobeConfig, world: &World, tick: u64) -> bool {
-    let mut item = None;
-    let mut others = Vec::new();
-    for entity in world.get_entities() {
-        let uuid = entity.get_uuid().to_string();
-        if uuid == globe.item {
-            item = Some(entity);
-        } else if uuid == globe.title {
-            others.push((entity, globe.title_y_offset));
-        } else if uuid == globe.subtitle {
-            others.push((entity, globe.subtitle_y_offset));
-        } else if uuid == globe.interaction {
-            others.push((entity, globe.click_y_offset));
-        }
-    }
-    let Some(item) = item else {
+    let find = |uuid: &str| world.get_entity_by_uuid(parse_uuid(uuid)?);
+    let Some(item) = find(&globe.item) else {
         return false;
     };
+    let others = [
+        (&globe.title, globe.title_y_offset),
+        (&globe.subtitle, globe.subtitle_y_offset),
+        (&globe.interaction, globe.click_y_offset),
+    ]
+    .into_iter()
+    .filter_map(|(uuid, offset)| Some((find(uuid)?, offset)));
     let (x, _, z) = item.get_position();
     let y = globe.base_y + (tick as f64 * 0.05).sin() * 0.2;
     let yaw = item.get_yaw() + 2.0;
@@ -2810,6 +2835,14 @@ async fn spawn_test_globe(config: &Config, server: &Server) {
     for command in commands {
         server.execute_command(command, ServerCommandSender::Console).await;
     }
+}
+
+fn parse_uuid(uuid: &str) -> Option<Uuid> {
+    let value = u128::from_str_radix(&uuid.replace('-', ""), 16).ok()?;
+    Some(Uuid {
+        high: (value >> 64) as u64,
+        low: value as u64,
+    })
 }
 
 /// A uuid as the int array that entity data uses.
@@ -2955,6 +2988,7 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         let id = uuid.to_string();
         // Everyone joins on the hub spawn, new and returning players alike.
         self.0.state().joining.insert(id.clone());
+        self.0.snapshots().remove(&id);
         let shared = Arc::clone(&self.0);
         // Give the join a few ticks to finish (spawn, inventory) before moving the player.
         schedule_delayed_task(5, move |server| async move {
@@ -3078,8 +3112,8 @@ impl EventHandler<EntityDamageEvent> for DamageHandler {
             .is_some_and(|player| in_hub_world(&player, &config))
         {
             event.cancelled = true;
+            let _ = event_ref.set(event);
         }
-        let _ = event_ref.set(event);
 }
 }
 
@@ -3128,9 +3162,8 @@ impl EventHandler<EntityDamageByEntityEvent> for PvpHandler {
             let by_mob = attacker.is_some()
                 || victim
                     .get_world()
-                    .get_entities()
-                    .iter()
-                    .any(|entity| entity.get_id() as i32 == event.damager_id && entity.is_mob());
+                    .get_entity_by_id(event.damager_id)
+                    .is_some_and(|entity| entity.is_mob());
             if by_mob {
                 mark_combat(&self.0, victim);
             }
@@ -3156,8 +3189,8 @@ impl EventHandler<FoodLevelChangeEvent> for FoodHandler {
             && event.food_level < player.get_food_level()
         {
             event.cancelled = true;
+            let _ = event_ref.set(event);
         }
-        let _ = event_ref.set(event);
 }
 }
 
@@ -3187,8 +3220,8 @@ impl EventHandler<EntityChangeBlockEvent> for TrampleHandler {
             .is_some_and(|player| in_hub_world(&player, &config))
         {
             event.cancelled = true;
+            let _ = event_ref.set(event);
         }
-        let _ = event_ref.set(event);
 }
 }
 
@@ -3203,10 +3236,7 @@ impl EventHandler<EntityPickupItemEvent> for PickupHandler {
         let Some(player) = player_by_entity_id(&server, event.entity_id)
             .filter(|player| in_hub_world(player, &config) && !is_op(player))
         else {
-            {
-            let _ = event_ref.set(event);
             return;
-        }
         };
         event.cancelled = true;
         let id = player.get_id().to_string();
